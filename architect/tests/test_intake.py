@@ -61,6 +61,8 @@ class TestIntakeEngine:
 
     def test_completion_with_threshold(self):
         engine = IntakeEngine(threshold=0.0)
+        # language is a required sub (REQUIRED_SUBS), so a bare engine is never complete
+        engine.registry.channels["tech_stack"].sub_dimensions["language"].resolution = 0.9
         assert engine.is_complete()  # threshold=0 means everything is "resolved"
 
     def test_multiple_responses_accumulate(self):

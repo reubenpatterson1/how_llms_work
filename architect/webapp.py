@@ -198,6 +198,15 @@ def build_start():
         _shutil.copyfile(package, workspace_pkg)
         package_path = package
 
+    try:
+        _builder.parse_build_package(package_path)
+    except Exception as e:
+        import shutil as _shutil
+        _shutil.rmtree(workspace, ignore_errors=True)
+        if isinstance(e, ValueError):
+            return jsonify({"error": str(e)}), 400
+        return jsonify({"error": f"Invalid build package: {e}"}), 400
+
     cfg = _bdcfg.load()
     ollama = _builder.OllamaClient(base_url=cfg.ollama_base_url, model=cfg.ollama_model)
 
@@ -789,6 +798,13 @@ def api_decompose():
         registry = state["registry"]
         gen = SpecGenerator(registry)
         spec_text = gen.generate()
+
+    if phase == "poc":
+        lines = registry.channels["tech_stack"].constraints if "tech_stack" in registry.channels else []
+        try:
+            _builder._detect_language(lines)
+        except ValueError as e:
+            return jsonify({"ok": False, "error": str(e)}), 400
 
     try:
         plan = run_decompose_programmatic(spec_text, registry, phase=phase, llm_config=_global_config)

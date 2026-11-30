@@ -14,6 +14,12 @@ from dataclasses import dataclass, field
 from .channels import ChannelRegistry
 from .analyzer import ResponseAnalyzer, DimensionUpdate, Ambiguity
 
+REQUIRED_SUBS = {"tech_stack": {"language"}}
+LANGUAGE_QUESTION = (
+    "Which programming language/runtime should this be built in? "
+    "Supported for build: Python (Flask) or JavaScript (Node/Express)."
+)
+
 
 @dataclass
 class IntakeResult:
@@ -249,7 +255,27 @@ class IntakeEngine:
         qw = self._quality_weight
         return ch.quality * qw + ch.resolution * (1 - qw)
 
+    def _missing_required(self) -> list[tuple[str, str]]:
+        from .builder import _detect_language
+        if self._response_count == 0:
+            return []
+        missing = []
+        for ch_id, subs in REQUIRED_SUBS.items():
+            ch = self.registry.channels.get(ch_id)
+            if ch is None:
+                continue
+            if self._critical_channels and ch_id not in self._critical_channels:
+                continue
+            for sub in subs:
+                try:
+                    _detect_language(ch.constraints)
+                except ValueError:
+                    missing.append((ch_id, sub))
+        return missing
+
     def is_complete(self, threshold: float | None = None) -> bool:
+        if self._missing_required():
+            return False
         t = threshold if threshold is not None else self.threshold
         if self._critical_channels:
             # Phase-aware: only critical channels must hit threshold
@@ -264,6 +290,19 @@ class IntakeEngine:
         return list(self._snapshots)
 
     def _next_question(self) -> str:
+        missing = self._missing_required()
+        if missing and self._asked_questions.count(LANGUAGE_QUESTION) >= 2:
+            ch_id, sub = missing[0]
+            self.registry.update_resolution(
+                ch_id, sub, 0.9,
+                "Language: Python 3 with Flask (defaulted: no language chosen after 2 requests)",
+            )
+            missing = self._missing_required()
+        if missing:
+            self._last_targeted_channel_id = missing[0][0]
+            self._asked_questions.append(LANGUAGE_QUESTION)
+            return LANGUAGE_QUESTION
+
         # Only target critical channels if phase-aware
         if self._critical_channels:
             unresolved = [
