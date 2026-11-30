@@ -25,6 +25,7 @@ class BuildPackage:
     waves: list[list[dict]]
     language: str
     spec_slug: str  # K8s/DNS-safe slug derived from metadata.name; used as the resource-name root
+    secret_env: list[str] = field(default_factory=list)
 
 
 _SLUG_RE = re.compile(r"[^a-z0-9-]+")
@@ -99,6 +100,54 @@ def _derive_name_from_purpose(purpose_lines: list[str]) -> str | None:
     return None
 
 
+_CREDENTIAL_SEGMENTS = {
+    "KEY", "APIKEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PWD",
+    "APPID", "CREDENTIAL", "CREDENTIALS",
+}
+_NOT_CREDENTIAL_NAMES = {"YOUR_API_KEY", "EXAMPLE_API_KEY"}
+_SECRET_MARKER_RE = re.compile(
+    r"\bSecret env var:\s*(?:([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*)\b|(none)\b)"
+)
+_GENERIC_SECRET_NAMES = {"API_KEY", "APIKEY", "SECRET_KEY", "TOKEN", "KEY", "PASSWORD", "SECRET"}
+_API_KEY_LIKE_RE = re.compile(r"(?:^|_)(?:API_?KEY|APIKEY|APPID|API_?TOKEN)$")
+_UPPER_SNAKE_RE = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b")
+
+
+def _is_credential_name(n: str) -> bool:
+    up = n.upper()
+    if up in _NOT_CREDENTIAL_NAMES:
+        return False
+    return any(seg in _CREDENTIAL_SEGMENTS for seg in up.split("_"))
+
+
+def _secret_env_names(spec: dict, dag: dict) -> list[str]:
+    texts: list[str] = []
+    for items in (spec or {}).values():
+        if isinstance(items, list):
+            texts.extend(str(x) for x in items)
+    for comp in (dag or {}).values():
+        if not isinstance(comp, dict):
+            continue
+        texts.extend(str(x) for x in (comp.get("constraints") or []))
+        if comp.get("prompt"):
+            texts.append(str(comp["prompt"]))
+    markers: list[str] = []
+    any_marker = False
+    for text in texts:
+        for m in _SECRET_MARKER_RE.finditer(text):
+            any_marker = True
+            if m.group(1) and m.group(1).lower() != "none":
+                markers.append(m.group(1))
+    if any_marker:
+        return list(dict.fromkeys(markers))
+    found: list[str] = []
+    for text in texts:
+        for tok in _UPPER_SNAKE_RE.findall(text):
+            if _is_credential_name(tok) and tok not in _GENERIC_SECRET_NAMES:
+                found.append(tok)
+    return list(dict.fromkeys(found))
+
+
 def parse_build_package(path: str) -> BuildPackage:
     with open(path, "r") as f:
         data = yaml.safe_load(f)
@@ -122,6 +171,7 @@ def parse_build_package(path: str) -> BuildPackage:
         waves=waves,
         language=language,
         spec_slug=_slugify(name),
+        secret_env=_secret_env_names(spec, dag),
     )
 
 
@@ -186,8 +236,11 @@ def wrap_prompt(
     allowed_packages: list[str],
     target_relpath: str,
     spec: dict | None = None,
+    secret_names: list[str] | None = None,
 ) -> str:
     shape = _load_shape_template(component["type"], language)
+    if secret_names:
+        shape = re.sub(r"\b(?:EXAMPLE_API_KEY|API_KEY)\b", secret_names[0], shape)
     constraints_block = "\n".join(f"- {c}" for c in component.get("constraints", []))
     if not constraints_block:
         constraints_block = "- (none)"
@@ -208,6 +261,15 @@ def wrap_prompt(
             if excerpt:
                 extra += "Application spec (this file must implement all of it):\n" + excerpt + "\n\n"
         extra += "Rules for this file:\n" + "\n".join(f"- {r}" for r in rules) + "\n\n"
+
+    if secret_names:
+        accessor = (f"process.env.{secret_names[0]}" if language == "javascript"
+                    else f"os.environ.get('{secret_names[0]}')")
+        extra += (
+            "External API credential: read it only from this environment variable, "
+            "spelled exactly: " + ", ".join(secret_names) + ". Use " + accessor
+            + " and no other variable name for the API key.\n\n"
+        )
 
     return (
         "You are generating one source file. Output the file CONTENTS ONLY — "
@@ -292,10 +354,46 @@ def find_js_template_in_fstring(source: str) -> list[int]:
     return sorted(lines)
 
 
-def validate_generated_code(code: str, language: str) -> str | None:
-    """Return None if `code` is acceptable, else a one-line reason. Only Python is checked."""
-    if language != "python":
+_ENV_READ_RES = [
+    re.compile(r"""(?:os\.)?environ\.get\(\s*['"](\w+)['"]"""),
+    re.compile(r"""(?:os\.)?environ\[\s*['"](\w+)['"]\s*\]"""),
+    re.compile(r"""\bgetenv\(\s*['"](\w+)['"]"""),
+    re.compile(r"""process\.env\.(\w+)"""),
+    re.compile(r"""process\.env\[\s*['"](\w+)['"]\s*\]"""),
+]
+
+
+def _check_env_reads(code: str, language: str, secret_names: list[str] | None) -> str | None:
+    reads: list[str] = []
+    for rx in _ENV_READ_RES:
+        reads.extend(rx.findall(code))
+    credential_reads = [n for n in reads if _is_credential_name(n)]
+    if not secret_names:
+        if credential_reads:
+            print(f"[Builder] warning: code reads credential variable(s) {credential_reads} "
+                  "but the spec declares none", file=sys.stderr)
         return None
+    for bad in credential_reads:
+        if bad in secret_names:
+            continue
+        up = bad.upper()
+        if not (_API_KEY_LIKE_RE.search(up) or up in ("API_KEY", "KEY")):
+            print(f"[Builder] warning: code reads undeclared credential variable {bad!r}",
+                  file=sys.stderr)
+            continue
+        accessor = (f"process.env.{secret_names[0]}" if language == "javascript"
+                    else f"os.environ.get('{secret_names[0]}')")
+        return (f"it reads the environment variable {bad!r}, which the spec does not declare; "
+                f"the spec's credential variable(s): {', '.join(secret_names)}. "
+                f"Read it with {accessor} and use no other name for the API key")
+    return None
+
+
+def validate_generated_code(code: str, language: str, secret_names: list[str] | None = None) -> str | None:
+    """Return None if `code` is acceptable, else a one-line reason. Python gets syntax/stub checks;
+    both languages get the credential env-var check."""
+    if language != "python":
+        return _check_env_reads(code, language, secret_names)
     try:
         ast.parse(code)
     except (SyntaxError, ValueError) as e:
@@ -317,7 +415,7 @@ def validate_generated_code(code: str, language: str) -> str | None:
             return ("the text 'TODO' is forbidden anywhere in the file, including names such as TODOS "
                     "and titles; rename it")
         return f"it contains the forbidden text {found!r} (no TODOs, placeholders or stub values)"
-    return None
+    return _check_env_reads(code, language, secret_names)
 
 
 class OllamaError(Exception):
@@ -533,7 +631,8 @@ if __name__ == "__main__":
 '''
 
 
-def assemble_project(workspace: str, language: str, port: int, packages: list[str]) -> None:
+def assemble_project(workspace: str, language: str, port: int, packages: list[str],
+                     secret_names: list[str] | None = None) -> None:
     if language == "javascript":
         with open(os.path.join(workspace, "Dockerfile"), "w") as f:
             f.write(_DOCKERFILE_JS.format(port=port))
@@ -572,8 +671,9 @@ def assemble_project(workspace: str, language: str, port: int, packages: list[st
     else:
         raise ValueError(f"Unsupported language for assembly: {language}")
 
-    with open(os.path.join(workspace, ".env.example"), "w") as f:
-        f.write("OPENWEATHER_API_KEY=\n")
+    if secret_names:
+        with open(os.path.join(workspace, ".env.example"), "w") as f:
+            f.write("".join(f"{n}=\n" for n in secret_names))
 
 
 _LANG_TO_EXT = {"javascript": "js", "python": "py", "typescript": "ts"}
@@ -583,6 +683,27 @@ _DEFAULT_PACKAGES_BY_LANG = {
     "python": ["flask", "requests"],
     "typescript": ["express", "node-fetch", "dotenv"],
 }
+
+
+def read_credential_names(src_dir: str) -> list[str]:
+    """Credential-shaped env var names read by the .py/.js files under src_dir."""
+    names: list[str] = []
+    if not os.path.isdir(src_dir):
+        return names
+    for root, _, files in os.walk(src_dir):
+        for fn in sorted(files):
+            if not fn.endswith((".py", ".js")):
+                continue
+            try:
+                with open(os.path.join(root, fn), "r") as f:
+                    code = f.read()
+            except (OSError, UnicodeDecodeError):
+                continue
+            for rx in _ENV_READ_RES:
+                for n in rx.findall(code):
+                    if _is_credential_name(n) and n.upper() != "PORT":
+                        names.append(n)
+    return list(dict.fromkeys(names))
 
 
 def _allowed_packages(language: str, component: dict) -> list[str]:
@@ -630,6 +751,7 @@ def _build_component(
         allowed_packages=_allowed_packages(package.language, component),
         target_relpath=target_relpath,
         spec=package.spec,
+        secret_names=package.secret_env,
     )
     prompt = wrapped
     reason = ""
@@ -641,7 +763,7 @@ def _build_component(
             return {"component_id": component_id, "ok": False, "error": str(e)}
         try:
             cleaned = post_process_output(raw)
-            reason = validate_generated_code(cleaned, package.language) or ""
+            reason = validate_generated_code(cleaned, package.language, package.secret_env) or ""
         except PostProcessError as e:
             reason = str(e)
         if not reason:
@@ -710,6 +832,7 @@ def run_build(
             language=package.language,
             port=_LANG_TO_PORT[package.language],
             packages=_requirements_for(package),
+            secret_names=package.secret_env,
         )
 
     total_ms = int((time.time() - started) * 1000)

@@ -333,6 +333,7 @@ def deploy_page():
     if not os.path.exists(pkg_path):
         return (f"Workspace {run_id} missing _package.yaml — re-run build", 404)
     package = _builder.parse_build_package(pkg_path)
+    secret_env = package.secret_env or _builder.read_credential_names(os.path.join(workspace, "src"))
     run_short = run_id[:6]
     resource_name = f"{package.spec_slug}-{run_short}"  # e.g. "hello-world-abc123"
 
@@ -353,6 +354,7 @@ def deploy_page():
         port=port,
         host=host,
         healthcheck_path=healthcheck_path,
+        secret_env=secret_env,
     )
     return render_template("deploy.html", run_id=run_id, rendered_yaml=rendered, host=host, image=image)
 
@@ -367,6 +369,7 @@ def _resolve_deploy_fields(run_id: str):
     if not os.path.exists(pkg_path):
         return None, f"Workspace {run_id} missing _package.yaml — re-run build"
     package = _builder.parse_build_package(pkg_path)
+    secret_env = package.secret_env or _builder.read_credential_names(os.path.join(workspace, "src"))
     run_short = run_id[:6]
     resource_name = f"{package.spec_slug}-{run_short}"
     cfg = _bdcfg.load()
@@ -378,6 +381,7 @@ def _resolve_deploy_fields(run_id: str):
         "port": _deployer.derive_port(workspace) or 3000,
         "host": f"{resource_name}-{cfg.default_namespace}.tools.fubotv.net",
         "healthcheck_path": _deployer.derive_healthcheck_path(workspace) or "/",
+        "secret_env": secret_env,
     }, None
 
 
@@ -395,7 +399,11 @@ def deploy_render():
         rendered = _deployer.render_yaml_text(template=template_text, **fields)
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
-    return jsonify({"yaml": rendered, "host": fields["host"]})
+    resp = {"yaml": rendered, "host": fields["host"]}
+    if fields.get("secret_env") and "{{secret_env}}" not in template_text:
+        resp["warnings"] = ["The template has no {{secret_env}} placeholder; "
+                            "credential env vars were not injected"]
+    return jsonify(resp)
 
 
 @app.post("/deploy/image-build")
@@ -569,6 +577,7 @@ def _process_send(sid: str, user_response: str) -> dict:
     # Feed response into engine's context for contextual question generation
     engine._app_description += " " + user_response
     engine._response_count += 1
+    engine.capture_secret_name(user_response)
     engine.apply_dismissal_if_needed(user_response)
 
     # Get next question (uses LLM for context-aware questions when available)

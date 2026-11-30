@@ -16,6 +16,7 @@ def test_stock_template_has_openweather_secret_env():
         port=3000,
         host="sample-app-training.tools.fubotv.net",
         healthcheck_path="/healthz",
+        secret_env=["OPENWEATHER_API_KEY"],
     )
     assert "secretKeyRef" in rendered
     assert "name: sample-app-openweather" in rendered
@@ -36,7 +37,7 @@ def test_decompose_continue_link_goes_to_build():
 def test_deploy_js_handoff_panel_text():
     text = open(os.path.join(STATIC, "deploy.js")).read()
     for needle in ["--context vat-dev", "AWS_PROFILE=fubo-tools",
-                   "create secret generic", "-openweather", "HTTPS only"]:
+                   "create secret generic", "secretKeyRef", "HTTPS only"]:
         assert needle in text
 
 
@@ -59,7 +60,7 @@ def test_build_js_guards_continue_link_on_failures():
 
 def test_templates_cache_bust_scripts():
     assert "?v=20261105c" in _read("templates/build.html")
-    assert "?v=20261105b" in _read("templates/deploy.html")
+    assert "?v=20261130a" in _read("templates/deploy.html")
 
 
 def test_build_js_single_deploy_link():

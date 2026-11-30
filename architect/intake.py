@@ -20,6 +20,56 @@ LANGUAGE_QUESTION = (
     "Supported for build: Python (Flask) or JavaScript (Node/Express)."
 )
 
+SECRET_QUESTION = (
+    "This app calls an external API or service that needs a credential (API key or token). "
+    "What environment variable name should the app read it from? Reply with the exact name, "
+    "e.g. OPENWEATHER_API_KEY, or say 'no key needed' if the service needs no credential."
+)
+
+_SERVICE_STEMS = [
+    (re.compile(r"\bopen[\s_-]?weather(?:[\s_-]?map)?\b", re.IGNORECASE), "OPENWEATHER"),
+    (re.compile(r"\bmapbox\b", re.IGNORECASE), "MAPBOX"),
+    (re.compile(r"\bgoogle\s+maps\b", re.IGNORECASE), "GOOGLE_MAPS"),
+    (re.compile(r"\bstripe\b", re.IGNORECASE), "STRIPE"),
+    (re.compile(r"\btwilio\b", re.IGNORECASE), "TWILIO"),
+    (re.compile(r"\bsendgrid\b", re.IGNORECASE), "SENDGRID"),
+    (re.compile(r"\bopenai\b", re.IGNORECASE), "OPENAI"),
+    (re.compile(r"\banthropic\b", re.IGNORECASE), "ANTHROPIC"),
+    (re.compile(r"\bspotify\b", re.IGNORECASE), "SPOTIFY"),
+    (re.compile(r"\bnews\s?api\b", re.IGNORECASE), "NEWSAPI"),
+    (re.compile(r"\balpha\s?vantage\b", re.IGNORECASE), "ALPHAVANTAGE"),
+    (re.compile(r"\bgithub\s+api\b", re.IGNORECASE), "GITHUB"),
+]
+
+_CREDENTIAL_API_RES = [
+    re.compile(
+        r"\b(?:api[\s_-]?keys?|apikey|api[\s_-]?tokens?|access[\s_-]?tokens?|bearer\s+tokens?"
+        r"|client[\s_-]?secrets?|secret[\s_-]?keys?)\b",
+        re.IGNORECASE,
+    ),
+    *[rx for rx, _ in _SERVICE_STEMS],
+    re.compile(
+        r"\b(?:external|third[\s-]?party|upstream|remote)\s+(?:[\w.-]+\s+){0,2}(?:api|service)s?\b",
+        re.IGNORECASE,
+    ),
+]
+
+_NO_KEY_RE = re.compile(
+    r"\bno\s+(?:api[\s_]+)?(?:key|token|secret|credential)s?\b|\bkeyless\b"
+    r"|\b(?:key|token|credential)s?\s+(?:is\s+|are\s+)?not\s+(?:needed|required)\b"
+    r"|\bdoesn'?t\s+(?:need|require)\s+(?:an?\s+)?(?:api\s+)?(?:key|token|credential)"
+    r"|\bdoesn'?t\s+need\s+(?:one|any)\b|\bno\s+external\s+(?:api|service)"
+    r"|\bthere\s+is\s+no\s+(?:external\s+)?(?:api|service)",
+    re.IGNORECASE,
+)
+_BARE_NO_RE = re.compile(r"^(?:none|n/?a|no|nope|nothing|not needed)\.?$", re.IGNORECASE)
+_GENERIC_SECRET_NAMES = {"API_KEY", "APIKEY", "SECRET_KEY", "TOKEN", "KEY", "PASSWORD", "SECRET"}
+
+_SECRET_MARKER_PREFIX = "Secret env var:"
+_UPPER_NAME_RE = re.compile(r"\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b")
+_ANY_NAME_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b")
+_WHOLE_NAME_RE = re.compile(r"^(?=.{3,}$)[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$")
+
 
 @dataclass
 class IntakeResult:
@@ -223,6 +273,7 @@ class IntakeEngine:
             )
 
         self._response_count += 1
+        self.capture_secret_name(response)
         self.apply_dismissal_if_needed(response)
 
         # Accumulate app context from responses
@@ -255,6 +306,65 @@ class IntakeEngine:
         qw = self._quality_weight
         return ch.quality * qw + ch.resolution * (1 - qw)
 
+    def _has_secret_marker(self) -> bool:
+        ch = self.registry.channels.get("tech_stack")
+        if ch is None:
+            return False
+        return any(c.startswith(_SECRET_MARKER_PREFIX) for c in ch.constraints)
+
+    def _secret_scan_text(self) -> str:
+        parts = [self._app_description]
+        for ch in self.registry.channels.values():
+            parts.extend(ch.constraints)
+        return " ".join(parts)
+
+    def _needs_secret_name(self) -> bool:
+        if self._critical_channels and "tech_stack" not in self._critical_channels:
+            return False
+        if self._has_secret_marker():
+            return False
+        text = self._secret_scan_text()
+        return any(rx.search(text) for rx in _CREDENTIAL_API_RES)
+
+    def _record_secret_marker(self, text: str) -> None:
+        ch = self.registry.channels.get("tech_stack")
+        if ch is None or "language" not in ch.sub_dimensions:
+            return
+        current = ch.sub_dimensions["language"].resolution
+        self.registry.update_resolution("tech_stack", "language", current, text)
+
+    def capture_secret_name(self, response: str) -> None:
+        """Record the user's credential env var name (or 'no key needed') as a tech_stack marker."""
+        if self._has_secret_marker():
+            return
+        from .builder import _is_credential_name
+        asked = bool(self._asked_questions) and self._asked_questions[-1] == SECRET_QUESTION
+        if asked:
+            stripped = response.strip()
+            if _NO_KEY_RE.search(response) or _BARE_NO_RE.match(stripped):
+                self._record_secret_marker(
+                    f"{_SECRET_MARKER_PREFIX} none (user said the external service needs no credential)"
+                )
+                return
+            names = [t for t in _UPPER_NAME_RE.findall(response) if _is_credential_name(t)]
+            if not names:
+                names = [t.upper() for t in _ANY_NAME_RE.findall(response)
+                         if _is_credential_name(t.upper())]
+            if not names:
+                whole = stripped.upper()
+                if _WHOLE_NAME_RE.match(whole) and _is_credential_name(whole):
+                    names = [whole]
+        else:
+            names = [t for t in _UPPER_NAME_RE.findall(response)
+                     if _is_credential_name(t) and t not in _GENERIC_SECRET_NAMES]
+        if names:
+            for name in dict.fromkeys(names):
+                self._record_secret_marker(
+                    f"{_SECRET_MARKER_PREFIX} {name} (read the credential from this "
+                    "environment variable; never hard-code it)"
+                )
+            return
+
     def _missing_required(self) -> list[tuple[str, str]]:
         from .builder import _detect_language
         if self._response_count == 0:
@@ -271,6 +381,8 @@ class IntakeEngine:
                     _detect_language(ch.constraints)
                 except ValueError:
                     missing.append((ch_id, sub))
+        if self._needs_secret_name():
+            missing.append(("tech_stack", "secret_env"))
         return missing
 
     def is_complete(self, threshold: float | None = None) -> bool:
@@ -291,17 +403,33 @@ class IntakeEngine:
 
     def _next_question(self) -> str:
         missing = self._missing_required()
-        if missing and self._asked_questions.count(LANGUAGE_QUESTION) >= 2:
-            ch_id, sub = missing[0]
+        lang_missing = [m for m in missing if m[1] == "language"]
+        if lang_missing and self._asked_questions.count(LANGUAGE_QUESTION) >= 2:
+            ch_id, sub = lang_missing[0]
             self.registry.update_resolution(
                 ch_id, sub, 0.9,
                 "Language: Python 3 with Flask (defaulted: no language chosen after 2 requests)",
             )
             missing = self._missing_required()
+        if ("tech_stack", "secret_env") in missing and self._asked_questions.count(SECRET_QUESTION) >= 2:
+            text = self._secret_scan_text()
+            stem = next((st for rx, st in _SERVICE_STEMS if rx.search(text)), None)
+            if stem:
+                self._record_secret_marker(
+                    f"{_SECRET_MARKER_PREFIX} {stem}_API_KEY "
+                    "(defaulted: no variable name given after 2 requests)"
+                )
+            else:
+                self._record_secret_marker(
+                    f"{_SECRET_MARKER_PREFIX} none (no variable name given after 2 requests; "
+                    "assuming no credential is needed)"
+                )
+            missing = self._missing_required()
         if missing:
             self._last_targeted_channel_id = missing[0][0]
-            self._asked_questions.append(LANGUAGE_QUESTION)
-            return LANGUAGE_QUESTION
+            question = LANGUAGE_QUESTION if missing[0][1] == "language" else SECRET_QUESTION
+            self._asked_questions.append(question)
+            return question
 
         # Only target critical channels if phase-aware
         if self._critical_channels:

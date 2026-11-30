@@ -22,9 +22,16 @@ def test_javascript_assembly_produces_dockerfile_and_package_json(tmp_path):
     assert "node-fetch" in pkg_data["dependencies"]
     assert pkg_data["type"] == "module"
 
-    assert (workspace / ".env.example").exists()
-    env = (workspace / ".env.example").read_text()
-    assert "OPENWEATHER_API_KEY=" in env
+    assert not (workspace / ".env.example").exists()
+
+
+def test_assembly_writes_env_example_for_declared_names(tmp_path):
+    workspace = tmp_path / "ws"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src" / "app.py").write_text("from flask import Flask\napp = Flask(__name__)\n")
+    assemble_project(str(workspace), language="python", port=5000, packages=["flask"],
+                     secret_names=["X_KEY"])
+    assert (workspace / ".env.example").read_text() == "X_KEY=\n"
 
 
 def test_python_assembly_produces_dockerfile_and_requirements(tmp_path):

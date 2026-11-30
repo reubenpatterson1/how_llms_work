@@ -8,6 +8,38 @@ import time
 import requests
 
 
+_SECRET_SUFFIX_RE = re.compile(
+    r"_(?:api_key|apikey|key|token|secret|password|passwd|pwd|appid|credentials?)$"
+)
+
+
+def _dns_part(s: str) -> str:
+    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9-]", "-", s.lower())).strip("-")
+
+
+def _secret_env_block(name: str, secret_env) -> str:
+    if not secret_env:
+        return ""
+    block = "  env:\n"
+    used: set[str] = set()
+    for n in secret_env:
+        low = n.lower()
+        suffix = _dns_part(_SECRET_SUFFIX_RE.sub("", low))
+        if not suffix or suffix in used:
+            suffix = _dns_part(low) or "secret"
+        suffix = _dns_part(suffix[: max(1, 62 - len(name))])
+        used.add(suffix)
+        block += (
+            f"    - name: {n}\n"
+            f"      valueFrom:\n"
+            f"        secretKeyRef:\n"
+            f"          name: {name}-{suffix}\n"
+            f"          key: {n}\n"
+            f"          optional: true\n"
+        )
+    return block
+
+
 def render_yaml_text(
     template: str,
     name: str,
@@ -16,12 +48,17 @@ def render_yaml_text(
     port: int,
     host: str,
     healthcheck_path: str,
+    secret_env=(),
 ) -> str:
     if not healthcheck_path:
         raise ValueError(
             "healthcheck_path is required — must be derived from the generated app, "
             "not defaulted (see spec §6 step 1)"
         )
+    block = _secret_env_block(name, secret_env)
+    template = template.replace("{{secret_env}}\n", block).replace(
+        "{{secret_env}}", block[:-1] if block.endswith("\n") else block
+    )
     return (
         template
         .replace("{{name}}", name)
@@ -41,6 +78,7 @@ def render_yaml(
     port: int,
     host: str,
     healthcheck_path: str,
+    secret_env=(),
 ) -> str:
     with open(template_path, "r") as f:
         template = f.read()
@@ -52,6 +90,7 @@ def render_yaml(
         port=port,
         host=host,
         healthcheck_path=healthcheck_path,
+        secret_env=secret_env,
     )
 
 
