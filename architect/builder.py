@@ -27,21 +27,46 @@ class BuildPackage:
     spec_slug: str  # K8s/DNS-safe slug derived from metadata.name; used as the resource-name root
 
 
-_LANG_KEYWORDS = {
-    "javascript": ["javascript", "js", "node"],
-    "python": ["python", "py"],
-    "typescript": ["typescript", "ts"],
-}
-
 _SLUG_RE = re.compile(r"[^a-z0-9-]+")
 
 
+_TS_ERROR = "Unsupported language 'typescript' in tech_stack; supported: Python (Flask) or JavaScript (Node/Express)"
+_EXPLICIT_LANG_RE = re.compile(r"\blanguage\b\s*[:=\-]\s*([A-Za-z.+#]+)", re.IGNORECASE)
+_PY_TOKENS = {"python", "py", "python3"}
+_JS_TOKENS = {"javascript", "js", "node", "nodejs", "node.js"}
+_PY_RE = re.compile(r"\b(python3?|flask|django|fastapi)\b", re.IGNORECASE)
+_JS_RE = re.compile(r"\b(javascript|node(?:\.js|js)?|express)\b|(?<![\w.])js\b", re.IGNORECASE)
+_TS_RE = re.compile(r"\btypescript\b", re.IGNORECASE)
+
+
 def _detect_language(tech_stack_lines: list[str]) -> str:
-    joined = " ".join(tech_stack_lines).lower()
-    for lang, keywords in _LANG_KEYWORDS.items():
-        if any(k in joined for k in keywords):
-            return lang
-    raise ValueError(f"Could not detect language from tech_stack: {tech_stack_lines}")
+    for line in tech_stack_lines:
+        m = _EXPLICIT_LANG_RE.search(line)
+        if not m:
+            continue
+        token = m.group(1).lower()
+        if token in _PY_TOKENS:
+            return "python"
+        if token in _JS_TOKENS:
+            return "javascript"
+        raise ValueError(
+            f"Unsupported language '{token}' in tech_stack; supported: Python (Flask) or JavaScript (Node/Express)"
+        )
+    joined = " ".join(tech_stack_lines)
+    py = _PY_RE.search(joined)
+    js = _JS_RE.search(joined)
+    if py and js:
+        return "python" if py.start() < js.start() else "javascript"
+    if py:
+        return "python"
+    if js:
+        return "javascript"
+    if _TS_RE.search(joined):
+        raise ValueError(_TS_ERROR)
+    raise ValueError(
+        f"Could not detect a programming language in tech_stack {tech_stack_lines!r}. "
+        "Add a line such as 'Python 3 with Flask' or 'JavaScript (Node/Express)' to the Tech Stack section."
+    )
 
 
 def _slugify(name: str) -> str:
