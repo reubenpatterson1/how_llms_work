@@ -18,56 +18,52 @@ const C = {
 const REQUIREMENTS = [
   {
     id: 1,
-    text: "Page displays animated 'Hello, World!' text on load",
+    text: "units=metric is sent to OpenWeather and echoed in the response",
     covered: true,
-    tests: [
-      "renders Hello World text on mount",
-      "animation starts automatically",
-    ],
+    tests: ["test_units_metric_passed_upstream_and_echoed"],
   },
   {
     id: 2,
-    text: "Animation uses typewriter effect letter-by-letter",
+    text: "A request without units uses imperial",
     covered: true,
-    tests: ["text appears letter by letter over animation duration"],
+    tests: ["test_units_default_is_imperial"],
   },
   {
     id: 3,
-    text: "Reset button replays the animation from start",
+    text: "An invalid units value returns 400 and makes no upstream call",
     covered: true,
-    tests: ["clicking reset restarts animation from first character"],
+    tests: ["test_units_invalid_returns_400"],
   },
   {
     id: 4,
-    text: "City dropdown shows 15 US cities",
+    text: "Success response has exactly city, temp, units and description (temp_f removed)",
     covered: true,
-    tests: ["dropdown contains exactly 15 city options"],
+    tests: [
+      "test_units_metric_passed_upstream_and_echoed",
+      "test_units_default_is_imperial",
+    ],
   },
   {
     id: 5,
-    text: "Selecting a city fetches weather from api.weather.gov",
+    text: "Page has a °F/°C toggle that refetches with the chosen unit",
     covered: true,
-    tests: [
-      "selecting city triggers fetch to api.weather.gov/points/{lat},{lon}",
-    ],
+    tests: ["test_page_has_units_toggle_and_no_client_side_conversion"],
   },
   {
     id: 6,
-    text: "Weather display shows temperature and conditions",
+    text: "Page shows the server's number unchanged, with no client-side conversion",
     covered: true,
-    tests: [
-      "weather card displays temperature in Fahrenheit and condition text",
-    ],
+    tests: ["test_page_has_units_toggle_and_no_client_side_conversion"],
   },
   {
     id: 7,
-    text: "API requests include User-Agent header",
+    text: "Unknown city still returns 404 'city not found'",
     covered: false,
     tests: [],
   },
   {
     id: 8,
-    text: "Error state shown when API request fails",
+    text: "Upstream timeout or error still returns 502 'weather service unavailable'",
     covered: false,
     tests: [],
   },
@@ -174,8 +170,7 @@ export default function FunctionalTestViz() {
           lineHeight: 1.5,
         }}
       >
-        Hello World Weather App — click a requirement to see its mapped test
-        cases.
+        Path B units change: click a requirement to see the real tests that check it.
       </p>
 
       {/* Two-panel layout with SVG overlay */}
@@ -417,7 +412,7 @@ export default function FunctionalTestViz() {
               </div>
               <div style={{ fontSize: 13, color: C.textDim, lineHeight: 1.5 }}>
                 No tests cover this requirement. This is a blind spot in the
-                LLM-generated test suite.
+                Path B suite.
               </div>
             </div>
           )}
@@ -494,9 +489,7 @@ export default function FunctionalTestViz() {
             lineHeight: 1.55,
           }}
         >
-          LLM-generated tests covered observable behavior but missed protocol
-          requirements (User-Agent) and error handling — two of the most common
-          blind spots.
+          The real Path B suite covers every new behavior but not the unchanged 404 and 502 paths: the spec says they must not change, yet no test enforces it.
         </p>
       </div>
     </div>

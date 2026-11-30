@@ -8,125 +8,99 @@ const C = {
 
 const STAGES = [
   {
-    id: 'commit', label: 'Commit', runtime: '15s',
+    id: 'test', label: 'Test', runtime: '30s',
     logs: [
-      '$ git push origin main',
-      'Pipeline triggered: abc1234',
-      'Checking out repository...',
-      'Installing dependencies via npm ci...',
-      'Running linter: eslint src/**/*.{js,jsx}',
+      'Simulated run of the intended workflow (design preview, not a real log)',
+      'push to staging (merge of the units PR): job test',
+      'pip install -r requirements.txt pytest',
+      'python -m pytest -q',
+      '....                                                                     [100%]',
+      '4 passed',
     ]
   },
   {
-    id: 'lint', label: 'Lint', runtime: '30s',
+    id: 'build', label: 'Build', runtime: '1m',
     logs: [
-      'ESLint v9.25.0',
-      'Scanning 14 files...',
-      'src/fetchWeather.js — OK',
-      'src/App.jsx — OK',
-      'src/components/WeatherCard.jsx — OK',
-      'No problems found. Lint passed.',
+      'job deploy: needs test (passed), event push, ref refs/heads/staging',
+      'configure-aws-credentials: assume <TRAINING_ROLE_ARN> with the job OIDC token',
+      'amazon-ecr-login: logged in to <registry>',
+      'docker buildx build --platform linux/amd64 -t <registry>/architect-builds/app:llm-wx-<login>-<short-sha> .',
+      'image built',
     ]
   },
   {
-    id: 'tests', label: 'Tests', runtime: '2m',
+    id: 'push', label: 'Push', runtime: '30s',
     logs: [
-      'Running test suite...',
-      'PASS src/__tests__/fetchWeather.test.js',
-      '  ✓ returns weather data for valid city (42ms)',
-      '  ✓ throws on network error (8ms)',
-      '  ✓ handles empty response gracefully (5ms)',
-      'PASS src/__tests__/MockWeatherService.test.js',
-      'Tests: 6 passed, 0 failed. Coverage: 84%',
+      'pushing <registry>/architect-builds/app:llm-wx-<login>-<short-sha>',
+      'layers pushed',
+      'tag llm-wx-<login>-<short-sha> is in ECR',
     ]
   },
   {
-    id: 'build', label: 'Build', runtime: '3m',
+    id: 'apply', label: 'Apply', runtime: '15s',
     logs: [
-      'vite build --mode production',
-      'Bundling 23 modules...',
-      'src/index.css — 2.4KB',
-      'src/App.jsx → dist/assets/App-8f3c2b.js — 48.2KB',
-      'dist/index.html — 0.6KB',
-      'Build complete. Total size: 287KB (under 500KB limit)',
+      'aws eks update-kubeconfig --name vat-development-blue --region us-east-1',
+      'render deploy/app.yaml: __APP_NAME__, __IMAGE__, __HOST__ replaced',
+      'kubectl apply -f - (namespace: training)',
+      'application.app.smo.tools.fubotv.net/llm-wx-<login> configured',
     ]
   },
   {
-    id: 'staging', label: 'Staging', runtime: '4m',
+    id: 'rollout', label: 'Rollout check', runtime: '1m',
     logs: [
-      'Deploying to staging environment...',
-      'Docker image pushed: weather-app:abc1234',
-      'Staging deploy complete: https://staging.weather-app.internal',
-      'Running smoke tests against staging...',
-      'GET /api/weather?city=Chicago — 200 OK (312ms)',
-      'GET /api/weather?city=London — 200 OK (287ms)',
-      'LLM API health check: Anthropic API — OK',
-      'All smoke tests passed.',
-    ]
-  },
-  {
-    id: 'production', label: 'Production', runtime: '5m',
-    logs: [
-      'Manual approval received: rpatterson@fubo.tv',
-      'Initiating canary deployment (5% traffic)...',
-      'Monitoring error rate for 15 minutes...',
-      'Error rate: 0.02% (baseline: 0.03%) — OK',
-      'Promoting to 100% traffic...',
-      'Production deploy complete: https://weather-app.fubo.tv',
-      'Pipeline succeeded in 14m 45s.',
+      'attempt 1: deployment image=<registry>/architect-builds/app:llm-wx-<login>-<previous-sha>',
+      'attempt 2: deployment image=<registry>/architect-builds/app:llm-wx-<login>-<short-sha>',
+      'deployment "llm-wx-<login>" successfully rolled out',
+      'deployed=<registry>/architect-builds/app:llm-wx-<login>-<short-sha>',
+      'deployed image equals pushed image. Deploy complete.',
     ]
   }
 ]
 
 const FAILURE_OPTIONS = [
   { value: 'none', label: 'No failure (success)' },
-  { value: 'lint', label: 'Lint fails' },
-  { value: 'tests', label: 'Tests fail' },
-  { value: 'build', label: 'Build fails' },
-  { value: 'staging', label: 'Staging smoke test fails' },
-  { value: 'production', label: 'Production deploy fails' },
+  { value: 'test', label: 'Tests fail (deploy never starts)' },
+  { value: 'build', label: 'Build fails (role cannot be assumed)' },
+  { value: 'push', label: 'Push fails (ECR access denied)' },
+  { value: 'apply', label: 'Apply fails (wrong namespace)' },
+  { value: 'rollout', label: 'Rollout check fails (stale image)' },
 ]
 
 const FAILURE_LOGS = {
-  lint: [
-    'ESLint v9.25.0',
-    'Scanning 14 files...',
-    'src/fetchWeather.js — OK',
-    'src/App.jsx:42:5 — error: no-unused-vars — \'apiKey\' is defined but never used',
-    'src/App.jsx:87:12 — error: react-hooks/exhaustive-deps — missing dependency \'cityList\'',
-    '2 errors found. LINT FAILED.',
-  ],
-  tests: [
-    'Running test suite...',
-    'PASS src/__tests__/fetchWeather.test.js',
-    'FAIL src/__tests__/MockWeatherService.test.js',
-    '  ✗ returns structured JSON for LLM prompt (timeout after 5000ms)',
-    '  ✗ handles empty model response (expected Array, got null)',
-    'Tests: 4 passed, 2 failed. TESTS FAILED.',
+  test: [
+    'Simulated run for illustration, not a real log.',
+    'push to staging (merge of the units PR): job test',
+    'python -m pytest -q',
+    '.F..                                                                     [100%]',
+    'FAILED tests/test_units.py::test_units_invalid_returns_400 - assert 200 == 400',
+    '1 failed, 3 passed',
+    'TESTS FAILED: deploy needs test, so it never starts.',
   ],
   build: [
-    'vite build --mode production',
-    'Bundling 23 modules...',
-    'ERROR: Failed to resolve import "openai" from "src/llmSummary.js"',
-    'Did you install the package? Run: npm install openai',
-    'Build failed with 1 error. BUILD FAILED.',
+    'job deploy: needs test (passed), event push, ref refs/heads/staging',
+    'configure-aws-credentials: assume <TRAINING_ROLE_ARN> with the job OIDC token',
+    'Could not assume role with OIDC: Not authorized to perform sts:AssumeRoleWithWebIdentity',
+    'The role trust policy does not accept this repository.',
+    'BUILD FAILED: no credentials, so nothing was built or pushed.',
   ],
-  staging: [
-    'Deploying to staging environment...',
-    'Docker image pushed: weather-app:abc1234',
-    'Staging deploy complete: https://staging.weather-app.internal',
-    'Running smoke tests against staging...',
-    'GET /api/weather?city=Chicago — 503 Service Unavailable',
-    'GET /api/weather?city=London — 503 Service Unavailable',
-    'api.weather.gov appears to be down. STAGING SMOKE TEST FAILED.',
+  push: [
+    'pushing <registry>/architect-builds/app:llm-wx-<login>-<short-sha>',
+    'denied: not authorized to perform ecr:PutImage on repository architect-builds/app',
+    'PUSH FAILED: the role lacks ECR push. The platform owner fixes the role; no keys go in the repo.',
   ],
-  production: [
-    'Manual approval received: rpatterson@fubo.tv',
-    'Initiating canary deployment (5% traffic)...',
-    'Monitoring error rate for 15 minutes...',
-    'Error rate: 8.3% (threshold: 1.0%) — EXCEEDED',
-    'Auto-rollback triggered. Reverting to previous version...',
-    'Rollback complete. PRODUCTION DEPLOY FAILED.',
+  apply: [
+    'aws eks update-kubeconfig --name vat-development-blue --region us-east-1',
+    'render deploy/app.yaml (edited to namespace: default)',
+    'Error from server (Forbidden): cannot create resource "applications" in namespace "default"',
+    'APPLY FAILED: the role may change only namespace training. Fix the manifest.',
+  ],
+  rollout: [
+    'attempt 1: deployment image=<registry>/architect-builds/app:llm-wx-<login>-<previous-sha>',
+    'attempt 2: deployment image=<registry>/architect-builds/app:llm-wx-<login>-<previous-sha>',
+    'attempt 36: deployment image=<registry>/architect-builds/app:llm-wx-<login>-<previous-sha>',
+    'deployment "llm-wx-<login>" successfully rolled out',
+    'deployed=<registry>/architect-builds/app:llm-wx-<login>-<previous-sha>',
+    'ROLLOUT CHECK FAILED: rollout was green, but the cluster still runs the previous tag.',
   ]
 }
 

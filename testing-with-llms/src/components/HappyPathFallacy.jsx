@@ -18,83 +18,83 @@ const C = {
 const font = "'IBM Plex Sans', sans-serif";
 
 const happyPathTests = [
-  { id: 1, label: "Animation plays 'Hello, World!' on page load" },
-  { id: 2, label: "Reset button restarts animation" },
-  { id: 3, label: "City dropdown shows 15 cities" },
-  { id: 4, label: "Selecting Denver fetches weather data" },
-  { id: 5, label: "Weather card displays temperature" },
+  { id: 1, label: "GET /api/weather?city=Austin&units=metric returns 200" },
+  { id: 2, label: "Response includes a temp field" },
+  { id: 3, label: "Response echoes units: metric" },
+  { id: 4, label: "Request without units returns 200" },
+  { id: 5, label: "Page has a °F/°C toggle button" },
 ];
 
 const edgeCases = [
   {
     id: 6,
-    label: "API returns 429 rate limit",
-    expected: "Show retry message with countdown timer",
-    actual: "Unhandled error crashes the component — user sees white screen",
-    why: "LLM training data overwhelmingly shows successful API calls. Rate limiting patterns appear in backend code, rarely in frontend test suites the model was trained on.",
+    label: "units=kelvin",
+    expected: "400 {\"error\": \"units must be imperial or metric\"} and no upstream call",
+    actual: "If untested: the value can be forwarded upstream unchecked, and the page labels whatever number comes back as °F",
+    why: "LLM test suites exercise the values the feature was built for. An unsupported value is outside the prompt, so it is outside the tests.",
   },
   {
     id: 7,
-    label: "Network drops mid-request",
-    expected: "Timeout message after 10 seconds with retry button",
-    actual: "Infinite loading spinner — no timeout configured",
-    why: "Fetch examples in training data almost never include AbortController or timeout logic. The 'happy path' fetch pattern is vastly overrepresented.",
+    label: "units=Metric (wrong case)",
+    expected: "400: the spec makes units case-sensitive",
+    actual: "If untested: a lenient lower() slips in, and the API silently accepts values the spec rejects",
+    why: "Models often 'helpfully' normalize input. Only a test written from the spec notices that the contract changed.",
   },
   {
     id: 8,
-    label: "City name with apostrophe (O'Fallon)",
-    expected: "Proper URL encoding of special characters",
-    actual: "City not in dropdown, but URL encoding is untested for edge-case characters",
-    why: "LLM test generators pick common city names (Denver, Chicago). They don't think adversarially about string encoding because training examples use simple inputs.",
+    label: "units= (present but empty)",
+    expected: "400, the same as any other invalid value",
+    actual: "If untested: an empty string is treated like a missing parameter and defaults to imperial",
+    why: "Absent and empty look alike in generated code. The spec separates them; a happy-path suite never sends either.",
   },
   {
     id: 9,
-    label: "Double-click reset during animation",
-    expected: "Single clean restart of the animation",
-    actual: "Animation stutters — two animation frames run simultaneously",
-    why: "Training data tests button clicks as single discrete events. Rapid interaction patterns are rarely represented in example test suites.",
+    label: "Kelvin conversion left in place",
+    expected: "Server returns OpenWeather's value in the requested unit, rounded to 1 decimal",
+    actual: "If untested: units=metric is sent upstream AND the old Kelvin-to-°F formula still runs, so every temperature is wrong",
+    why: "The model adds the new parameter but keeps the old code path. Asserting the exact returned number for a known mocked input catches it.",
   },
   {
     id: 10,
-    label: "Select city while weather is loading",
-    expected: "Cancel previous request, fetch new city",
-    actual: "Race condition — wrong city's weather displayed when first request resolves after second",
-    why: "Race conditions require understanding temporal ordering. LLM tests are sequential by nature and don't model concurrent async operations.",
+    label: "Page still reads data.temp_f",
+    expected: "Page reads data.temp and picks the symbol from data.units",
+    actual: "If untested: the page shows 'Temperature: undefined°F' because temp_f no longer exists",
+    why: "Server and page change together in Path B. A suite that tests only the API never loads the page.",
   },
   {
     id: 11,
-    label: "Browser back button during load",
-    expected: "Clean navigation, abort pending fetch",
-    actual: "Memory leak from abandoned fetch — setState called on unmounted component",
-    why: "Component lifecycle cleanup is an intermediate React pattern. LLM-generated tests rarely simulate navigation away from a component mid-operation.",
+    label: "Page converts the number itself",
+    expected: "No conversion math in the page: the server's number plus a symbol",
+    actual: "If untested: the page multiplies by 1.8 and adds 32 on top of a server value that is already converted (Part 4's run-4 bug)",
+    why: "Client-side conversion is a very common tutorial pattern, so models reach for it even when the server already did the work.",
   },
   {
     id: 12,
-    label: "Screen reader announces weather",
-    expected: "aria-live region announces weather updates",
-    actual: "No accessibility markup — screen reader users get no feedback",
-    why: "Accessibility testing is underrepresented in training data. Most example test suites focus on visual output, not assistive technology compatibility.",
+    label: "units not passed upstream",
+    expected: "The upstream call's params include units",
+    actual: "If untested: the response says metric while the number is in another unit",
+    why: "Echoing units back is visible in the response; forgetting to send it upstream is not. Only an assertion on the mock's call arguments sees it.",
   },
   {
     id: 13,
-    label: "Slow 3G connection (5s+ latency)",
-    expected: "Visible loading indicator within 200ms",
-    actual: "No loading state shown — user thinks app is broken and clicks repeatedly",
-    why: "Development and test environments use fast connections. LLMs mirror this bias — mocked fetches resolve instantly in training examples.",
+    label: "Empty city with units=metric",
+    expected: "400 {\"error\": \"city is required\"}: city is validated first",
+    actual: "If untested: the new units check runs first and returns the wrong error message",
+    why: "Validation order is a design decision. LLMs insert new checks wherever is convenient unless the spec fixes the order.",
   },
   {
     id: 14,
-    label: "api.weather.gov returns unexpected JSON schema",
-    expected: "Graceful fallback with 'data unavailable' message",
-    actual: "Cannot read property of undefined — assumes exact schema shape",
-    why: "LLM-generated mocks mirror the expected schema perfectly. Real APIs change schemas, return partial data, or wrap responses differently across versions.",
+    label: "Unknown city (upstream 404)",
+    expected: "404 {\"error\": \"city not found\"}, unchanged by the units change",
+    actual: "If untested: a refactor of the response code drops the 404 branch, and an unknown city returns 502",
+    why: "Unchanged behavior is invisible in a diff review. Only a regression test keeps it unchanged.",
   },
   {
     id: 15,
-    label: "100+ rapid city selections",
-    expected: "Debounced requests — only last selection triggers fetch",
-    actual: "100 concurrent fetch requests fired, browser tab freezes",
-    why: "Performance testing requires adversarial thinking about scale. Training data tests individual actions, not volume patterns that emerge in real usage.",
+    label: "Upstream timeout",
+    expected: "502 {\"error\": \"weather service unavailable\"}, with timeout=5 kept",
+    actual: "If untested: the timeout argument is lost in the rewrite and a slow upstream hangs the request",
+    why: "Mocked calls return instantly, so a missing timeout never shows up in a happy-path run.",
   },
 ];
 
@@ -292,7 +292,7 @@ export default function HappyPathFallacy() {
             fontFamily: font,
           }}
         >
-          What LLMs test vs. what production needs — applied to the Hello World Weather App
+          What LLMs test vs. what production needs: applied to the Path B units change
         </p>
 
         {/* Two Columns */}
@@ -351,7 +351,7 @@ export default function HappyPathFallacy() {
                 color: C.green,
               }}
             >
-              5/5 passing — 100% pass rate
+              5/5 passing: every test the LLM wrote is green
             </div>
           </div>
 
@@ -476,10 +476,10 @@ export default function HappyPathFallacy() {
           </h2>
 
           <CoverageMeter
-            label="Line Coverage"
+            label="Tests Passing"
             percent={100}
             color={C.green}
-            description="All code paths the LLM wrote are executed"
+            description="5/5 passing: every test the LLM wrote is green"
           />
 
           <CoverageMeter
@@ -511,7 +511,7 @@ export default function HappyPathFallacy() {
               The Coverage Illusion
             </div>
             <div style={{ fontSize: 15, color: C.textDim }}>
-              100% line coverage masks <span style={{ color: C.red, fontWeight: 700 }}>67% scenario blindness</span>
+              5/5 passing masks <span style={{ color: C.red, fontWeight: 700 }}>67% scenario blindness</span>
             </div>
           </div>
         </div>

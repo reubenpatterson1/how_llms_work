@@ -478,3 +478,12 @@ User declined creating the throwaway spike repo. The role trust policy answers t
 ## Final verification
 
 (pending)
+
+## Stage 4: Part 5 as a design preview (2026-11-30)
+
+- Status: Part 5 is rebuilt around the weather app and stays admin-locked (`var serverLocks={part5: true};` unchanged). The live loop (Tasks 3b.4 and 4.4: rehearsal repo, real PR and merge run) has NOT been run. The user did not approve creating repos, and the dedicated deploy role does not exist yet. Slides about PR checks, `deploy.yml`, OIDC, the merge run, live verification and the lab are labelled "Design preview" and carry no screenshots.
+- Real evidence, run locally: Path A (2 tests) and Path B (4 tests) were run against a copy of the run-5 app with a mocked `requests.get` and no key (`.claude/weather-refresh-work/artifacts/part5-local/evidence.md`, untracked). Rerun by the orchestrator: `2 passed`, `4 passed`. Chicago demo from the mocked upstream: metric 21.5, imperial 71.6, `units=kelvin` gives 400 `units must be imperial or metric`.
+- Finding: the run-5 app serves `/` and `/api/weather` from `src/healthz-handler.py` (shadowed duplicate handlers exist), so Path A changes only the input prefill; pytest never collects `src/test-suite.py`, so the new tests live in `tests/`.
+- Checks (orchestrator): `npm run lint` exit 0, `npm run build` exit 0, quiz 15 questions 5/5/5, key-shaped scan 0, banned-term scan 0, unlock-gate files unchanged, click-through `25 / 25` with no page errors (executor run).
+- Opus design review: APPROVE WITH FIXES. All items applied except: GitHub Actions version bumps (rehearsal-time check) and a title on the component slide `p5-checkpoint-demo` (it has no title field; its instructions say design preview). Applied: OIDC trust caveat and narrowed trust `repo:fubotv/llm-wx-*:ref:refs/heads/staging`, `id-token: write` moved to the deploy job, false line-coverage claims removed, Q14 stem disambiguated, labelling, `concurrency:` on the deploy job, prerequisites sentence.
+- Role request for the platform team: `docs/superpowers/specs/2026-11-30-training-deploy-role-request.md`. Known residual risk recorded there: the `training` namespace is shared, so one learner's workflow could overwrite or read another learner's app Secret by name.

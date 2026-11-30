@@ -7,202 +7,196 @@ const C = {
 };
 
 const SECTIONS = [
-  { name: "Functional Testing", icon: "\u25C8" },
-  { name: "Unit Testing", icon: "\u229E" },
-  { name: "E2E Testing", icon: "\u25C9" },
-  { name: "Happy Path Fallacy", icon: "\u25B3" },
-  { name: "Load & Scale Testing", icon: "\u2B21" },
+  { name: "Testing the Change", icon: "◈" },
+  { name: "The Staging Workflow", icon: "⊞" },
+  { name: "Verifying & Owning It", icon: "◉" },
 ];
 
 const QUESTIONS = [
-  // Section 0: Functional Testing
+  // Section 0: Testing the Change
   {
     section: 0,
-    q: `A functional test suite for the Hello World app achieves 100% pass rate. However, the app uses OpenWeatherMap instead of the specified api.weather.gov. How did this happen?`,
+    q: `Path B's negative test sends units=kelvin. Besides asserting the 400 and its exact error text, it calls mock_get.assert_not_called(). What does that extra assertion prove?`,
     options: [
-      `The test framework has a bug`,
-      `The tests were derived from the implementation (which uses OpenWeatherMap) rather than the spec (which requires api.weather.gov) \u2014 they verify the wrong behavior correctly`,
-      `OpenWeatherMap and api.weather.gov return the same data`,
-      `The API endpoint doesn't matter for functional testing`,
+      `That the mock was configured correctly`,
+      `That invalid input is rejected before any request reaches OpenWeather, so validation runs first and no upstream call is spent on bad input`,
+      `That OpenWeather itself rejects kelvin`,
+      `That the test ran without network access`,
     ],
     answer: 1,
-    explanation: `This is the core risk of implementation-derived tests. The LLM generated code using OpenWeatherMap (its training default) and then generated tests that verify OpenWeatherMap calls. Both are internally consistent but wrong per spec. Spec-driven tests would have asserted calls to api.weather.gov and caught the error immediately.`,
-  },
-  {
-    section: 0,
-    q: `The spec says "Error state shown when API request fails." An LLM generates a test that mocks a 404 response and checks for an error message. Is this sufficient?`,
-    options: [
-      `Yes \u2014 404 covers the error case`,
-      `No \u2014 it covers one error type. Production errors include 429 (rate limit), 500 (server error), network timeout, DNS failure, and malformed response. Each requires different handling and different user messages`,
-      `Yes \u2014 if one error type works, all will work because they use the same error handling code`,
-      `No \u2014 but only because 404 isn't a real API error`,
-    ],
-    answer: 1,
-    explanation: `"API request fails" is an underspecified requirement with at least 5 failure modes. A 404 is "resource not found" (show "city not supported"). A 429 is "rate limited" (show "please wait"). A 500 is "server error" (show "try again later"). Each failure mode may need different UI treatment. Testing only 404 gives false confidence that error handling works. The spec should enumerate failure modes; the tests should cover each one.`,
+    explanation: `A 400 alone does not show where the rejection happened. The handler could call OpenWeather first and only then return 400. assert_not_called() pins the order: the units check runs before the upstream call, so bad input costs no request. A negative test should assert both the visible result and the side effect that must not happen.`,
   },
   {
     section: 0,
-    q: `A team has 8 requirements and 8 functional tests, all passing. A new developer adds a 9th feature (dark mode toggle) but no requirement exists for it. The test suite still passes. What's the risk?`,
+    q: `In the local test-client demo, ?city=Chicago&units=metric returned "temp": 21.5. What does that number tell you?`,
     options: [
-      `No risk \u2014 extra features are always welcome`,
-      `The new feature is untested AND unspecified. If the LLM generated dark mode (from training defaults) without it being requested, it's a confabulation that happens to look useful. It could break in production, interact poorly with the animation CSS, or violate accessibility requirements \u2014 and no test would catch it.`,
-      `The team should just add a test for dark mode`,
-      `Functional tests don't cover UI features`,
+      `The real temperature in Chicago at the time of the run`,
+      `Nothing, because a mocked test proves nothing`,
+      `The app rounded and passed through the value the mocked upstream returned (21.46) and echoed the unit, so the handling code is right. It says nothing about real Chicago weather`,
+      `That OpenWeather's metric conversion is correct`,
+    ],
+    answer: 2,
+    explanation: `requests.get was patched to return a fixed reading, so 21.5 is the mock's 21.46 rounded to one decimal. That proves the app's own logic: it sends the unit upstream, rounds, echoes units and returns the right shape. It cannot prove anything about the real service. That check belongs to the live verification after the deploy.`,
+  },
+  {
+    section: 0,
+    q: `Why do the new tests live in a top-level tests/ directory instead of in src/?`,
+    options: [
+      `src/app.py imports every src/*.py at startup and the Dockerfile copies only src, so test files in src/ would be loaded by the running app and shipped in the image. tests/ stays out of both`,
+      `pytest cannot discover tests inside src/`,
+      `Flask does not allow test files next to blueprints`,
+      `It is only a naming convention with no practical effect`,
+    ],
+    answer: 0,
+    explanation: `The app shell loads every Python file in src/ as a component, and the image is built from src/. A test file there would run as part of the app at startup and ship to the cluster. A separate tests/ directory keeps test code out of the runtime and out of the image, while the conftest fixture still imports the real app.`,
+  },
+  {
+    section: 0,
+    q: `An LLM is told to add the units parameter to src/weather-handler.py. Its new tests call a get_weather() stub defined inside the test file, and every test passes. What went wrong?`,
+    options: [
+      `Nothing: passing tests mean the change works`,
+      `The stub should have been placed in conftest.py`,
+      `weather-handler.py has to be renamed before it can be tested`,
+      `Two things: weather-handler.py is shadowed, because healthz-handler.py serves /api/weather, and tests against a stub never touch the app. Tests that call the real route through the Flask test client would have failed and exposed both`,
+    ],
+    answer: 3,
+    explanation: `Three files define the same routes and only the first registered, healthz-handler.py, is reached. Editing the shadowed copy changes dead code, and a stub-based test then confirms that dead code against itself. The app's original test-suite.py covered nothing for the same reason. Tests must exercise the running app, and the spec must name the file that actually serves the route.`,
+  },
+  {
+    section: 0,
+    q: `Path B's page test asserts that "273.15", "9/5" and "1.8" do not appear in the page HTML. Why?`,
+    options: [
+      `Those strings are not valid JavaScript`,
+      `They guard the display-exactly-as-returned rule: the page must show the server's number with only a unit symbol, so conversion constants in the page signal a second conversion, like Part 4's run-4 bug (12 °F shown while the API returned 53.11)`,
+      `To keep the page HTML small`,
+      `Because OpenWeather returns those values`,
     ],
     answer: 1,
-    explanation: `Unspecified features are confabulations \u2014 even beneficial-looking ones. Dark mode interacts with the typewriter animation colors, the weather card styling, and the dropdown theme. If the LLM generated it without constraints, it likely used training defaults (simple body class toggle) that won't handle all component-specific styles. The test suite can't catch regressions in unspecified features because there's no spec to test against. The fix: either add dark mode to the spec and design it properly, or remove the confabulated feature.`,
+    explanation: `The server already returns the temperature in the requested unit. Any conversion arithmetic in the page converts it a second time. Part 4's run 4 showed this exact failure with every check green. The negative string assertions turn that past bug into a regression test.`,
   },
 
-  // Section 1: Unit Testing
+  // Section 1: The Staging Workflow
   {
     section: 1,
-    q: `An LLM generates 3 unit tests for fetchWeather(lat, lon). All pass. Red Hat Research found that 34-62% of LLM-generated tests are syntactically invalid. Why did these pass?`,
+    q: `In the intended workflow, what happens when you open a pull request into staging?`,
     options: [
-      `The LLM used in this project is better than average`,
-      `Three tests is such a small sample that survivorship bias makes them look reliable. Additionally, LLM-generated tests that do compile tend to be trivially correct (happy path assertions) rather than meaningfully rigorous`,
-      `Unit tests are simpler than other test types so LLMs handle them well`,
-      `The test framework auto-corrects syntax errors`,
+      `test and deploy both run, so reviewers can see the change live`,
+      `Only the test job runs. The deploy job's condition requires a push to staging, so it is skipped`,
+      `Nothing runs until the pull request is merged`,
+      `deploy runs first, then test`,
     ],
     answer: 1,
-    explanation: `With only 3 tests, you're seeing the tests that happened to compile and pass. LLMs often generate many more tests that fail \u2014 those get discarded. The surviving 3 are typically the simplest happy-path assertions: "it returns something", "the result has a temp field", "it doesn't throw". These pass easily but provide no meaningful coverage of error paths, edge cases, or boundary conditions. The 34-62% invalid rate applies to comprehensive test suites, not cherry-picked survivors.`,
+    explanation: `The workflow listens for both pull_request and push on staging. The test job has no condition, so it runs on both. The deploy job has if: github.event_name == 'push' && github.ref == 'refs/heads/staging', so a pull request only gets the test gate. Only a merge, which is a push to staging, deploys.`,
   },
   {
     section: 1,
-    q: `The WeatherService unit tests mock fetch() to return valid weather data. A developer argues mocks are "cheating" and wants to test against the real API. What's the tradeoff?`,
+    q: `After a merge, the test job fails on the push to staging. What does the deploy job do?`,
     options: [
-      `Real API tests are always better because they test real behavior`,
-      `Mocked tests verify parsing logic deterministically and instantly. Real API tests also verify network handling, but are slow (2-5s per test), flaky (API may be down), rate-limited (api.weather.gov throttles), and can't test error scenarios reliably. Use mocks for unit tests, real API for a small integration test suite`,
-      `Mocks should be avoided entirely \u2014 they give false confidence`,
-      `Real API tests are impossible because api.weather.gov doesn't have a sandbox`,
+      `Deploys anyway, because the merge already happened`,
+      `Deploys the previous image again`,
+      `Runs, but skips the image push`,
+      `Does not run, because it declares needs: test. Staging now holds an undeployed commit, and the fix is a new pull request`,
     ],
-    answer: 1,
-    explanation: `Unit tests should be fast, deterministic, and isolated \u2014 mocks achieve this. But mocks only test your code's parsing and handling logic, not the actual API contract. The ideal approach: mock-based unit tests for all paths (happy + error), plus a small integration test suite (1-2 tests) that hits the real API to verify the contract hasn't changed. This gives you speed (mocked suite runs in <1s) plus confidence (integration suite validates the real world).`,
+    answer: 3,
+    explanation: `needs: test makes deploy depend on test succeeding in the same run. If test fails, deploy is skipped entirely and the cluster keeps running the last good image. The branch and the cluster now disagree, so you fix forward with another pull request rather than forcing a deploy.`,
   },
   {
     section: 1,
-    q: `An LLM generates a unit test for CitySelector: "renders 15 city options." A reviewer notes this test hardcodes the number 15. If the city list changes to 20, the test fails even though the component works correctly. What's the design flaw?`,
+    q: `The intended workflow signs in to AWS with no access key stored anywhere. How?`,
     options: [
-      `The test is too strict \u2014 it should use "greater than 0" instead`,
-      `The test couples to implementation data (the specific count) rather than the behavioral contract (the component renders all cities passed to it). A better test: pass a mock array of N cities, verify N options rendered. This tests the component's behavior, not a specific dataset`,
-      `The city count should be a constant shared between component and test`,
-      `Unit tests shouldn't test rendering`,
+      `permissions: id-token: write lets the job get a short-lived signed token from GitHub. AWS exchanges it for temporary credentials of a role whose trust policy accepts that repository`,
+      `The key is stored as an encrypted repository secret`,
+      `GitHub-hosted runners come with AWS credentials already configured`,
+      `The ECR login step creates the AWS credentials`,
     ],
-    answer: 1,
-    explanation: `The flaw is testing data rather than behavior. "15" is an implementation detail that could change. The behavioral contract is: "given an array of cities, render one option per city." A test that passes [{name:"A"},{name:"B"}] and asserts 2 options tests the behavior. A test that asserts exactly 15 tests a data snapshot. LLMs frequently generate data-coupled tests because their training data shows tests with hardcoded expectations.`,
+    answer: 0,
+    explanation: `With OIDC, GitHub signs a token that names the repository and ref. configure-aws-credentials presents it to AWS, and AWS checks it against the role's trust policy before issuing credentials that expire on their own. Nothing long-lived exists to copy, rotate or leak. The ECR login uses those temporary credentials; it does not create them.`,
+  },
+  {
+    section: 1,
+    q: `Why not reuse the shared Github-Actions-OIDC-Policy role for learner repositories?`,
+    options: [
+      `It only works with self-hosted runners`,
+      `It cannot push images to ECR`,
+      `Its trust policy is an allowlist that excludes llm-wx-* repositories, and widening it would give every learner repository everything that shared role can do. A dedicated role limited to one ECR repository and the training namespace is the narrow alternative`,
+      `An OIDC role can be used by only one repository`,
+    ],
+    answer: 2,
+    explanation: `The shared role trusts a fixed list of repositories, so learner repositories cannot assume it. Adding them would grant every learner the shared role's full permissions. The dedicated role trusts only repo:fubotv/llm-wx-*:ref:refs/heads/staging, may push only to architect-builds/app, and may change only the training namespace: intended least privilege, designed for this course.`,
+  },
+  {
+    section: 1,
+    q: `A learner edits their manifest to namespace: default. With the intended training role, kubectl apply fails with Forbidden. How should they read that failure?`,
+    options: [
+      `The role is broken and should be given cluster-wide access`,
+      `They should switch to personal AWS keys stored in the repository`,
+      `It is a transient error, so retry`,
+      `The role is doing its job: it may change resources only in training. Fix the manifest's namespace`,
+    ],
+    answer: 3,
+    explanation: `A namespace-scoped role is meant to refuse writes outside training. The Forbidden error is the guardrail working, not a fault to route around. Widening the role or adding personal keys would remove the protection that keeps one learner's mistake inside one namespace.`,
   },
 
-  // Section 2: E2E Testing
+  // Section 2: Verifying & Owning It
   {
     section: 2,
-    q: `An E2E test for the Hello World app passes locally but fails in CI. The failure is on "Verify Animation" \u2014 the typewriter animation doesn't complete within the 2-second timeout. Why?`,
+    q: `kubectl rollout status reports success right after the apply, but the app still behaves like the old version. What is the most likely cause, and what is the design response?`,
     options: [
-      `The CI environment is broken`,
-      `CI environments typically have slower CPUs and no GPU acceleration. The typewriter animation depends on CSS animation timing which can be slower in headless browsers. The test's 2s timeout was calibrated for a developer laptop, not a CI container. Fix: use animation-complete events instead of fixed timeouts, or increase the timeout for CI`,
-      `CSS animations don't work in CI`,
-      `The test has a race condition that only appears sometimes`,
+      `DNS caching. Wait an hour and check again`,
+      `The operator had not yet updated the Deployment, so rollout status watched the old one. Poll until the Deployment's image equals the pushed tag, then check the rollout, then assert that deployed equals pushed`,
+      `The image push failed silently`,
+      `The test job used the wrong Python version`,
     ],
     answer: 1,
-    explanation: `E2E timing issues are the #1 cause of CI flakiness. CSS animations in headless Chrome on a shared CI runner can be 3-5x slower than on a developer's M-series MacBook. Hardcoded timeouts are brittle \u2014 they work on fast machines and fail on slow ones. The robust solution: listen for the animationend event or use waitForSelector that polls for the final state rather than waiting a fixed duration. This makes the test environment-independent.`,
-  },
-  {
-    section: 2,
-    q: `The E2E test "Select City \u2192 Wait for Weather \u2192 Verify Display" passes when run alone but fails when run after 50 other tests in the full suite. What's likely happening?`,
-    options: [
-      `The test framework has a memory leak`,
-      `State pollution from previous tests. Earlier tests may have left the app in a state where the city dropdown has a pre-selected value, the weather cache contains stale data, or a pending fetch from a previous test interferes. Each E2E test should start from a clean state: fresh page load, cleared storage, no pending network requests`,
-      `The API rate-limited after 50 requests`,
-      `The test is flaky and should be retried`,
-    ],
-    answer: 1,
-    explanation: `State pollution is the second most common E2E failure mode (after timing). If test #3 selects Denver and test #51 assumes no city is selected, the test fails because the dropdown already shows Denver. LLM-generated E2E tests rarely include cleanup steps because tutorial E2E tests typically show a single test in isolation. The fix: beforeEach should reload the page, clear localStorage, and abort pending fetches. This adds ~500ms per test but eliminates cross-test interference entirely.`,
+    explanation: `On this platform you apply an Application resource, and an operator creates or updates the Deployment shortly afterwards. A rollout check that runs too early sees the previous Deployment, which is already rolled out, and reports green. Waiting for the pushed image tag to appear, and asserting it at the end, checks what you actually care about.`,
   },
   {
     section: 2,
-    q: `A team runs E2E tests with "API Timeout" injection. Step 6 ("Wait for Weather") fails as expected, but Step 7 ("Verify Display") also runs and passes (incorrectly). Why is this a problem?`,
+    q: `How do you confirm that the cluster runs the code from your merge?`,
     options: [
-      `Step 7 passing after Step 6 fails is correct behavior`,
-      `Step 7 should have been skipped, not run. It passed because it checked for the EXISTENCE of the weather display element (which shows a loading state), not for VALID content. The test asserts "weather card is visible" rather than "weather card shows temperature > 0". This masks the failure \u2014 the card is visible but empty or stuck on loading`,
-      `The failure injection isn't working correctly`,
-      `E2E tests should always run all steps regardless of failures`,
+      `Check that /healthz returns 200`,
+      `Check that the image push step succeeded`,
+      `Compare the deployed image tag, <app-name>-<short-sha>, with the short SHA of your merge commit on staging`,
+      `Check that the pull request shows a green test check`,
     ],
-    answer: 1,
-    explanation: `This is a cascade failure masked by weak assertions. Step 7's assertion is "weather display exists" rather than "weather display contains valid data." After an API timeout, the display might show a loading spinner, "undefined" for temperature, or a stale cached value \u2014 all of which satisfy "element exists." Strong E2E assertions verify content, not just presence: "temperature is a number between -50 and 150", "condition text is non-empty." LLM-generated E2E tests frequently use existence checks because they're simpler to generate.`,
-  },
-
-  // Section 3: Happy Path Fallacy
-  {
-    section: 3,
-    q: `The Hello World app's test suite has 100% line coverage and all tests pass. A production user reports: "I selected Miami, weather showed briefly, then I quickly selected Denver. Now it shows Denver's name but Miami's weather." What happened?`,
-    options: [
-      `The weather API returned wrong data`,
-      `Race condition: the Miami request completed after the Denver request was initiated. The response handler updated the display with Miami's data even though Denver was now selected. LLM-generated code rarely handles request cancellation because race conditions aren't in tutorial examples. Fix: use AbortController to cancel the previous request when a new city is selected`,
-      `The browser cached Miami's weather`,
-      `The test framework doesn't support rapid selections`,
-    ],
-    answer: 1,
-    explanation: `Race conditions are the quintessential happy-path blind spot. In tutorials and tests, users wait patiently for each request to complete before making the next selection. In production, users click rapidly. The LLM generated code that handles one request at a time without cancellation \u2014 it works perfectly in sequential testing and fails in real usage. 100% line coverage didn't help because the code path for "second request arrives before first completes" doesn't exist \u2014 it's a missing code path, not an untested one.`,
+    answer: 2,
+    explanation: `The tag embeds the commit it was built from. If the deployed tag ends in your merge commit's short SHA, the cluster runs your code. A 200 from /healthz, a successful push or a green pull-request check each prove something else: a pod is up, an image exists, or tests passed before the merge.`,
   },
   {
-    section: 3,
-    q: `An LLM generates the Happy Path test: "typing in the city search box filters cities." But the Hello World app uses a dropdown, not a search box. The test passes because the LLM ALSO generated a search box (confabulated feature). What does this reveal about LLM test generation?`,
+    section: 2,
+    q: `Your Path B change is deployed and GET /healthz returns 200. Is the change verified?`,
     options: [
-      `The LLM improved the app with a useful feature`,
-      `The LLM generated tests that are consistent with its OWN implementation, not with the spec. The search box is a confabulated feature (city search is the most common pattern in the LLM's training data). The test validates the confabulation rather than catching it. This is why test generation and code generation must be independent processes`,
-      `Search boxes are better than dropdowns, so this is an improvement`,
-      `The test framework should detect confabulated features`,
+      `Yes: the pod is healthy`,
+      `Yes, as long as the tests passed on the pull request`,
+      `No: you must redeploy once more to be sure`,
+      `No. /healthz proves only that the pod is up. Call /api/weather with units=metric and with units=kelvin, check the contract (units echoed, 400 for kelvin), and check that the page's toggle shows the API's number`,
     ],
-    answer: 1,
-    explanation: `This is the "grading its own homework" problem. The LLM's training data associates city selection with search-style inputs (Google Maps, Uber, etc.). It confabulates a search box, then generates tests that exercise the search box. The code and tests are internally consistent but both wrong per spec. Independent test generation \u2014 tests derived from the spec by a different process than the one that generated the code \u2014 would have tested for a dropdown and caught the confabulation.`,
+    answer: 3,
+    explanation: `A health check answers "is the process alive?", not "does the feature work?". The local tests ran against a mocked upstream, so only a live call shows the real service and the deployed code working together. Then check the page against the API, because Part 4 showed the page and the API can disagree while everything is green.`,
   },
   {
-    section: 3,
-    q: `A security auditor finds that the Hello World app's weather fetch doesn't sanitize the lat/lon values from the city data before inserting them into the URL. The test suite has 100% coverage and all pass. Why?`,
+    section: 2,
+    q: `The deploy job fails with AccessDenied on ecr:PutImage, with the workflow's image path unchanged. Who fixes it, and how?`,
     options: [
-      `Sanitization isn't needed for lat/lon`,
-      `The test data only uses valid lat/lon values. No test passes negative, NaN, Infinity, or string values for coordinates. LLMs generate tests with realistic data because that's what training examples use. Security edge cases (injection, overflow, type coercion) require adversarial thinking that LLMs don't perform unless explicitly prompted`,
-      `JavaScript automatically sanitizes URL parameters`,
-      `The city data is hardcoded so it can't be tampered with`,
+      `The learner, by adding personal AWS keys to the repository secrets`,
+      `The platform owner of the training role. Pushing to architect-builds/app is that role's job, so its permissions need fixing. The learner reports it and does not work around it in the repository`,
+      `The learner, by deleting the push step`,
+      `Nobody. Retry until it passes`,
     ],
     answer: 1,
-    explanation: `LLM-generated tests use realistic test data: valid coordinates for real cities. They don't test what happens when coordinates are NaN, Infinity, "40.7128; DROP TABLE cities", or -999999. Even with hardcoded city data, the function's interface accepts any lat/lon. If another developer reuses fetchWeather() with user input, unsanitized coordinates could cause unexpected API behavior. Security testing requires adversarial thinking: "what if someone passes malicious input?" This mindset is absent from the LLM's training data, which overwhelmingly shows cooperative test scenarios.`,
-  },
-
-  // Section 4: Load & Scale Testing
-  {
-    section: 4,
-    q: `Load testing the Hello World app reveals a "hockey stick" response time curve at 40 concurrent users. The LLM-generated code has no throttling. What's the cheapest fix?`,
-    options: [
-      `Add more servers`,
-      `Implement client-side request debouncing and a shared request cache. If 40 users in Denver all trigger weather fetches simultaneously, the cache ensures only 1 API call is made. Debouncing ensures rapid city changes don't fire multiple requests. Cost: ~20 lines of code. Impact: capacity increases from 40 to 200+ effective users`,
-      `Upgrade to a paid weather API`,
-      `Rate-limit users to 1 request per minute`,
-    ],
-    answer: 1,
-    explanation: `The hockey stick at 40 users is caused by 40 simultaneous API calls overwhelming the connection pool and hitting api.weather.gov's rate limits. A shared cache with a 5-minute TTL means the second user requesting Denver weather gets a cached response (0ms) instead of a new API call. Debouncing prevents rapid city switching from creating request storms. These are ~20 lines of code that transform the scaling characteristics without infrastructure changes. LLMs don't generate caching or debouncing by default because tutorials don't need them.`,
+    explanation: `The role's permissions belong to the platform side of the ownership split. Working around a missing permission with personal keys defeats OIDC and least privilege, and deleting the push step means nothing new is deployed. Report the error with the run's log and let the role owner fix the policy.`,
   },
   {
-    section: 4,
-    q: `The load test shows 100% success rate at 20 users but only 60% at 60 users. The 40% failures are all "TypeError: Cannot read property 'temperature' of undefined." What caused this?`,
+    section: 2,
+    q: `Which ownership split matches this loop?`,
     options: [
-      `The API returns different data under load`,
-      `Under high concurrency, some API responses are rate-limited (429) or timeout. The LLM-generated code doesn't check the response status before accessing nested properties (response.properties.periods[0].temperature). A 429 response has no 'properties' field, causing the TypeError. Fix: validate response structure before accessing nested data`,
-      `JavaScript has a concurrency limit that causes undefined values`,
-      `The temperature field was renamed in a recent API update`,
+      `The platform team owns the app code; learners own the cluster`,
+      `The learner owns everything, including the IAM role`,
+      `The platform team writes the tests and deploy.yml for each learner`,
+      `The learner owns the repository: code, tests, deploy.yml and the app manifest. The platform team owns the cluster, the training namespace and the training role`,
     ],
-    answer: 1,
-    explanation: `This is the intersection of load testing and happy-path coding. The LLM generated: const temp = data.properties.periods[0].temperature without checking if data.properties exists. Under normal load, the API always returns valid data. Under high load, some requests get 429 responses or timeout, returning non-standard response structures. The fix: defensive access (data?.properties?.periods?.[0]?.temperature) or explicit status code checking before parsing. LLMs generate the happy-path access pattern because 99% of their training examples don't check response structure.`,
-  },
-  {
-    section: 4,
-    q: `A team decides their load test target is 100 concurrent users. They optimize until the hockey stick moves from 40 to 100 users. Six months later, actual usage hits 150 users and the app crashes. What was wrong with their approach?`,
-    options: [
-      `They should have targeted 200 users`,
-      `Fixed-target load testing optimizes for a number, not for resilience. When the hockey stick moves from 40 to 100, the system still breaks catastrophically at 101+. Resilient design requires graceful degradation: rate limiting, circuit breakers, queue-based processing, and cached fallbacks that maintain partial service under any load, not just below the target`,
-      `Load testing can't predict future usage`,
-      `They needed to rewrite the app in a more performant language`,
-    ],
-    answer: 1,
-    explanation: `Moving the hockey stick doesn't eliminate it \u2014 it just delays the crash. At 100 users everything works; at 150, it fails catastrophically. Resilient design ensures the app degrades gracefully: at 100 users, full service; at 150 users, cached weather (30s stale); at 200 users, weather unavailable but animation and reset still work. This requires circuit breakers, fallback responses, and priority queuing \u2014 patterns that LLMs don't generate because tutorials optimize for the demo case, not the overload case.`,
+    answer: 3,
+    explanation: `Everything inside the learner's repository is theirs to change and review through pull requests. What the workflow runs on and with (the cluster, the namespace and the role that grants access) belongs to the platform team. Clear boundaries tell you who fixes a failing test and who fixes a denied permission.`,
   },
 ];
 
@@ -223,9 +217,7 @@ function IntroScreen({ onStart, name, setName }) {
       <h2 style={{ color: C.text, fontSize: 28, marginBottom: 8 }}>Engineering Professional Assessment</h2>
       <p style={{ color: C.accent, fontSize: 16, marginBottom: 24 }}>Testing LLM-Generated Code</p>
       <p style={{ color: C.textDim, fontSize: 14, marginBottom: 32, lineHeight: 1.6 }}>
-        15 questions across 5 sections testing your ability to identify testing blind spots,
-        diagnose happy-path fallacies, and design robust test strategies for LLM-generated code.
-        Pass threshold: 11/15 (73%).
+        15 questions across 3 sections on proving an LLM-made change with positive and negative tests, gating and deploying it through a staging workflow without stored cloud keys, and verifying and owning the result. Pass threshold: 11/15 (73%).
       </p>
       <input value={name} onChange={e => setName(e.target.value)}
         placeholder="Your name (for certificate)"
@@ -249,7 +241,7 @@ function SectionHeader({ section }) {
     <div style={{ maxWidth: 600, margin: "0 auto", padding: "60px 40px", textAlign: "center" }}>
       <div style={{ fontSize: 48, marginBottom: 16 }}>{section.icon}</div>
       <h2 style={{ color: C.text, fontSize: 24 }}>Section: {section.name}</h2>
-      <p style={{ color: C.textDim, fontSize: 14, marginTop: 8 }}>3 questions</p>
+      <p style={{ color: C.textDim, fontSize: 14, marginTop: 8 }}>5 questions</p>
     </div>
   );
 }
@@ -392,7 +384,7 @@ function Certificate({ name, score, total, sectionScores }) {
                 </td>
                 <td style={{ padding: "6px 12px", color: C.text, fontSize: 13, textAlign: "right",
                   borderBottom: `1px solid ${C.border}` }}>
-                  {sectionScores[i]}/3
+                  {sectionScores[i]}/5
                 </td>
               </tr>
             ))}
@@ -406,7 +398,7 @@ function Certificate({ name, score, total, sectionScores }) {
       </div>
 
       <div style={{ textAlign: "center", marginTop: 16 }}>
-        <button onClick={() => downloadCertPDF({ title: "Certificate of Comprehension", subtitle: "Testing with LLMs", name, body: "has demonstrated comprehension of unit testing, functional testing, E2E testing, load testing, and the happy-path fallacy for LLM-generated software systems.", fields: [{ label: "Score", value: `${score} / ${total}` }, { label: "Percentage", value: `${pct}%` }, { label: "Result", value: tier }, { label: "Date", value: new Date().toLocaleDateString() }, { label: "Certificate ID", value: id }] })}
+        <button onClick={() => downloadCertPDF({ title: "Certificate of Comprehension", subtitle: "Testing with LLMs", name, body: "has demonstrated comprehension of testing an LLM-made change with positive and negative tests against a mocked upstream, gating it through a pull request into staging, following the intended staging deploy design, and verifying the deployed image and live behavior.", fields: [{ label: "Score", value: `${score} / ${total}` }, { label: "Percentage", value: `${pct}%` }, { label: "Result", value: tier }, { label: "Date", value: new Date().toLocaleDateString() }, { label: "Certificate ID", value: id }] })}
           style={{ background: "none", color: C.textDim, border: `1px solid ${C.border}`,
             padding: "8px 16px", borderRadius: 6, cursor: "pointer", fontSize: 13 }}>
           Download PDF
