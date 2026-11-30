@@ -1,17 +1,16 @@
 import { C, FONT_SANS, FONT_MONO } from '../lib/theme.js'
 
 // Resolve the live tool URL:
-// - In production (same-origin under /architect/), use a relative path
-// - In local dev (Vite 5175), fall back to the EC2 host where the tool is live
-const PROD_HOST = 'ec2-52-91-187-71.compute-1.amazonaws.com:8080'
+// - Deployed (any host serving the course site): same-origin relative path
+// - Local dev (Vite on localhost): the cluster-hosted course site
+const PROD_ORIGIN = 'https://llm-course.tools.fubotv.net'
 function resolveToolUrl() {
   if (typeof window === 'undefined') return '/architect/decompose'
-  const { origin } = window.location
-  // If we're already on the same host that serves the tool, use relative.
-  if (origin.includes(PROD_HOST.split(':')[0]) || origin.endsWith(PROD_HOST)) {
-    return '/architect/decompose'
+  const { hostname } = window.location
+  if (hostname === 'localhost' || hostname === '127.0.0.1') {
+    return `${PROD_ORIGIN}/architect/decompose`
   }
-  return `http://${PROD_HOST}/architect/decompose`
+  return '/architect/decompose'
 }
 
 const PRINCIPLES = [
