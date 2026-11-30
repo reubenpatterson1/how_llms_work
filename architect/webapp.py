@@ -11,7 +11,9 @@ Production-level dashboard with:
 
 import json
 import os
+import threading
 import time
+import traceback
 import uuid
 from flask import Flask, render_template, request, jsonify, session, Response, redirect
 from flask_socketio import SocketIO, emit
@@ -129,6 +131,43 @@ def _reset_state(sid: str):
     """Reset session state for a fresh intake."""
     if sid in _sessions:
         del _sessions[sid]
+
+
+# in-memory, per process: requires a single server process
+_SEND_JOB_TTL_S = 1800
+_send_jobs: dict[str, dict] = {}
+_send_running_by_sid: dict[str, str] = {}
+_send_jobs_lock = threading.Lock()
+
+
+def _purge_send_jobs():
+    """Drop finished jobs older than the TTL. Caller must hold _send_jobs_lock."""
+    cutoff = time.time() - _SEND_JOB_TTL_S
+    for jid in [j for j, rec in _send_jobs.items()
+                if rec["state"] != "running" and rec["finished"] is not None and rec["finished"] < cutoff]:
+        del _send_jobs[jid]
+
+
+def _run_send_job(job_id: str, sid: str, msg: str):
+    result = None
+    error = None
+    try:
+        result = _process_send(sid, msg)
+    except Exception as e:
+        traceback.print_exc()
+        error = f"{type(e).__name__}: {e}"
+    with _send_jobs_lock:
+        rec = _send_jobs.get(job_id)
+        if rec is not None and rec["state"] != "cancelled":
+            if error is None:
+                rec["state"] = "done"
+                rec["result"] = result
+            else:
+                rec["state"] = "error"
+                rec["error"] = error
+            rec["finished"] = time.time()
+        if _send_running_by_sid.get(sid) == job_id:
+            _send_running_by_sid.pop(sid, None)
 
 
 def _update_all_judges():
@@ -511,16 +550,8 @@ def api_status():
     })
 
 
-@app.route("/api/send", methods=["POST"])
-def api_send():
-    """Process a user response through the LLM judge."""
-    data = request.get_json()
-    user_response = data.get("message", "").strip()
-    sid = data.get("sid", session.get("sid", "default"))
-
-    if not user_response:
-        return jsonify({"error": "Empty message"}), 400
-
+def _process_send(sid: str, user_response: str) -> dict:
+    """Run the LLM judge and update session state; returns the result dict."""
     state = _get_state(sid)
     registry = state["registry"]
     engine = state["engine"]
@@ -585,7 +616,7 @@ def api_send():
             "resolution": round(ch.resolution, 3),
         }
 
-    return jsonify({
+    return {
         "updates": update_list,
         "ambiguities": ambiguity_list,
         "method": method,
@@ -597,7 +628,69 @@ def api_send():
         "channels": channels_summary,
         "phase": phase.value,
         "completion_threshold": judge.completion_threshold,
-    })
+   }
+
+
+@app.route("/api/send", methods=["POST"])
+def api_send():
+    """Start processing a user response in the background; client polls /api/send/status."""
+    data = request.get_json(silent=True) or {}
+    user_response = data.get("message", "").strip()
+    sid = data.get("sid", session.get("sid", "default"))
+
+    if not user_response:
+        return jsonify({"error": "Empty message"}), 400
+
+    _get_state(sid)
+    with _send_jobs_lock:
+        _purge_send_jobs()
+        stale_id = _send_running_by_sid.get(sid)
+        if stale_id is not None:
+            stale = _send_jobs.get(stale_id)
+            if stale is not None and stale["state"] == "running" and stale["started"] < time.time() - 600:
+                stale["state"] = "error"
+                stale["error"] = "Timed out on the server; please resend."
+                stale["finished"] = time.time()
+                _send_running_by_sid.pop(sid, None)
+        if sid in _send_running_by_sid:
+            return jsonify({
+                "error": "A response is already being processed for this session",
+                "job_id": _send_running_by_sid[sid],
+                "sid": sid,
+            }), 409
+        job_id = uuid.uuid4().hex[:12]
+        _send_jobs[job_id] = {
+            "job_id": job_id, "sid": sid, "state": "running", "result": None,
+            "error": None, "started": time.time(), "finished": None,
+        }
+        _send_running_by_sid[sid] = job_id
+    threading.Thread(target=_run_send_job, args=(job_id, sid, user_response), daemon=True).start()
+    return jsonify({"job_id": job_id, "sid": sid}), 202
+
+
+@app.get("/api/send/status")
+def api_send_status():
+    job_id = request.args.get("job")
+    if not job_id:
+        return jsonify({"error": "Missing 'job' query param"}), 400
+    with _send_jobs_lock:
+        _purge_send_jobs()
+        rec = _send_jobs.get(job_id)
+        if rec is None:
+            return jsonify({
+                "state": "error",
+                "error": "Job not found (server restarted or job expired). Please resend your answer.",
+            }), 404
+        out = {
+            "job_id": job_id,
+            "state": rec["state"],
+            "elapsed_s": round((rec["finished"] or time.time()) - rec["started"], 1),
+        }
+        if rec["state"] == "done":
+            out["result"] = rec["result"]
+        elif rec["state"] == "error":
+            out["error"] = rec["error"]
+    return jsonify(out)
 
 
 @app.route("/api/first-question")
@@ -627,6 +720,11 @@ def api_reset():
     """Reset the intake session."""
     sid = request.get_json().get("sid", session.get("sid", "default"))
     _reset_state(sid)
+    with _send_jobs_lock:
+        running_id = _send_running_by_sid.pop(sid, None)
+        if running_id is not None and running_id in _send_jobs:
+            _send_jobs[running_id]["state"] = "cancelled"
+            _send_jobs[running_id]["finished"] = time.time()
     return jsonify({"status": "reset"})
 
 

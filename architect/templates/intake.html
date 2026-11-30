@@ -415,6 +415,80 @@ function setProcessingState(active) {
   }
 }
 
+function renderSendResult(data) {
+  // Remove thinking bubble
+  stopThinkingTimer();
+  removeThinkingBubble();
+
+  // Update side panel
+  updateSidePanel(data);
+
+  // Show agent response with analysis meta
+  if (data.updates.length) {
+    let methodNote = data.method;
+    if (data.fallback_reason && data.method === 'regex') {
+      methodNote = `regex (${data.fallback_reason})`;
+    }
+    const qualityNote = data.constraint_quality !== undefined
+      ? ` · Quality: ${Math.round(data.constraint_quality * 100)}%`
+      : '';
+    appendMessage('agent',
+      `Extracted ${data.updates.length} constraint${data.updates.length > 1 ? 's' : ''} via ${methodNote}. Density: ${Math.round(data.density_score * 100)}%${qualityNote}`,
+      { updates: data.updates, ambiguities: data.ambiguities, method: data.method, density_score: data.density_score, fallback_reason: data.fallback_reason }
+    );
+  } else if (data.fallback_reason) {
+    appendMessage('agent',
+      `⚠ ${data.fallback_reason}. No constraints extracted.`,
+      { method: data.method }
+    );
+  }
+  if (data.next_question) {
+    appendMessage('agent', data.next_question);
+  }
+  if (data.is_complete) {
+    appendMessage('agent', '✓ All channels resolved to ≥80%. Your Dense Architecture Specification is ready.', {});
+    document.getElementById('intake-complete-badge').style.display = 'block';
+  }
+
+  // Update nav density
+  document.getElementById('density-badge').textContent = (data.density_score * 100).toFixed(1) + '%';
+
+  // Render latest updates
+  renderLatestUpdates(data.updates, data.ambiguities, data.method, data.density_score);
+}
+
+let activeJobId = null;
+
+async function pollSendJob(jobId) {
+  activeJobId = jobId;
+  const deadline = Date.now() + 600000;
+  let failures = 0;
+  while (true) {
+    await new Promise(res => setTimeout(res, 2000));
+    if (activeJobId !== jobId) return null;
+    let r, body;
+    try {
+      r = await fetch('/api/send/status?job=' + jobId);
+      body = await r.json();
+    } catch (e) {
+      failures++;
+      if (failures >= 3) throw new Error('Lost contact with the server.');
+      continue;
+    }
+    if (r.status === 404) throw new Error(body.error);
+    if (!r.ok) {
+      failures++;
+      if (failures >= 3) throw new Error('Lost contact with the server.');
+      continue;
+    }
+    failures = 0;
+    if (body.state === 'done') return body.result;
+    if (body.state === 'cancelled') return null;
+    if (body.state === 'error') throw new Error(body.error);
+    if (Date.now() > deadline) throw new Error('Timed out after 10 minutes waiting for the model.');
+  }
+}
+
 async function sendMessage() {
   if (isProcessing) return;
   const input = document.getElementById('user-input');
@@ -449,54 +523,29 @@ async function sendMessage() {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({message: msg, sid: SID}),
     });
-    const data = await r.json();
-
-    // Remove thinking bubble
-    stopThinkingTimer();
-    removeThinkingBubble();
-
-    // Update side panel
-    updateSidePanel(data);
-
-    // Show agent response with analysis meta
-    if (data.updates.length) {
-      let methodNote = data.method;
-      if (data.fallback_reason && data.method === 'regex') {
-        methodNote = `regex (${data.fallback_reason})`;
-      }
-      const qualityNote = data.constraint_quality !== undefined
-        ? ` · Quality: ${Math.round(data.constraint_quality * 100)}%`
-        : '';
-      appendMessage('agent',
-        `Extracted ${data.updates.length} constraint${data.updates.length > 1 ? 's' : ''} via ${methodNote}. Density: ${Math.round(data.density_score * 100)}%${qualityNote}`,
-        { updates: data.updates, ambiguities: data.ambiguities, method: data.method, density_score: data.density_score, fallback_reason: data.fallback_reason }
-      );
-    } else if (data.fallback_reason) {
-      appendMessage('agent',
-        `⚠ ${data.fallback_reason}. No constraints extracted.`,
-        { method: data.method }
-      );
+    let data;
+    if (r.status === 409) {
+      const body = await r.json();
+      appendMessage('agent', 'Your previous answer is still being processed — waiting for it; please resend this one afterward.');
+      data = await pollSendJob(body.job_id);
+    } else if (!r.ok) {
+      const body = await r.json().catch(() => ({}));
+      throw new Error(body.error || 'HTTP ' + r.status);
+    } else {
+      const body = await r.json();
+      data = await pollSendJob(body.job_id);
     }
-    if (data.next_question) {
-      appendMessage('agent', data.next_question);
-    }
-    if (data.is_complete) {
-      appendMessage('agent', '✓ All channels resolved to ≥80%. Your Dense Architecture Specification is ready.', {});
-      document.getElementById('intake-complete-badge').style.display = 'block';
-    }
-
-    // Update nav density
-    document.getElementById('density-badge').textContent = (data.density_score * 100).toFixed(1) + '%';
-
-    // Render latest updates
-    renderLatestUpdates(data.updates, data.ambiguities, data.method, data.density_score);
+    if (data) renderSendResult(data);
 
   } catch (e) {
     stopThinkingTimer();
     removeThinkingBubble();
-    appendMessage('agent', 'Error processing response. Please try again.');
+    appendMessage('agent', 'Error: ' + e.message);
     console.error(e);
   } finally {
+    stopThinkingTimer();
+    removeThinkingBubble();
+    activeJobId = null;
     isProcessing = false;
     setProcessingState(false);
     document.getElementById('analysis-indicator').style.display = 'none';
@@ -551,6 +600,7 @@ function renderLatestUpdates(updates, ambiguities, method, density) {
 
 async function resetAndRestart() {
   if (!confirm('Reset all intake data?')) return;
+  activeJobId = null;
   await fetch('/api/reset', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
