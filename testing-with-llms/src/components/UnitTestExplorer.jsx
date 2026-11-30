@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useCallback } from "react";
 
 const C = {
   bg: "#0B1120",
@@ -19,42 +19,57 @@ const font = "'IBM Plex Sans', system-ui, sans-serif";
 const mono = "'IBM Plex Mono', 'Fira Code', monospace";
 
 const codeLines = [
-  { tokens: [{ text: "async ", color: C.accent }, { text: "function ", color: C.accent }, { text: "fetchWeather", color: C.yellow }, { text: "(", color: C.textDim }, { text: "lat", color: C.orange }, { text: ", ", color: C.textDim }, { text: "lon", color: C.orange }, { text: ") {", color: C.textDim }] },
-  { tokens: [{ text: "  const ", color: C.accent }, { text: "pointsRes", color: C.text }, { text: " = ", color: C.textDim }, { text: "await ", color: C.accent }, { text: "fetch", color: C.yellow }, { text: "(", color: C.textDim }] },
-  { tokens: [{ text: "    `", color: C.green }, { text: "https://api.weather.gov/points/", color: C.green }, { text: "${", color: C.accent }, { text: "lat", color: C.orange }, { text: "}", color: C.accent }, { text: ",", color: C.green }, { text: "${", color: C.accent }, { text: "lon", color: C.orange }, { text: "}", color: C.accent }, { text: "`", color: C.green }, { text: ",", color: C.textDim }] },
-  { tokens: [{ text: "    { ", color: C.textDim }, { text: "headers", color: C.text }, { text: ": { ", color: C.textDim }, { text: "'User-Agent'", color: C.green }, { text: ": ", color: C.textDim }, { text: "'HowLLMsWork/1.0'", color: C.green }, { text: " } }", color: C.textDim }] },
-  { tokens: [{ text: "  );", color: C.textDim }] },
-  { tokens: [{ text: "  const ", color: C.accent }, { text: "points", color: C.text }, { text: " = ", color: C.textDim }, { text: "await ", color: C.accent }, { text: "pointsRes", color: C.text }, { text: ".", color: C.textDim }, { text: "json", color: C.yellow }, { text: "();", color: C.textDim }] },
-  { tokens: [{ text: "  const ", color: C.accent }, { text: "forecastUrl", color: C.text }, { text: " = ", color: C.textDim }, { text: "points", color: C.text }, { text: ".", color: C.textDim }, { text: "properties", color: C.text }, { text: ".", color: C.textDim }, { text: "forecastUrl", color: C.text }, { text: ";", color: C.textDim }] },
-  { tokens: [{ text: "  const ", color: C.accent }, { text: "forecastRes", color: C.text }, { text: " = ", color: C.textDim }, { text: "await ", color: C.accent }, { text: "fetch", color: C.yellow }, { text: "(", color: C.textDim }, { text: "forecastUrl", color: C.text }, { text: ", {", color: C.textDim }] },
-  { tokens: [{ text: "    ", color: C.textDim }, { text: "headers", color: C.text }, { text: ": { ", color: C.textDim }, { text: "'User-Agent'", color: C.green }, { text: ": ", color: C.textDim }, { text: "'HowLLMsWork/1.0'", color: C.green }, { text: " }", color: C.textDim }] },
-  { tokens: [{ text: "  });", color: C.textDim }] },
-  { tokens: [{ text: "  const ", color: C.accent }, { text: "forecast", color: C.text }, { text: " = ", color: C.textDim }, { text: "await ", color: C.accent }, { text: "forecastRes", color: C.text }, { text: ".", color: C.textDim }, { text: "json", color: C.yellow }, { text: "();", color: C.textDim }] },
-  { tokens: [{ text: "  return ", color: C.accent }, { text: "{", color: C.textDim }] },
-  { tokens: [{ text: "    ", color: C.textDim }, { text: "temp", color: C.text }, { text: ": ", color: C.textDim }, { text: "forecast", color: C.text }, { text: ".properties.periods[", color: C.textDim }, { text: "0", color: C.orange }, { text: "].temperature,", color: C.textDim }] },
-  { tokens: [{ text: "    ", color: C.textDim }, { text: "description", color: C.text }, { text: ": ", color: C.textDim }, { text: "forecast", color: C.text }, { text: ".properties.periods[", color: C.textDim }, { text: "0", color: C.orange }, { text: "].shortForecast,", color: C.textDim }] },
-  { tokens: [{ text: "    ", color: C.textDim }, { text: "icon", color: C.text }, { text: ": ", color: C.textDim }, { text: "forecast", color: C.text }, { text: ".properties.periods[", color: C.textDim }, { text: "0", color: C.orange }, { text: "].icon", color: C.textDim }] },
-  { tokens: [{ text: "  };", color: C.textDim }] },
-  { tokens: [{ text: "}", color: C.textDim }] },
+  { tokens: [{ text: "@bp.get", color: C.yellow }, { text: "(", color: C.textDim }, { text: "'/api/weather'", color: C.green }, { text: ")", color: C.textDim }] },
+  { tokens: [{ text: "def ", color: C.accent }, { text: "get_weather", color: C.yellow }, { text: "():", color: C.textDim }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "city ", color: C.text }, { text: "= ", color: C.textDim }, { text: "request", color: C.text }, { text: ".", color: C.textDim }, { text: "args", color: C.text }, { text: ".", color: C.textDim }, { text: "get", color: C.yellow }, { text: "(", color: C.textDim }, { text: "'city'", color: C.green }, { text: ", ", color: C.textDim }, { text: "''", color: C.green }, { text: ").", color: C.textDim }, { text: "strip", color: C.yellow }, { text: "()", color: C.textDim }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "if not ", color: C.accent }, { text: "city", color: C.text }, { text: ":", color: C.textDim }] },
+  { tokens: [{ text: "        ", color: C.textDim }, { text: "return ", color: C.accent }, { text: "jsonify", color: C.yellow }, { text: "({", color: C.textDim }, { text: "'error'", color: C.green }, { text: ": ", color: C.textDim }, { text: "'city is required'", color: C.green }, { text: "}), ", color: C.textDim }, { text: "400", color: C.orange }] },
+  { tokens: [{ text: "", color: C.textDim }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "units ", color: C.text }, { text: "= ", color: C.textDim }, { text: "request", color: C.text }, { text: ".", color: C.textDim }, { text: "args", color: C.text }, { text: ".", color: C.textDim }, { text: "get", color: C.yellow }, { text: "(", color: C.textDim }, { text: "'units'", color: C.green }, { text: ", ", color: C.textDim }, { text: "'imperial'", color: C.green }, { text: ")", color: C.textDim }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "if ", color: C.accent }, { text: "units ", color: C.text }, { text: "not in ", color: C.accent }, { text: "(", color: C.textDim }, { text: "'imperial'", color: C.green }, { text: ", ", color: C.textDim }, { text: "'metric'", color: C.green }, { text: "):", color: C.textDim }] },
+  { tokens: [{ text: "        ", color: C.textDim }, { text: "return ", color: C.accent }, { text: "jsonify", color: C.yellow }, { text: "({", color: C.textDim }, { text: "'error'", color: C.green }, { text: ": ", color: C.textDim }, { text: "'units must be imperial or metric'", color: C.green }, { text: "}), ", color: C.textDim }, { text: "400", color: C.orange }] },
+  { tokens: [{ text: "", color: C.textDim }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "api_key ", color: C.text }, { text: "= ", color: C.textDim }, { text: "os", color: C.text }, { text: ".", color: C.textDim }, { text: "environ", color: C.text }, { text: ".", color: C.textDim }, { text: "get", color: C.yellow }, { text: "(", color: C.textDim }, { text: "'OPENWEATHER_API_KEY'", color: C.green }, { text: ")", color: C.textDim }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "if not ", color: C.accent }, { text: "api_key", color: C.text }, { text: ":", color: C.textDim }] },
+  { tokens: [{ text: "        ", color: C.textDim }, { text: "return ", color: C.accent }, { text: "jsonify", color: C.yellow }, { text: "({", color: C.textDim }, { text: "'error'", color: C.green }, { text: ": ", color: C.textDim }, { text: "'OPENWEATHER_API_KEY not set'", color: C.green }, { text: "}), ", color: C.textDim }, { text: "500", color: C.orange }] },
+  { tokens: [{ text: "", color: C.textDim }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "params ", color: C.text }, { text: "= {", color: C.textDim }, { text: "'q'", color: C.green }, { text: ": ", color: C.textDim }, { text: "city", color: C.text }, { text: ", ", color: C.textDim }, { text: "'appid'", color: C.green }, { text: ": ", color: C.textDim }, { text: "api_key", color: C.text }, { text: ", ", color: C.textDim }, { text: "'units'", color: C.green }, { text: ": ", color: C.textDim }, { text: "units", color: C.text }, { text: "}", color: C.textDim }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "try", color: C.accent }, { text: ":", color: C.textDim }] },
+  { tokens: [{ text: "        ", color: C.textDim }, { text: "upstream ", color: C.text }, { text: "= ", color: C.textDim }, { text: "requests", color: C.text }, { text: ".", color: C.textDim }, { text: "get", color: C.yellow }, { text: "(", color: C.textDim }, { text: "UPSTREAM_URL", color: C.text }, { text: ", ", color: C.textDim }, { text: "params", color: C.text }, { text: "=", color: C.textDim }, { text: "params", color: C.text }, { text: ", ", color: C.textDim }, { text: "timeout", color: C.text }, { text: "=", color: C.textDim }, { text: "5", color: C.orange }, { text: ")", color: C.textDim }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "except ", color: C.accent }, { text: "requests", color: C.text }, { text: ".", color: C.textDim }, { text: "RequestException", color: C.text }, { text: ":", color: C.textDim }] },
+  { tokens: [{ text: "        ", color: C.textDim }, { text: "return ", color: C.accent }, { text: "jsonify", color: C.yellow }, { text: "({", color: C.textDim }, { text: "'error'", color: C.green }, { text: ": ", color: C.textDim }, { text: "'weather service unavailable'", color: C.green }, { text: "}), ", color: C.textDim }, { text: "502", color: C.orange }] },
+  { tokens: [{ text: "", color: C.textDim }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "if ", color: C.accent }, { text: "upstream", color: C.text }, { text: ".", color: C.textDim }, { text: "status_code ", color: C.text }, { text: "== ", color: C.textDim }, { text: "404", color: C.orange }, { text: ":", color: C.textDim }] },
+  { tokens: [{ text: "        ", color: C.textDim }, { text: "return ", color: C.accent }, { text: "jsonify", color: C.yellow }, { text: "({", color: C.textDim }, { text: "'error'", color: C.green }, { text: ": ", color: C.textDim }, { text: "'city not found'", color: C.green }, { text: "}), ", color: C.textDim }, { text: "404", color: C.orange }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "if ", color: C.accent }, { text: "upstream", color: C.text }, { text: ".", color: C.textDim }, { text: "status_code ", color: C.text }, { text: "!= ", color: C.textDim }, { text: "200", color: C.orange }, { text: ":", color: C.textDim }] },
+  { tokens: [{ text: "        ", color: C.textDim }, { text: "return ", color: C.accent }, { text: "jsonify", color: C.yellow }, { text: "({", color: C.textDim }, { text: "'error'", color: C.green }, { text: ": ", color: C.textDim }, { text: "'weather service unavailable'", color: C.green }, { text: "}), ", color: C.textDim }, { text: "502", color: C.orange }] },
+  { tokens: [{ text: "", color: C.textDim }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "data ", color: C.text }, { text: "= ", color: C.textDim }, { text: "upstream", color: C.text }, { text: ".", color: C.textDim }, { text: "json", color: C.yellow }, { text: "()", color: C.textDim }] },
+  { tokens: [{ text: "    ", color: C.textDim }, { text: "return ", color: C.accent }, { text: "jsonify", color: C.yellow }, { text: "({", color: C.textDim }] },
+  { tokens: [{ text: "        ", color: C.textDim }, { text: "'city'", color: C.green }, { text: ": ", color: C.textDim }, { text: "data", color: C.text }, { text: "[", color: C.textDim }, { text: "'name'", color: C.green }, { text: "],", color: C.textDim }] },
+  { tokens: [{ text: "        ", color: C.textDim }, { text: "'temp'", color: C.green }, { text: ": ", color: C.textDim }, { text: "round", color: C.yellow }, { text: "(", color: C.textDim }, { text: "data", color: C.text }, { text: "[", color: C.textDim }, { text: "'main'", color: C.green }, { text: "][", color: C.textDim }, { text: "'temp'", color: C.green }, { text: "], ", color: C.textDim }, { text: "1", color: C.orange }, { text: "),", color: C.textDim }] },
+  { tokens: [{ text: "        ", color: C.textDim }, { text: "'units'", color: C.green }, { text: ": ", color: C.textDim }, { text: "units", color: C.text }, { text: ",", color: C.textDim }] },
+  { tokens: [{ text: "        ", color: C.textDim }, { text: "'description'", color: C.green }, { text: ": ", color: C.textDim }, { text: "data", color: C.text }, { text: "[", color: C.textDim }, { text: "'weather'", color: C.green }, { text: "][", color: C.textDim }, { text: "0", color: C.orange }, { text: "][", color: C.textDim }, { text: "'description'", color: C.green }, { text: "]", color: C.textDim }] },
+  { tokens: [{ text: "    }), ", color: C.textDim }, { text: "200", color: C.orange }] },
 ];
 
 const llmTests = [
-  { name: "fetches weather for valid coordinates", result: "pass" },
-  { name: "returns temperature as a number", result: "pass" },
-  { name: "returns description as a string", result: "pass" },
+  { name: "units=metric returns 200", result: "pass" },
+  { name: "response has a temp field", result: "pass" },
+  { name: "response units equals 'metric'", result: "pass" },
 ];
 
 const completeTests = [
-  { name: "fetches weather for valid coordinates", result: "pass" },
-  { name: "returns temperature as a number", result: "pass" },
-  { name: "returns description as a string", result: "pass" },
-  { name: "handles 500 server error from points endpoint", result: "pass" },
-  { name: "handles 500 server error from forecast endpoint", result: "pass" },
-  { name: "handles network timeout", result: "pass" },
-  { name: "handles invalid coordinates (NaN)", result: "pass" },
-  { name: "handles API rate limit (429 response)", result: "pass" },
-  { name: "handles malformed JSON response", result: "pass" },
-  { name: "handles missing properties in forecast response", result: "pass" },
+  { name: "units=metric returns 200", result: "pass" },
+  { name: "response has a temp field", result: "pass" },
+  { name: "response units equals 'metric'", result: "pass" },
+  { name: "units=kelvin returns 400 with no upstream call", result: "pass" },
+  { name: "units=Metric (wrong case) returns 400", result: "pass" },
+  { name: "units= (empty) returns 400", result: "pass" },
+  { name: "empty city with units=metric returns 400 'city is required'", result: "pass" },
+  { name: "upstream 404 returns 404 'city not found'", result: "pass" },
+  { name: "upstream timeout returns 502", result: "pass" },
+  { name: "upstream 500 returns 502 'weather service unavailable'", result: "pass" },
 ];
 
 function Spinner() {
@@ -164,11 +179,7 @@ export default function UnitTestExplorer() {
 
   const tests = activeTab === "llm" ? llmTests : completeTests;
 
-  useEffect(() => {
-    setTestStatuses(null);
-    setRunning(false);
-    setHasRun(false);
-  }, [activeTab]);
+  const selectTab = (tab) => { setActiveTab(tab); setTestStatuses(null); setRunning(false); setHasRun(false); };
 
   const runTests = useCallback(() => {
     if (running) return;
@@ -203,9 +214,8 @@ export default function UnitTestExplorer() {
 
   const allDone = hasRun && !running;
 
-  const llmCoverage = { tests: 3, lineCov: 100, errorPaths: 0 };
-  const completeCoverage = { tests: 10, lineCov: 100, errorPaths: 7 };
-  const cov = activeTab === "llm" ? llmCoverage : completeCoverage;
+  const llmCoverage = { tests: 3, errorReturns: "0 of 6" };
+  const completeCoverage = { tests: 10, errorReturns: "5 of 6" };
 
   return (
     <div
@@ -251,7 +261,7 @@ export default function UnitTestExplorer() {
           <div style={{ width: 10, height: 10, borderRadius: "50%", background: "#EAB308" }} />
           <div style={{ width: 10, height: 10, borderRadius: "50%", background: "#22C55E" }} />
           <span style={{ marginLeft: 8, fontSize: 12, color: C.textDim, fontFamily: mono }}>
-            fetchWeather.js
+            src/healthz-handler.py
           </span>
         </div>
         <pre
@@ -300,7 +310,7 @@ export default function UnitTestExplorer() {
         ].map((tab) => (
           <button
             key={tab.key}
-            onClick={() => setActiveTab(tab.key)}
+            onClick={() => selectTab(tab.key)}
             style={{
               flex: 1,
               padding: "10px 16px",
@@ -384,8 +394,7 @@ export default function UnitTestExplorer() {
               LLM-Generated
             </span>
             <CoverageChip label={`${llmCoverage.tests} tests`} color={C.textDim} />
-            <CoverageChip label={`${llmCoverage.lineCov}% line coverage`} color={C.green} />
-            <CoverageChip label={`${llmCoverage.errorPaths} error paths tested`} color={C.red} />
+            <CoverageChip label={`error returns hit: ${llmCoverage.errorReturns}`} color={C.red} />
           </div>
 
           {/* Complete row */}
@@ -404,8 +413,7 @@ export default function UnitTestExplorer() {
               Complete Suite
             </span>
             <CoverageChip label={`${completeCoverage.tests} tests`} color={C.textDim} />
-            <CoverageChip label={`${completeCoverage.lineCov}% line coverage`} color={C.green} />
-            <CoverageChip label={`${completeCoverage.errorPaths} error paths tested`} color={C.green} />
+            <CoverageChip label={`error returns hit: ${completeCoverage.errorReturns}`} color={C.green} />
           </div>
 
           {/* Insight */}
@@ -422,7 +430,7 @@ export default function UnitTestExplorer() {
               textAlign: "center",
             }}
           >
-            Same line coverage, vastly different reliability
+            Same green check, very different reliability. The complete suite still leaves the missing-key 500 untested.
           </div>
         </div>
       )}
