@@ -217,12 +217,19 @@ jobs:
   },
 ];
 
+const DIRECT_SKIPPED = [3, 4];
+const skipDirect = (i, direct) => {
+  let j = i;
+  while (direct && DIRECT_SKIPPED.includes(j)) j += 1;
+  return Math.min(STAGES.length - 1, j);
+};
+
 export default function DeploymentStack() {
   const [activeIdx, setActiveIdx] = useState(0);
   const [hoverIdx, setHoverIdx] = useState(null);
   const [showDirect, setShowDirect] = useState(false);
 
-  const next = () => setActiveIdx((i) => Math.min(STAGES.length - 1, i + 1));
+  const next = () => setActiveIdx((i) => skipDirect(i + 1, showDirect));
   const reset = () => { setActiveIdx(0); setShowDirect(false); };
 
   const stageState = (i) => {
@@ -242,7 +249,7 @@ export default function DeploymentStack() {
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', marginBottom: '0.5rem', gap: '0.5rem' }}>
         <span style={{ fontSize: '0.75rem', color: '#94a3b8' }}>Show direct-deploy path:</span>
         <button
-          onClick={() => setShowDirect((v) => !v)}
+          onClick={() => { const v = !showDirect; setShowDirect(v); setActiveIdx((i) => skipDirect(i, v)); }}
           style={{
             padding: '2px 10px',
             borderRadius: '4px',
@@ -293,22 +300,22 @@ export default function DeploymentStack() {
         })}
       </div>
 
-      <div className="pipeline-popover">
-        <div className="pipeline-popover-header" style={{ color: popoverStage.color }}>
-          {popoverStage.label} — {popoverStage.sub}
-        </div>
-        <pre className="pipeline-popover-code">{popoverStage.sample}</pre>
-      </div>
-
       <div className="pipeline-actions">
         <span className="pipeline-counter">{activeIdx + 1} / {STAGES.length}</span>
         {isLast ? (
           <button onClick={reset} className="pipeline-btn pipeline-btn-secondary">Restart</button>
         ) : (
           <button onClick={next} className="pipeline-btn pipeline-btn-primary">
-            Next: {STAGES[activeIdx + 1].label} →
+            Next: {STAGES[skipDirect(activeIdx + 1, showDirect)].label} →
           </button>
         )}
+      </div>
+
+      <div className="pipeline-popover">
+        <div className="pipeline-popover-header" style={{ color: popoverStage.color }}>
+          {popoverStage.label} — {popoverStage.sub}
+        </div>
+        <pre className="pipeline-popover-code">{popoverStage.sample}</pre>
       </div>
     </div>
   );
