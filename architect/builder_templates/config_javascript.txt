@@ -2,7 +2,7 @@ import 'dotenv/config';
 
 export const config = {
   port: parseInt(process.env.PORT ?? '3000', 10),
-  apiKey: process.env.API_KEY,
+  apiKey: process.env.<SECRET_ENV_VAR>,
 };
 
 export default config;

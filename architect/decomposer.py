@@ -24,6 +24,7 @@ from .llm_judge import (
     QUERY_FUNCTIONS,
     _parse_llm_response,
 )
+from .route_contract import derive_assumed_routes
 from .wave_plan import (
     COMPLEXITY_MINUTES,
     Component,
@@ -172,6 +173,10 @@ class DecompositionEngine:
         """
         # Step 1: Parse spec into channel sections
         sections = parse_spec(spec)
+        assumed_routes = derive_assumed_routes(sections)
+        if assumed_routes:
+            print(f"[Decomposer] API section names no routes; assumed {len(assumed_routes)} PoC route line(s)",
+                  file=sys.stderr)
 
         # Step 2: Extract components (LLM with regex fallback)
         components, edges = self._extract_components(spec, sections)
@@ -194,6 +199,7 @@ class DecompositionEngine:
             dependency_graph=edges,
             phase=self._phase.value,
             metrics=metrics,
+            assumed_routes=assumed_routes,
         )
 
     def _extract_components(self, spec: str,

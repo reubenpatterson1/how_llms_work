@@ -17,6 +17,8 @@ from typing import Any
 import yaml
 import requests
 
+from .route_contract import ASSUMED_PREFIX, assumed_route_paths, derive_assumed_routes, has_real_routes, upstream_fact_lines
+
 
 @dataclass
 class BuildPackage:
@@ -26,6 +28,8 @@ class BuildPackage:
     language: str
     spec_slug: str  # K8s/DNS-safe slug derived from metadata.name; used as the resource-name root
     secret_env: list[str] = field(default_factory=list)
+    assumed_routes: list[str] = field(default_factory=list)
+    route_owner: str | None = None
 
 
 _SLUG_RE = re.compile(r"[^a-z0-9-]+")
@@ -154,6 +158,13 @@ def parse_build_package(path: str) -> BuildPackage:
 
     metadata = data.get("metadata", {})
     spec = data.get("spec", {})
+    backfill = derive_assumed_routes(spec)
+    if backfill:
+        spec = {**spec, "api": [*(spec.get("api") or []), *backfill]}
+        print(f"[Builder] API section names no routes; added {len(backfill)} assumed route line(s)",
+              file=sys.stderr)
+    api_lines = [str(x) for x in (spec.get("api") or [])]
+    assumed = [] if has_real_routes(api_lines) else [x for x in api_lines if x.startswith(ASSUMED_PREFIX)]
     name = metadata.get("name") or _derive_name_from_purpose(spec.get("purpose", [])) or "app"
 
     dag = data.get("dag") or {}
@@ -172,6 +183,7 @@ def parse_build_package(path: str) -> BuildPackage:
         language=language,
         spec_slug=_slugify(name),
         secret_env=_secret_env_names(spec, dag),
+        assumed_routes=assumed,
     )
 
 
@@ -217,6 +229,41 @@ _PY_HANDLER_RULES = [
     "Never build HTML pages with f-strings. If the page needs a value, use a plain triple-quoted string with a marker and .replace(); JavaScript template literals like ${x} must not appear inside f-strings.",
     "Pages must show values from the API response exactly as returned: do not convert units or rescale numbers in browser JavaScript; if the field is named temp_f it is already degrees Fahrenheit.",
 ]
+_PY_ROUTE_OWNER_RULES = [
+    "The app shell already serves GET /healthz. Do not define it.",
+    "This file is the route owner: every HTTP route in the API section, including the GET / HTML page, "
+    "lives in this one file, in one Blueprint created at module level as "
+    "`bp = Blueprint('app_routes', __name__)`. No other generated file serves routes, and this file must "
+    "not rely on any other generated file.",
+    "Lines that start with ASSUMED ROUTE are the route contract: implement each one exactly, with the same "
+    "method, path, query parameter name, JSON keys, status codes and error messages. A route that serves an "
+    "HTML page returns the whole page as an inline Python string (no render_template, no template or static "
+    "files).",
+    "If the page offers a fixed list of choices (for example a dropdown of exactly N items), write that list "
+    "in this file as one module-level Python list with exactly N entries, taken from the spec or, if the "
+    "spec names none, chosen to fit its wording, and build the <option> elements from that list.",
+] + _PY_HANDLER_RULES[2:]
+
+
+def _py_route_other_rules(owner_relpath: str, component_id: str) -> list[str]:
+    blueprint_name = re.sub(r"[^0-9A-Za-z_]", "_", component_id)
+    return [
+        "The app shell already serves GET /healthz. Do not define it.",
+        f"Every HTTP route, including GET /, is served by {owner_relpath}. This file must not define any "
+        f"route: create `bp = Blueprint('{blueprint_name}', __name__)` at module level, add no @bp route "
+        "decorators, and keep only the helper code this component's purpose needs.",
+    ]
+
+
+def _upstream_facts_block(spec: dict, secret_names: list[str] | None) -> str:
+    facts = upstream_fact_lines(spec)
+    if facts:
+        return "Upstream API facts from the spec:\n" + "\n".join(f"- {f}" for f in facts) + "\n\n"
+    if secret_names:
+        return ("Upstream API facts from the spec:\n- The spec names no upstream URL. The credential "
+                f"variable {secret_names[0]} identifies the provider: call that provider's public HTTPS "
+                "API with the requests package.\n\n")
+    return ""
 
 
 def _spec_excerpt(spec: dict) -> str:
@@ -237,10 +284,12 @@ def wrap_prompt(
     target_relpath: str,
     spec: dict | None = None,
     secret_names: list[str] | None = None,
+    route_role: str | None = None,
+    owner_relpath: str | None = None,
 ) -> str:
     shape = _load_shape_template(component["type"], language)
     if secret_names:
-        shape = re.sub(r"\b(?:EXAMPLE_API_KEY|API_KEY)\b", secret_names[0], shape)
+        shape = shape.replace("<SECRET_ENV_VAR>", secret_names[0])
     constraints_block = "\n".join(f"- {c}" for c in component.get("constraints", []))
     if not constraints_block:
         constraints_block = "- (none)"
@@ -255,7 +304,15 @@ def wrap_prompt(
         component_type = component.get("type")
         # Test files must reach the code under test, so they do not get the no-imports rule.
         rules = ([] if component_type == "test" else _PY_FILE_RULES[:1]) + _PY_FILE_RULES[1:]
-        if component_type == "handler":
+        if component_type == "handler" and route_role == "owner":
+            rules = rules + _PY_ROUTE_OWNER_RULES
+            excerpt = _spec_excerpt(spec or {})
+            if excerpt:
+                extra += "Application spec (this file must implement all of it):\n" + excerpt + "\n\n"
+            extra += _upstream_facts_block(spec or {}, secret_names)
+        elif component_type == "handler" and route_role == "other":
+            rules = rules + _py_route_other_rules(owner_relpath or "", component.get("id", "component"))
+        elif component_type == "handler":
             rules = rules + _PY_HANDLER_RULES
             excerpt = _spec_excerpt(spec or {})
             if excerpt:
@@ -278,7 +335,7 @@ def wrap_prompt(
         f"Target file: {target_relpath}\n"
         f"Runtime: {runtime}\n"
         f"Allowed packages (already installed): {', '.join(allowed_packages) if allowed_packages else '(none)'}\n\n"
-        "File shape (mimic this exactly):\n"
+        "File shape (structure only; replace every name, URL, field and <UPPER_CASE> token with what the spec says):\n"
         f"{shape}\n\n"
         f"Component purpose: {component.get('id', 'unnamed')} ({component.get('type', 'unknown')})\n"
         f"Architecture constraints:\n{constraints_block}\n\n"
@@ -329,7 +386,31 @@ def post_process_output(raw: str) -> str:
 # Mirrors the plan's Task 2.2 Step 5 stub grep (plus the single-quote form of the old template's
 # stub), so a component that passes this check passes that grep.
 _STUB_MARKER_RE = re.compile(r"""\{["']result["']: ?["']value["']\}|TODO|placeholder""")
-_MAX_ATTEMPTS = 2  # first try + one retry with the rejection reason appended
+_MAX_ATTEMPTS = 3  # handler components: first try + two retries with the rejection reason appended
+_MAX_ATTEMPTS_NON_HANDLER = 2  # every other component type: first try + one retry
+
+_TEMPLATE_PLACEHOLDERS = (
+    "BUTTON_TEXT", "DEFAULT_VALUE", "ERROR_MESSAGE", "FIELD_1", "FIELD_2", "FUNCTION_NAME",
+    "MODEL_NAME", "PAGE_TITLE", "PARAM", "RESOURCE", "ROUTE_PATH", "SECRET_ENV_VAR",
+    "UPSTREAM_FIELD_1", "UPSTREAM_FIELD_2", "UPSTREAM_KEY_PARAM", "UPSTREAM_PARAM",
+    "UPSTREAM_URL_FROM_SPEC", "VALUE_1",
+)
+_PLACEHOLDER_RE = re.compile("<(?:" + "|".join(_TEMPLATE_PLACEHOLDERS) + ")>")
+# (label, pattern, exemption): a marker is skipped when its exemption pattern matches the spec text.
+_EXAMPLE_MARKERS = [
+    ("example.com", re.compile(r"example\.com", re.IGNORECASE), re.compile(r"example\.com", re.IGNORECASE)),
+    ("EXAMPLE_API_KEY", re.compile(r"\bEXAMPLE_API_KEY\b"), None),
+    ("/api/items", re.compile(r"""['"]/api/items\b"""), re.compile(r"\bitems?\b", re.IGNORECASE)),
+    ("Item lookup", re.compile(r"\bitem lookup\b", re.IGNORECASE), re.compile(r"\bitems?\b", re.IGNORECASE)),
+    ("get_thing", re.compile(r"\bget_thing\b"), None),
+    ("class Thing", re.compile(r"\bclass\s+Thing\b"), re.compile(r"\bthings?\b", re.IGNORECASE)),
+]
+_BP_DEF_RE = re.compile(r"^bp\s*(?::[^=\n]+)?=\s*Blueprint\(", re.MULTILINE)
+_BP_DECORATOR_PATH_RE = re.compile(
+    r"""@bp\.(?:get|post|put|patch|delete|route)\(\s*[fFrRbB]?(['"])([^'"]*)\1""")
+_URL_PREFIX_RE = re.compile(r"""Blueprint\([^)]*?url_prefix\s*=\s*[fFrRbB]?['"]([^'"]*)['"]""", re.DOTALL)
+_ROUTE_DECORATOR_RE = re.compile(r"@\w+\.(?:get|post|put|patch|delete|route)\(")
+_EXTERNAL_CALL_RE = re.compile(r"\brequests\.(?:get|post|put|patch|delete|request)\(|\burllib\.request\.|\bhttpx\.")
 
 
 def find_js_template_in_fstring(source: str) -> list[int]:
@@ -389,10 +470,57 @@ def _check_env_reads(code: str, language: str, secret_names: list[str] | None) -
     return None
 
 
-def validate_generated_code(code: str, language: str, secret_names: list[str] | None = None) -> str | None:
+def _find_example_marker(code: str, spec_text: str) -> str | None:
+    for label, rx, exempt in _EXAMPLE_MARKERS:
+        if not rx.search(code):
+            continue
+        if exempt is not None and exempt.search(spec_text or ""):
+            continue
+        return label
+    m = _PLACEHOLDER_RE.search(code)
+    return m.group(0) if m else None
+
+
+def _norm_route_path(path: str) -> str:
+    return path[:-1] if len(path) > 1 and path.endswith("/") else (path or "/")
+
+
+def _check_route_owner(code: str, paths: list[str], secret_names: list[str] | None) -> str | None:
+    if not _BP_DEF_RE.search(code):
+        return ("the file must create the Flask blueprint at module level as "
+                "`bp = Blueprint('app_routes', __name__)`; the app shell registers only module-level "
+                "Blueprint objects")
+    found = {_norm_route_path(m.group(2)) for m in _BP_DECORATOR_PATH_RE.finditer(code)}
+    pm = _URL_PREFIX_RE.search(code)
+    if pm:
+        prefix = pm.group(1)
+        found |= {_norm_route_path(prefix + ("" if f == "/" else f)) for f in list(found)}
+    missing = [p for p in paths if _norm_route_path(p) not in found]
+    if missing:
+        return (f"these routes from the API section are not defined: {', '.join(missing)}; this file owns "
+                f"every route, so add a decorator such as @bp.get('{missing[0]}') for each one")
+    if secret_names and _EXTERNAL_CALL_RE.search(code):
+        reads = {n for rx in _ENV_READ_RES for n in rx.findall(code)}
+        if not reads & set(secret_names):
+            return ("it calls an external API but never reads the declared credential variable; read it "
+                    f"inside the route function with os.environ.get('{secret_names[0]}')")
+    return None
+
+
+def validate_generated_code(code: str, language: str, secret_names: list[str] | None = None, *,
+                            check_examples: bool = False, spec_text: str = "",
+                            route_owner_paths: list[str] | None = None,
+                            forbid_routes: bool = False) -> str | None:
     """Return None if `code` is acceptable, else a one-line reason. Python gets syntax/stub checks;
-    both languages get the credential env-var check."""
+    both languages get the credential env-var check. Keyword-only, Python-only checks: `check_examples`
+    rejects text copied from the example file shapes (markers are exempt when `spec_text` uses the
+    same noun); `route_owner_paths` (not None) requires a module-level `bp` and a decorator for every
+    listed path; `forbid_routes` rejects any route decorator (for non-owner handlers)."""
     if language != "python":
+        m = _PLACEHOLDER_RE.search(code)
+        if m:
+            return (f"it contains the unreplaced template token {m.group(0)!r}; replace every "
+                    "<UPPER_CASE> token with what the spec says")
         return _check_env_reads(code, language, secret_names)
     try:
         ast.parse(code)
@@ -415,6 +543,17 @@ def validate_generated_code(code: str, language: str, secret_names: list[str] | 
             return ("the text 'TODO' is forbidden anywhere in the file, including names such as TODOS "
                     "and titles; rename it")
         return f"it contains the forbidden text {found!r} (no TODOs, placeholders or stub values)"
+    if forbid_routes and _ROUTE_DECORATOR_RE.search(code):
+        return "This file must not define HTTP routes; the route owner serves them."
+    if check_examples:
+        found = _find_example_marker(code, spec_text)
+        if found:
+            return (f"it contains {found!r}, which comes from the example file shape, not from the spec; "
+                    "replace every example name, URL and <UPPER_CASE> token with what the spec says")
+    if route_owner_paths is not None:
+        r = _check_route_owner(code, route_owner_paths, secret_names)
+        if r:
+            return r
     return _check_env_reads(code, language, secret_names)
 
 
@@ -728,6 +867,41 @@ def _safe_filename(component_id: str) -> str:
     return s or "component"
 
 
+_ROUTE_OWNER_ID = "app-routes"
+_ROUTE_OWNER_PROMPT = (
+    "Build a handler component named `AppRoutes`.\n"
+    "Purpose: Serves every HTTP route of the application, including the GET / HTML page."
+)
+
+
+def _assign_route_owner(package: BuildPackage) -> None:
+    """Python packages whose API section holds only ASSUMED ROUTE lines get exactly one handler that
+    owns every route: always a synthetic `app-routes` handler; every existing handler is role other."""
+    if package.language != "python" or not package.assumed_routes:
+        return
+    comp = {
+        "id": _ROUTE_OWNER_ID,
+        "name": "AppRoutes",
+        "type": "handler",
+        "wave": package.waves[-1][0]["wave"] if package.waves else 0,
+        "complexity": "medium",
+        "constraints": [],
+        "prompt": _ROUTE_OWNER_PROMPT,
+    }
+    if package.waves:
+        package.waves[-1].append(comp)
+    else:
+        package.waves.append([comp])
+    package.route_owner = _ROUTE_OWNER_ID
+    print(f"[Builder] route owner: {package.route_owner} (added)", file=sys.stderr)
+
+
+def _validation_context(package: BuildPackage, component: dict) -> str:
+    parts = [str(x) for items in package.spec.values() if isinstance(items, list) for x in items]
+    parts.append(str(component.get("prompt", "")))
+    return "\n".join(parts)
+
+
 def _build_component(
     component: dict,
     package: BuildPackage,
@@ -742,6 +916,14 @@ def _build_component(
     target_path = os.path.join(workspace, target_relpath)
     os.makedirs(os.path.dirname(target_path), exist_ok=True)
 
+    role = None
+    if package.route_owner is not None and component.get("type") == "handler":
+        role = "owner" if component_id == package.route_owner else "other"
+    owner_relpath = f"src/{_safe_filename(package.route_owner)}.{ext}" if role == "other" else None
+    max_attempts = _MAX_ATTEMPTS if component.get("type") == "handler" else _MAX_ATTEMPTS_NON_HANDLER
+    owner_paths = assumed_route_paths(package.assumed_routes) if role == "owner" else None
+    spec_text = _validation_context(package, component)
+
     emit("build:component:start", {"component_id": component_id})
     started = time.time()
     wrapped = wrap_prompt(
@@ -752,10 +934,12 @@ def _build_component(
         target_relpath=target_relpath,
         spec=package.spec,
         secret_names=package.secret_env,
+        route_role=role,
+        owner_relpath=owner_relpath,
     )
     prompt = wrapped
     reason = ""
-    for attempt in range(1, _MAX_ATTEMPTS + 1):
+    for attempt in range(1, max_attempts + 1):
         try:
             raw = ollama.generate(prompt)
         except OllamaError as e:
@@ -763,7 +947,11 @@ def _build_component(
             return {"component_id": component_id, "ok": False, "error": str(e)}
         try:
             cleaned = post_process_output(raw)
-            reason = validate_generated_code(cleaned, package.language, package.secret_env) or ""
+            reason = validate_generated_code(
+                cleaned, package.language, package.secret_env,
+                check_examples=component.get("type") != "test", spec_text=spec_text,
+                route_owner_paths=owner_paths,
+                forbid_routes=(role == "other")) or ""
         except PostProcessError as e:
             reason = str(e)
         if not reason:
@@ -781,7 +969,7 @@ def _build_component(
             wrapped + "\n\nYour previous output was rejected: " + reason
             + ". Output the complete corrected file now, following every instruction above."
         )
-    emit("build:component:error", {"component_id": component_id, "error": reason, "attempts": _MAX_ATTEMPTS})
+    emit("build:component:error", {"component_id": component_id, "error": reason, "attempts": max_attempts})
     return {"component_id": component_id, "ok": False, "error": reason}
 
 
@@ -793,16 +981,17 @@ def run_build(
     runtime: str | None = None,
 ) -> dict:
     package = parse_build_package(package_path)
+    _assign_route_owner(package)
     if runtime is None:
         runtime = _LANG_TO_RUNTIME[package.language]
     started = time.time()
-    emit(
-        "build:start",
-        {
-            "total_components": sum(len(w) for w in package.waves),
-            "total_waves": len(package.waves),
-        },
-    )
+    start_payload = {
+        "total_components": sum(len(w) for w in package.waves),
+        "total_waves": len(package.waves),
+    }
+    if package.assumed_routes:
+        start_payload["assumed_routes"] = list(package.assumed_routes)
+    emit("build:start", start_payload)
 
     max_par = max(1, package.metadata.get("max_parallelism", 1))
     component_durations: list[int] = []

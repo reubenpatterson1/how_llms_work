@@ -10,7 +10,9 @@ from pathlib import Path
 from architect.builder import parse_build_package, run_build, wrap_prompt
 
 FIX = Path(__file__).parent / "fixtures" / "build_run1"
-VALIDATED_PROMPT_SHA256 = "314904addd83f62b02218eb9405a86bd82ecc86153c76bd60c3e69af04a1efe3"
+# Re-baselined 2026-11-30 (build-route-ownership spec, Fix 4: neutral handler template + relabelled shape).
+# The 2026-10-26 gemma4:e4b box validation in the module docstring applied to the previous bytes.
+VALIDATED_PROMPT_SHA256 = "61922e3a4fbd0a5f19a82b5865e7a8436c8c05ba124dc8bb24631f6a18174120"
 
 
 def _pkg():
@@ -78,11 +80,13 @@ def test_handler_prompt_has_python_and_handler_rules():
 
 def test_python_handler_shape_is_complete_and_has_no_stub_markers():
     p = _prompt("weather-handler")
-    shape = p.split("File shape (mimic this exactly):\n", 1)[1].split("\n\nComponent purpose:", 1)[0]
+    shape = p.split("File shape (structure only; replace every name, URL, field and <UPPER_CASE> token "
+                    "with what the spec says):\n", 1)[1].split("\n\nComponent purpose:", 1)[0]
     assert "@bp.get('/')" in shape
-    assert "fetch('/api/items?name=' + encodeURIComponent(name))" in shape
+    assert "@bp.get('/api/<RESOURCE>')" in shape
+    assert "fetch('/api/<RESOURCE>?<PARAM>=' + encodeURIComponent(value))" in shape
     assert "timeout=5" in shape
-    for marker in ("TODO", "placeholder", "'result': 'value'"):
+    for marker in ("TODO", "placeholder", "'result': 'value'", "example.com", "items", "Item"):
         assert marker not in shape
 
 

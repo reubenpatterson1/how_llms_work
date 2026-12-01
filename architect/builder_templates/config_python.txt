@@ -2,6 +2,6 @@ import os
 
 class Config:
     PORT = int(os.environ.get('PORT', 3000))
-    API_KEY = os.environ.get('API_KEY')
+    API_KEY = os.environ.get('<SECRET_ENV_VAR>')
 
 config = Config()

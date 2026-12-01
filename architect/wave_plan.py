@@ -156,6 +156,7 @@ class WavePlan:
         estimated_sequential_minutes=0.0, estimated_parallel_minutes=0.0,
         time_savings_percent=0.0,
     ))
+    assumed_routes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -164,6 +165,7 @@ class WavePlan:
             "dependency_graph": [e.to_dict() for e in self.dependency_graph],
             "phase": self.phase,
             "metrics": self.metrics.to_dict(),
+            "assumed_routes": list(self.assumed_routes),
         }
 
     def to_markdown(self) -> str:
@@ -184,6 +186,12 @@ class WavePlan:
             for comp in wave.components:
                 channels = ", ".join(comp.channel_sources)
                 lines.append(f"- {comp.name} [{channels}] — {comp.description}")
+            lines.append("")
+
+        if self.assumed_routes:
+            lines.append("## Assumed Routes")
+            for r in self.assumed_routes:
+                lines.append(f"- {r}")
             lines.append("")
 
         if self.interfaces:
@@ -230,12 +238,15 @@ class WavePlan:
         lines.append("spec:")
         spec_lines = dense_spec.strip().split("\n")
         current_channel = None
+        api_insert_at: int | None = None
         for spec_line in spec_lines:
             stripped = spec_line.strip()
             # Channel header: "## Purpose", "## Data Model", etc.
             if stripped.startswith("## ") and not stripped.startswith("## All Constraints") and not stripped.startswith("## Implementation"):
                 current_channel = stripped[3:].strip().lower().replace(" ", "_")
                 lines.append(f"  {current_channel}:")
+                if current_channel == "api":
+                    api_insert_at = len(lines)
             # Skip resolution lines, title, density score, flat constraints, impl rules
             elif stripped.startswith("# ") or stripped == "" or stripped.startswith("## All Constraints") or stripped.startswith("## Implementation"):
                 if stripped.startswith("## All Constraints") or stripped.startswith("## Implementation"):
@@ -243,6 +254,15 @@ class WavePlan:
                 continue
             elif stripped.startswith("- ") and current_channel:
                 lines.append(f"    - \"{_yaml_escape(stripped[2:])}\"")
+                if current_channel == "api":
+                    api_insert_at = len(lines)
+        if self.assumed_routes:
+            assumed_yaml = [f"    - \"{_yaml_escape(r)}\"" for r in self.assumed_routes]
+            if api_insert_at is None:
+                lines.append("  api:")
+                lines.extend(assumed_yaml)
+            else:
+                lines[api_insert_at:api_insert_at] = assumed_yaml
         lines.append("")
 
         # ── Implementation Rules ──

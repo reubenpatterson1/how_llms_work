@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 
 @dataclass
-class Thing:
-    id: str
-    name: str
+class <MODEL_NAME>:
+    <FIELD_1>: str
+    <FIELD_2>: str

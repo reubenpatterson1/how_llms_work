@@ -2,8 +2,8 @@ import os
 import requests
 from datetime import datetime, timezone
 
-def get_thing():
-    response = requests.get('https://api.example.com/thing', timeout=10)
+def <FUNCTION_NAME>():
+    response = requests.get('<UPSTREAM_URL_FROM_SPEC>', timeout=10)
     response.raise_for_status()
     data = response.json()
-    return {'field1': data['x'], 'field2': data['y'], 'fetched_at': datetime.now(timezone.utc).isoformat()}
+    return {'<FIELD_1>': data['<UPSTREAM_FIELD_1>'], '<FIELD_2>': data['<UPSTREAM_FIELD_2>'], 'fetched_at': datetime.now(timezone.utc).isoformat()}
