@@ -14,7 +14,7 @@ FIX = Path(__file__).parent / "fixtures"
 MD = (FIX / "build_routes_mvp" / "spec.md").read_text()
 EXPECTED_MVP = [
     'ASSUMED ROUTE: GET / returns an HTML page with a dropdown (<select id="city">) of exactly 10 major cities; choosing an option calls GET /api/weather?city=<name> and shows temperature, conditions, humidity and wind.',
-    'ASSUMED ROUTE: GET /api/weather?city=<name> returns status 200 with JSON keys "temperature", "conditions", "humidity", "wind"; a missing or empty city returns 400 with JSON {"error": "city is required"}; a missing API key returns 500 with JSON {"error": "API key not configured"}; an upstream failure returns 502 with JSON {"error": "upstream unavailable"}.',
+    'ASSUMED ROUTE: GET /api/weather?city=<name> returns status 200 with JSON keys "temperature", "conditions", "humidity", "wind" with temperature in degrees Celsius (metric units); a missing or empty city returns 400 with JSON {"error": "city is required"}; a missing API key returns 500 with JSON {"error": "API key not configured"}; an upstream failure returns 502 with JSON {"error": "upstream unavailable"}.',
 ]
 
 

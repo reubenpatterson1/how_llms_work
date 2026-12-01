@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
-from architect.builder import parse_build_package, run_build, wrap_prompt
+from architect.builder import _assign_route_owner, _build_component, parse_build_package, run_build, wrap_prompt
 
 FIX = Path(__file__).parent / "fixtures"
 MVP = str(FIX / "build_routes_mvp" / "build-package.yaml")
@@ -20,7 +20,7 @@ GOOD = (FIX / "build_routes_mvp" / "app-routes-good.py.txt").read_text()
 HEALTH_OK = "from flask import Blueprint\n\nbp = Blueprint('health_handler', __name__)\n"
 EXPECTED_MVP = [
     'ASSUMED ROUTE: GET / returns an HTML page with a dropdown (<select id="city">) of exactly 10 major cities; choosing an option calls GET /api/weather?city=<name> and shows temperature, conditions, humidity and wind.',
-    'ASSUMED ROUTE: GET /api/weather?city=<name> returns status 200 with JSON keys "temperature", "conditions", "humidity", "wind"; a missing or empty city returns 400 with JSON {"error": "city is required"}; a missing API key returns 500 with JSON {"error": "API key not configured"}; an upstream failure returns 502 with JSON {"error": "upstream unavailable"}.',
+    'ASSUMED ROUTE: GET /api/weather?city=<name> returns status 200 with JSON keys "temperature", "conditions", "humidity", "wind" with temperature in degrees Celsius (metric units); a missing or empty city returns 400 with JSON {"error": "city is required"}; a missing API key returns 500 with JSON {"error": "API key not configured"}; an upstream failure returns 502 with JSON {"error": "upstream unavailable"}.',
 ]
 WEATHER_SPEC_YAML = """\
 metadata: {name: w, max_parallelism: 1}
@@ -124,7 +124,7 @@ def test_parse_does_not_duplicate_assumed_lines(tmp_path):
 
 def test_run_build_synthesizes_app_routes_owner(tmp_path):
     ws, events, client = _mvp_build(tmp_path, [GOOD])
-    assert _payload(events, "build:start")["total_components"] == 8
+    assert _payload(events, "build:start")["total_components"] == 7
     assert (ws / "src" / "app-routes.py").read_text() == GOOD
     assert _payload(events, "build:component:done", "app-routes")["attempts"] == 1
     assert len(client.prompts["src/app-routes.py"]) == 1
@@ -147,8 +147,21 @@ def test_owner_prompt_sections_in_order(tmp_path):
     assert p.endswith("Produce src/app-routes.py now.")
 
 
+def _other_role_build(tmp_path, outputs):
+    """Drive the role-other path directly: Python packages drop decomposer handlers, but a surviving handler
+    (route_owner set, non-owner id) must still defer routes."""
+    pkg = parse_build_package(MVP)
+    pkg.route_owner = "app-routes"
+    comp = next(c for wave in pkg.waves for c in wave if c["id"] == "health-handler")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    client = _ByTarget(outputs)
+    _build_component(comp, pkg, str(ws), client, "python3.12", lambda e, p: None)
+    return client
+
+
 def test_other_handler_prompt_defers_routes(tmp_path):
-    ws, events, client = _mvp_build(tmp_path, [GOOD])
+    client = _other_role_build(tmp_path, {"src/health-handler.py": [HEALTH_OK]})
     h = client.prompts["src/health-handler.py"][0]
     assert "Every HTTP route, including GET /, is served by src/app-routes.py." in h
     assert "bp = Blueprint('health_handler', __name__)" in h
@@ -159,23 +172,60 @@ def test_other_handler_prompt_defers_routes(tmp_path):
 def test_owner_is_always_synthetic_app_routes(tmp_path):
     pkg_path = tmp_path / "pkg.yaml"
     pkg_path.write_text(WEATHER_SPEC_YAML)
-    other_ok = "from flask import Blueprint\n\nbp = Blueprint('weather_handler', __name__)\n"
-    ws, events, client = _build(tmp_path, str(pkg_path),
-                                {"src/weather-handler.py": [other_ok], "src/health-handler.py": [HEALTH_OK],
-                                 "src/app-routes.py": [GOOD]})
-    assert _payload(events, "build:start")["total_components"] == 3
+    ws, events, client = _build(tmp_path, str(pkg_path), {"src/app-routes.py": [GOOD]})
+    assert _payload(events, "build:start")["total_components"] == 1
     assert (ws / "src" / "app-routes.py").exists()
-    assert "Lines that start with ASSUMED ROUTE are the route contract" not in client.prompts["src/weather-handler.py"][0]
+    assert "src/weather-handler.py" not in client.prompts
     assert "Lines that start with ASSUMED ROUTE are the route contract" in client.prompts["src/app-routes.py"][0]
 
 
 def test_other_handler_defining_routes_is_rejected_and_retried(tmp_path):
     bad = "from flask import Blueprint\n\nbp = Blueprint('health_handler', __name__)\n\n@bp.get('/healthz')\ndef h():\n    return 'ok'\n"
-    ws, events, client = _build(tmp_path, MVP, {"src/app-routes.py": [GOOD],
-                                                "src/health-handler.py": [bad, HEALTH_OK]})
+    client = _other_role_build(tmp_path, {"src/health-handler.py": [bad, HEALTH_OK]})
     ps = client.prompts["src/health-handler.py"]
     assert len(ps) == 2
     assert "This file must not define HTTP routes; the route owner serves them." in ps[1]
+
+
+def test_assumed_routes_drop_decomposer_handlers(tmp_path, capsys):
+    pkg_path = tmp_path / "pkg.yaml"
+    pkg_path.write_text(WEATHER_SPEC_YAML.replace(
+        "dag:\n", "dag:\n  weather-service: {type: service, wave: 0, constraints: [], prompt: \"p\"}\n"))
+    ws, events, client = _build(tmp_path, str(pkg_path), {"src/app-routes.py": [GOOD]})
+    assert "src/weather-handler.py" not in client.prompts
+    assert "src/health-handler.py" not in client.prompts
+    err = capsys.readouterr().err
+    assert "[Builder] dropped handler weather-handler: route owner app-routes serves all routes" in err
+    assert "[Builder] dropped handler health-handler: route owner app-routes serves all routes" in err
+    pkg = parse_build_package(str(pkg_path))
+    _assign_route_owner(pkg)
+    comps = [c for wave in pkg.waves for c in wave]
+    assert [c["id"] for c in comps if c["type"] == "handler"] == ["app-routes"]
+    assert any(c["id"] == "weather-service" for c in comps)
+    assert pkg.route_owner == "app-routes"
+    assert events[-1][0] == "build:complete"
+
+
+def test_dropped_handler_leaving_empty_wave_still_builds(tmp_path):
+    pkg_path = tmp_path / "pkg.yaml"
+    pkg_path.write_text(WEATHER_SPEC_YAML.replace("wave: 1", "wave: 0").replace(
+        "dag:\n", "dag:\n  weather-service: {type: service, wave: 1, constraints: [], prompt: \"p\"}\n"
+        "  health-handler2: {type: handler, wave: 2, constraints: [], prompt: \"p\"}\n"))
+    ws, events, client = _build(tmp_path, str(pkg_path), {"src/app-routes.py": [GOOD]})
+    pkg = parse_build_package(str(pkg_path))
+    _assign_route_owner(pkg)
+    assert any(len(w) == 0 for w in pkg.waves[:-1]) or pkg.waves[0][0]["id"] != "app-routes"
+    assert (ws / "src" / "app-routes.py").exists()
+    assert events[-1][0] == "build:complete"
+
+
+def test_no_assumed_routes_keeps_handlers():
+    pkg = parse_build_package(RUN1)
+    before = [[dict(c) for c in wave] for wave in pkg.waves]
+    _assign_route_owner(pkg)
+    assert pkg.waves == before
+    assert pkg.route_owner is None
+    assert any(c["type"] == "handler" for wave in pkg.waves for c in wave)
 
 
 def test_template_copy_is_rejected_and_retried(tmp_path):

@@ -283,6 +283,8 @@ def derive_assumed_routes(spec: dict) -> list[str]:
     else:
         json_part = f"with a JSON object describing the {noun}"
     api = f"{ASSUMED_PREFIX}GET {query} returns status 200 {json_part}"
+    if "temperature" in fields:
+        api += " with temperature in degrees Celsius (metric units)"
     if control is not None:
         api += f'; a missing or empty {param} returns 400 with JSON {{"error": "{param} is required"}}'
     if has_secret:
