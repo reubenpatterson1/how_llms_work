@@ -405,7 +405,11 @@ _EXAMPLE_MARKERS = [
     ("get_thing", re.compile(r"\bget_thing\b"), None),
     ("class Thing", re.compile(r"\bclass\s+Thing\b"), re.compile(r"\bthings?\b", re.IGNORECASE)),
 ]
-_BP_DEF_RE = re.compile(r"^bp\s*=\s*Blueprint\(", re.MULTILINE)
+_BP_DEF_RE = re.compile(r"^bp\s*(?::[^=\n]+)?=\s*Blueprint\(", re.MULTILINE)
+_BP_DECORATOR_PATH_RE = re.compile(
+    r"""@bp\.(?:get|post|put|patch|delete|route)\(\s*[fFrRbB]?(['"])([^'"]*)\1""")
+_URL_PREFIX_RE = re.compile(r"""Blueprint\([^)]*?url_prefix\s*=\s*[fFrRbB]?['"]([^'"]*)['"]""", re.DOTALL)
+_ROUTE_DECORATOR_RE = re.compile(r"@\w+\.(?:get|post|put|patch|delete|route)\(")
 _EXTERNAL_CALL_RE = re.compile(r"\brequests\.(?:get|post|put|patch|delete|request)\(|\burllib\.request\.|\bhttpx\.")
 
 
@@ -477,13 +481,21 @@ def _find_example_marker(code: str, spec_text: str) -> str | None:
     return m.group(0) if m else None
 
 
+def _norm_route_path(path: str) -> str:
+    return path[:-1] if len(path) > 1 and path.endswith("/") else (path or "/")
+
+
 def _check_route_owner(code: str, paths: list[str], secret_names: list[str] | None) -> str | None:
     if not _BP_DEF_RE.search(code):
         return ("the file must create the Flask blueprint at module level as "
                 "`bp = Blueprint('app_routes', __name__)`; the app shell registers only module-level "
                 "Blueprint objects")
-    missing = [p for p in paths if not re.search(
-        r"""@bp\.(?:get|post|put|patch|delete|route)\(\s*['"]""" + re.escape(p) + r"""['"]""", code)]
+    found = {_norm_route_path(m.group(2)) for m in _BP_DECORATOR_PATH_RE.finditer(code)}
+    pm = _URL_PREFIX_RE.search(code)
+    if pm:
+        prefix = pm.group(1)
+        found |= {_norm_route_path(prefix + ("" if f == "/" else f)) for f in list(found)}
+    missing = [p for p in paths if _norm_route_path(p) not in found]
     if missing:
         return (f"these routes from the API section are not defined: {', '.join(missing)}; this file owns "
                 f"every route, so add a decorator such as @bp.get('{missing[0]}') for each one")
@@ -497,13 +509,18 @@ def _check_route_owner(code: str, paths: list[str], secret_names: list[str] | No
 
 def validate_generated_code(code: str, language: str, secret_names: list[str] | None = None, *,
                             check_examples: bool = False, spec_text: str = "",
-                            route_owner_paths: list[str] | None = None) -> str | None:
+                            route_owner_paths: list[str] | None = None,
+                            forbid_routes: bool = False) -> str | None:
     """Return None if `code` is acceptable, else a one-line reason. Python gets syntax/stub checks;
     both languages get the credential env-var check. Keyword-only, Python-only checks: `check_examples`
     rejects text copied from the example file shapes (markers are exempt when `spec_text` uses the
     same noun); `route_owner_paths` (not None) requires a module-level `bp` and a decorator for every
-    listed path."""
+    listed path; `forbid_routes` rejects any route decorator (for non-owner handlers)."""
     if language != "python":
+        m = _PLACEHOLDER_RE.search(code)
+        if m:
+            return (f"it contains the unreplaced template token {m.group(0)!r}; replace every "
+                    "<UPPER_CASE> token with what the spec says")
         return _check_env_reads(code, language, secret_names)
     try:
         ast.parse(code)
@@ -526,6 +543,8 @@ def validate_generated_code(code: str, language: str, secret_names: list[str] | 
             return ("the text 'TODO' is forbidden anywhere in the file, including names such as TODOS "
                     "and titles; rename it")
         return f"it contains the forbidden text {found!r} (no TODOs, placeholders or stub values)"
+    if forbid_routes and _ROUTE_DECORATOR_RE.search(code):
+        return "This file must not define HTTP routes; the route owner serves them."
     if check_examples:
         found = _find_example_marker(code, spec_text)
         if found:
@@ -857,17 +876,9 @@ _ROUTE_OWNER_PROMPT = (
 
 def _assign_route_owner(package: BuildPackage) -> None:
     """Python packages whose API section holds only ASSUMED ROUTE lines get exactly one handler that
-    owns every route. Prefer an existing non-health handler; otherwise add an `app-routes` handler."""
+    owns every route: always a synthetic `app-routes` handler; every existing handler is role other."""
     if package.language != "python" or not package.assumed_routes:
         return
-    for wave in package.waves:
-        for comp in wave:
-            if (comp.get("type") == "handler"
-                    and "health" not in str(comp.get("id", "")).lower()
-                    and "health" not in str(comp.get("name", "")).lower()):
-                package.route_owner = comp["id"]
-                print(f"[Builder] route owner: {package.route_owner}", file=sys.stderr)
-                return
     comp = {
         "id": _ROUTE_OWNER_ID,
         "name": "AppRoutes",
@@ -939,7 +950,8 @@ def _build_component(
             reason = validate_generated_code(
                 cleaned, package.language, package.secret_env,
                 check_examples=component.get("type") != "test", spec_text=spec_text,
-                route_owner_paths=owner_paths) or ""
+                route_owner_paths=owner_paths,
+                forbid_routes=(role == "other")) or ""
         except PostProcessError as e:
             reason = str(e)
         if not reason:

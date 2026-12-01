@@ -156,14 +156,26 @@ def test_other_handler_prompt_defers_routes(tmp_path):
     assert "ASSUMED ROUTE" not in h
 
 
-def test_owner_prefers_non_health_handler(tmp_path):
+def test_owner_is_always_synthetic_app_routes(tmp_path):
     pkg_path = tmp_path / "pkg.yaml"
     pkg_path.write_text(WEATHER_SPEC_YAML)
+    other_ok = "from flask import Blueprint\n\nbp = Blueprint('weather_handler', __name__)\n"
     ws, events, client = _build(tmp_path, str(pkg_path),
-                                {"src/weather-handler.py": [GOOD], "src/health-handler.py": [HEALTH_OK]})
-    assert _payload(events, "build:start")["total_components"] == 2
-    assert not (ws / "src" / "app-routes.py").exists()
-    assert "Lines that start with ASSUMED ROUTE are the route contract" in client.prompts["src/weather-handler.py"][0]
+                                {"src/weather-handler.py": [other_ok], "src/health-handler.py": [HEALTH_OK],
+                                 "src/app-routes.py": [GOOD]})
+    assert _payload(events, "build:start")["total_components"] == 3
+    assert (ws / "src" / "app-routes.py").exists()
+    assert "Lines that start with ASSUMED ROUTE are the route contract" not in client.prompts["src/weather-handler.py"][0]
+    assert "Lines that start with ASSUMED ROUTE are the route contract" in client.prompts["src/app-routes.py"][0]
+
+
+def test_other_handler_defining_routes_is_rejected_and_retried(tmp_path):
+    bad = "from flask import Blueprint\n\nbp = Blueprint('health_handler', __name__)\n\n@bp.get('/healthz')\ndef h():\n    return 'ok'\n"
+    ws, events, client = _build(tmp_path, MVP, {"src/app-routes.py": [GOOD],
+                                                "src/health-handler.py": [bad, HEALTH_OK]})
+    ps = client.prompts["src/health-handler.py"]
+    assert len(ps) == 2
+    assert "This file must not define HTTP routes; the route owner serves them." in ps[1]
 
 
 def test_template_copy_is_rejected_and_retried(tmp_path):

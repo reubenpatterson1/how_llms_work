@@ -113,3 +113,45 @@ def test_middleware_python_template_is_used():
     text = (TEMPLATE_DIR / "middleware_python.txt").read_text().strip()
     assert _load_shape_template("middleware", "python") == text
     assert "requests.get" not in text
+
+
+_BP = "from flask import Blueprint\n\nbp = Blueprint('app_routes', __name__)\n\n"
+
+
+def _owner(code, paths):
+    return validate_generated_code(code, "python", route_owner_paths=paths)
+
+
+def test_route_owner_trailing_slash_normalized():
+    assert _owner(_BP + "@bp.get('/api/x/')\ndef f():\n    return 'a'\n", ["/api/x"]) is None
+    assert _owner(_BP + "@bp.get('/api/x')\ndef f():\n    return 'a'\n", ["/api/x/"]) is None
+
+
+def test_route_owner_accepts_fstring_prefixed_path():
+    assert _owner(_BP + "@bp.get(f'/api/x')\ndef f():\n    return 'a'\n", ["/api/x"]) is None
+
+
+def test_route_owner_accepts_annotated_bp():
+    code = ("from flask import Blueprint\n\nbp: Blueprint = Blueprint('app_routes', __name__)\n\n"
+            "@bp.get('/api/x')\ndef f():\n    return 'a'\n")
+    assert _owner(code, ["/api/x"]) is None
+
+
+def test_route_owner_accepts_url_prefix():
+    code = ("from flask import Blueprint\n\nbp = Blueprint('app_routes', __name__, url_prefix='/api')\n\n"
+            "@bp.get('/x')\ndef f():\n    return 'a'\n")
+    assert _owner(code, ["/api/x"]) is None
+    assert _owner(code, ["/api/y"]) is not None
+
+
+def test_forbid_routes_rejects_decorators():
+    code = _BP + "@bp.route('/healthz')\ndef f():\n    return 'a'\n"
+    assert validate_generated_code(code, "python", forbid_routes=True) == (
+        "This file must not define HTTP routes; the route owner serves them.")
+    assert validate_generated_code(_BP, "python", forbid_routes=True) is None
+    assert validate_generated_code(code, "python") is None
+
+
+def test_js_placeholder_token_rejected():
+    assert validate_generated_code("const k = process.env.<SECRET_ENV_VAR>;\n", "javascript") is not None
+    assert validate_generated_code("const k = process.env.WEATHER_KEY;\n", "javascript") is None

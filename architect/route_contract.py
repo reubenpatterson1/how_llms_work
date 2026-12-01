@@ -22,6 +22,7 @@ _NOISE_PREFIXES = ("PoC scope —", "Not required / out of scope")
 _NOISE_SUBSTRING = "[partially specified"
 
 _ROUTE_RE = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE)\s+(/[^\s,;)\"']*)")
+_BARE_API_RE = re.compile(r"(?:^|[\s:(])(/api/[^\s,;)\"']*)")
 
 _APP_NOUN_RE = re.compile(
     r"\b([a-z][a-z0-9]*)\s+(?:web\s+)?(?:app|application|page|site|website|demo|dashboard|tool|"
@@ -72,6 +73,15 @@ _UPSTREAM_HINT_RE = re.compile(
     r"\b(?!(?:rest|flask|web|json|http|the|a|an|our|its|this|public|internal|local)\b)[a-z][a-z0-9-]*\s+api\b",
     re.IGNORECASE,
 )
+_NEGATED_UPSTREAM_RE = re.compile(
+    r"\b(?:no|without|zero|not\s+using|never\s+calls?)\s+(?:any\s+)?(?:external|third[- ]party|upstream)"
+    r"(?:\s+\w+)?",
+    re.IGNORECASE,
+)
+
+
+def _has_upstream_hint(line) -> bool:
+    return bool(_UPSTREAM_HINT_RE.search(_NEGATED_UPSTREAM_RE.sub(" ", str(line))))
 
 
 def _clean(items) -> list[str]:
@@ -201,7 +211,8 @@ def is_real_route_line(line) -> bool:
     s = str(line)
     if s.startswith(ASSUMED_PREFIX):
         return False
-    return any(_route_path(m.group(2)) not in SHELL_PATHS for m in _ROUTE_RE.finditer(s))
+    return (any(_route_path(m.group(2)) not in SHELL_PATHS for m in _ROUTE_RE.finditer(s))
+            or any(_route_path(m.group(1)) not in SHELL_PATHS for m in _BARE_API_RE.finditer(s)))
 
 
 def has_real_routes(api_lines) -> bool:
@@ -225,7 +236,7 @@ def upstream_fact_lines(spec: dict) -> list[str]:
     for line in _all_lines(spec):
         if line.startswith(ASSUMED_PREFIX) or line.startswith("Secret env var:"):
             continue
-        if _UPSTREAM_HINT_RE.search(line) and line not in facts:
+        if _has_upstream_hint(line) and line not in facts:
             facts.append(line)
     return facts
 
@@ -244,7 +255,7 @@ def derive_assumed_routes(spec: dict) -> list[str]:
     fields = _fields(scope)
     every = _all_lines(spec)
     has_secret = any(_SECRET_LINE_RE.search(x) for x in every)
-    has_upstream = has_secret or any(_UPSTREAM_HINT_RE.search(x) for x in every)
+    has_upstream = has_secret or any(_has_upstream_hint(x) for x in every)
     if control == "select":
         choices = f"exactly {count} {plural_phrase}" if count else f"{param} options"
         control_part = f'a dropdown (<select id="{param}">) of {choices}'
@@ -259,16 +270,21 @@ def derive_assumed_routes(spec: dict) -> list[str]:
         shows = human[0]
     else:
         shows = "the result"
-    query = f"/api/{noun}?{param}=<name>"
-    page = f"{ASSUMED_PREFIX}GET / returns an HTML page with {control_part}; {trigger} calls GET {query} and shows {shows}."
+    if control is None:
+        query = f"/api/{noun}"
+        page = f"{ASSUMED_PREFIX}GET / returns an HTML page that calls GET {query} on load and shows {shows}."
+    else:
+        query = f"/api/{noun}?{param}=<name>"
+        page = f"{ASSUMED_PREFIX}GET / returns an HTML page with {control_part}; {trigger} calls GET {query} and shows {shows}."
     if len(fields) >= 2:
         json_part = "with JSON keys " + ", ".join(f'"{f}"' for f in fields)
     elif len(fields) == 1:
         json_part = f'with JSON key "{fields[0]}"'
     else:
         json_part = f"with a JSON object describing the {noun}"
-    api = (f"{ASSUMED_PREFIX}GET {query} returns status 200 {json_part}; "
-           + f'a missing or empty {param} returns 400 with JSON {{"error": "{param} is required"}}')
+    api = f"{ASSUMED_PREFIX}GET {query} returns status 200 {json_part}"
+    if control is not None:
+        api += f'; a missing or empty {param} returns 400 with JSON {{"error": "{param} is required"}}'
     if has_secret:
         api += '; a missing API key returns 500 with JSON {"error": "API key not configured"}'
     if has_upstream:

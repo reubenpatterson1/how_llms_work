@@ -49,9 +49,38 @@ def test_text_input_contract():
 
 def test_fallback_noun_param_and_fields():
     assert derive_assumed_routes({"purpose": ["internal tool"]}) == [
-        'ASSUMED ROUTE: GET / returns an HTML page with a text input (<input id="q">) and a submit button; submitting the input calls GET /api/data?q=<name> and shows the result.',
-        'ASSUMED ROUTE: GET /api/data?q=<name> returns status 200 with a JSON object describing the data; a missing or empty q returns 400 with JSON {"error": "q is required"}.',
+        'ASSUMED ROUTE: GET / returns an HTML page that calls GET /api/data on load and shows the result.',
+        'ASSUMED ROUTE: GET /api/data returns status 200 with a JSON object describing the data.',
     ]
+
+
+@pytest.mark.parametrize("purpose", [
+    "A hello world app that greets the visitor.",
+    "A random quote dashboard that shows a quote and author.",
+    "A todo list app that shows tasks.",
+])
+def test_no_control_means_no_query_param(purpose):
+    out = derive_assumed_routes({"purpose": [purpose]})
+    assert out and not any("?q=" in x or "?" in x.split("calls", 1)[-1] for x in out)
+    assert not any("400" in x for x in out)
+
+
+def test_negated_external_dependencies_add_no_502():
+    out = derive_assumed_routes({"purpose": ["A hello world app.", "No external dependencies."]})
+    assert not any("502" in x for x in out)
+    out = derive_assumed_routes({"purpose": ["A hello world app. No external API."]})
+    assert not any("502" in x for x in out)
+
+
+def test_affirmative_external_api_adds_502():
+    out = derive_assumed_routes({"purpose": ["A quote app that calls an external service."]})
+    assert any("502" in x for x in out)
+
+
+def test_bare_api_path_line_is_a_real_route():
+    assert has_real_routes(["Endpoint: /api/weather?city=<name> (GET)"])
+    assert has_real_routes(["/api/weather"])
+    assert not has_real_routes(["/healthz endpoint"])
 
 
 def _real_route_spec(case):
