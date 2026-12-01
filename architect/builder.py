@@ -879,11 +879,17 @@ def _assign_route_owner(package: BuildPackage) -> None:
     owns every route: always a synthetic `app-routes` handler; every existing handler is role other."""
     if package.language != "python" or not package.assumed_routes:
         return
+    owner_wave = package.waves[-1][0]["wave"] if package.waves else 0
+    for wave in package.waves:
+        for c in [c for c in wave if c.get("type") == "handler"]:
+            wave.remove(c)
+            print(f"[Builder] dropped handler {c['id']}: route owner {_ROUTE_OWNER_ID} serves all routes",
+                  file=sys.stderr)
     comp = {
         "id": _ROUTE_OWNER_ID,
         "name": "AppRoutes",
         "type": "handler",
-        "wave": package.waves[-1][0]["wave"] if package.waves else 0,
+        "wave": owner_wave,
         "complexity": "medium",
         "constraints": [],
         "prompt": _ROUTE_OWNER_PROMPT,

@@ -16,7 +16,7 @@ from architect.route_contract import (
 FIX = Path(__file__).parent / "fixtures"
 EXPECTED_MVP = [
     'ASSUMED ROUTE: GET / returns an HTML page with a dropdown (<select id="city">) of exactly 10 major cities; choosing an option calls GET /api/weather?city=<name> and shows temperature, conditions, humidity and wind.',
-    'ASSUMED ROUTE: GET /api/weather?city=<name> returns status 200 with JSON keys "temperature", "conditions", "humidity", "wind"; a missing or empty city returns 400 with JSON {"error": "city is required"}; a missing API key returns 500 with JSON {"error": "API key not configured"}; an upstream failure returns 502 with JSON {"error": "upstream unavailable"}.',
+    'ASSUMED ROUTE: GET /api/weather?city=<name> returns status 200 with JSON keys "temperature", "conditions", "humidity", "wind" with temperature in degrees Celsius (metric units); a missing or empty city returns 400 with JSON {"error": "city is required"}; a missing API key returns 500 with JSON {"error": "API key not configured"}; an upstream failure returns 502 with JSON {"error": "upstream unavailable"}.',
 ]
 
 
@@ -137,3 +137,13 @@ def test_derivation_is_pure_and_deterministic():
     b = derive_assumed_routes(spec)
     assert a == b == EXPECTED_MVP
     assert spec == mvp_spec
+
+
+def test_celsius_phrase_only_when_temperature():
+    phrase = "temperature in degrees Celsius (metric units)"
+    base = {"purpose": ["simple weather web app", "user picks one of 10 major cities from a dropdown",
+                        "sees the current {} and wind"], "api": []}
+    with_t = dict(base, purpose=[base["purpose"][0], base["purpose"][1], "sees the current temperature and wind"])
+    without = dict(base, purpose=[base["purpose"][0], base["purpose"][1], "sees the current conditions and wind"])
+    assert phrase in derive_assumed_routes(with_t)[1]
+    assert all(phrase not in line for line in derive_assumed_routes(without))
