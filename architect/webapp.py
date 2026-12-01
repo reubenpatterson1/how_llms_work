@@ -34,6 +34,7 @@ from .analytics import record_event, get_dashboard_data, get_module_locks, set_m
 from . import builder as _builder
 from . import deployer as _deployer
 from . import build_deploy_config as _bdcfg
+from . import deploy_kit as _deploy_kit
 
 # Quality weight per phase: higher = more forgiving of unfilled sub-dimensions
 # PoC: mostly quality-based (don't penalize missing subs)
@@ -476,6 +477,31 @@ def deploy_apply():
         return jsonify({"error": str(e)}), 504
     except _deployer.DeployError as e:
         return jsonify({"error": str(e)}), 500
+
+
+@app.get("/deploy/kit")
+def deploy_kit_download():
+    """Laptop deploy kit (ZIP). The course server cannot reach ECR or the EKS API, so the
+    learner downloads this after a successful build and runs the deploy step locally."""
+    run_id = request.args.get("run", "")
+    if not _deploy_kit.RUN_ID_RE.fullmatch(run_id):
+        return jsonify({"error": "Invalid run id: expected 12 lowercase hex characters"}), 400
+    fields, err = _resolve_deploy_fields(run_id)
+    if err:
+        return jsonify({"error": err}), 404
+    workspace = _workspace_path(run_id)
+    if not os.path.isfile(os.path.join(workspace, "Dockerfile")):
+        return jsonify({"error": f"Workspace {run_id} has no Dockerfile — the build has not finished successfully; re-run build"}), 404
+    template_path = os.path.join(os.path.dirname(__file__), "templates", "deploy_template.yaml")
+    app_yaml = _deployer.render_yaml(template_path=template_path, **fields)
+    try:
+        data = _deploy_kit.build_kit(run_id, workspace, fields, app_yaml, _bdcfg.load().aws_region)
+    except _deploy_kit.KitError as e:
+        return jsonify({"error": f"Cannot build deploy kit: {e}"}), 400
+    return Response(data, mimetype="application/zip", headers={
+        "Content-Disposition": f'attachment; filename="deploy-kit-{run_id}.zip"',
+        "Cache-Control": "no-store",
+    })
 
 
 @app.route("/settings")

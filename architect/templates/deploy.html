@@ -34,6 +34,12 @@
     </div>
   </div>
 
+  <div id="deploy-kit-note" style="margin-bottom: 24px; padding: 14px 18px; background: #1e293b; border: 1px solid #fbbf24; border-radius: 10px;">
+    <a id="deploy-kit-link" href="{{ pfx }}/deploy/kit?run={{ run_id | urlencode }}"
+       style="color: #fbbf24; font-weight: 700; font-size: 15px; text-decoration: none;">Download laptop deploy kit</a>
+    <p style="margin: 6px 0 0; font-size: 13px; color: #cbd5e1;">The course server cannot push to ECR or the cluster. Download this kit and run it from your laptop.</p>
+  </div>
+
   <div style="display: grid; grid-template-columns: 1fr 360px; gap: 24px;">
     <!-- Left: Monaco YAML editor + action bar -->
     <div>
