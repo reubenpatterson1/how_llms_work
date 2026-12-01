@@ -36,10 +36,14 @@ ensure_secret() {
   fi
   IFS= read -rs value || true
   echo
+  value=${value%$'\r'}
+  while [[ "$value" == [[:blank:]]* ]]; do value=${value#?}; done
+  while [[ "$value" == *[[:blank:]] ]]; do value=${value%?}; done
   if [ -n "$value" ]; then
     echo "  got ${#value} characters"
-    kubectl --context "$CTX" -n "$NS" create secret generic "$secret_name" \
-      --from-literal="$env_name=$value" --dry-run=client -o yaml \
+    printf '%s' "$value" \
+      | kubectl --context "$CTX" -n "$NS" create secret generic "$secret_name" \
+        --from-file="$env_name=/dev/stdin" --dry-run=client -o yaml \
       | kubectl --context "$CTX" -n "$NS" apply -f -
   elif [ "$existed" = 1 ]; then
     echo "  keeping existing secret $secret_name"
@@ -76,7 +80,7 @@ echo "== Kubernetes secrets in namespace $NS"
 # @@SECRET_STEPS_END@@
 
 echo "== Applying app.yaml (Application $NAME in namespace $NS)"
-kubectl --context "$CTX" apply -f app.yaml
+kubectl --context "$CTX" -n "$NS" apply -f app.yaml
 
 echo "== Waiting up to 3 minutes for https://$HOST$HEALTH_PATH"
 i=1

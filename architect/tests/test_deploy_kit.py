@@ -54,7 +54,7 @@ def kit_ws(tmp_path, monkeypatch):
     (ws / "package.json").write_text("{}\n")
     (ws / ".env.example").write_text("MY_SERVICE_KEY=\n")
     (ws / ".env").write_text(f"MY_SERVICE_KEY={SENTINEL}\n")
-    (ws / "_status.json").write_text('{"complete": true}')
+    (ws / "_status.json").write_text('{"events": [], "complete": true}')
     (ws / "_package.yaml").write_text(PKG)
     real_dirname = os.path.dirname
     monkeypatch.setattr(
@@ -183,7 +183,7 @@ def test_kit_readme_has_prereqs_and_rollback(kit_ws):
         "./deploy-from-laptop.sh",
         "MY_SERVICE_KEY -> Kubernetes Secret svc-abc123-my-service",
         "https://svc-abc123-training.tools.fubotv.net/",
-        "AWS_PROFILE=fubo-tools kubectl --context vat-dev delete -f app.yaml",
+        "AWS_PROFILE=fubo-tools kubectl --context vat-dev -n training delete -f app.yaml",
         "AWS_PROFILE=fubo-tools kubectl --context vat-dev -n training delete secret svc-abc123-my-service",
     ]:
         assert needle in readme
@@ -322,9 +322,9 @@ def test_health_path_with_tilde_is_quoted():
     assert "HEALTH_PATH='/a~b'\n" in script
 
 
-def test_unsafe_health_path_falls_back_to_root():
-    script = deploy_kit.render_script(_values(healthcheck_path="/users/:id"))
-    assert "HEALTH_PATH=/\n" in script
+def test_unsafe_health_path_rejected():
+    with pytest.raises(deploy_kit.KitError, match=re.escape("unsafe value for healthcheck_path:")):
+        _values(healthcheck_path="/users/{id}")
 
 
 def test_script_reads_secret_hidden_and_never_echoes():
@@ -332,8 +332,11 @@ def test_script_reads_secret_hidden_and_never_echoes():
     assert "IFS= read -rs value || true" in script
     assert "unset value" in script
     assert "set -x" not in script
-    assert re.search(r"(echo|printf)[^\n]*\$value\b", script) is None
-    assert re.search(r"(echo|printf)[^\n]*\$\{value\}", script) is None
+    stdin_line = "printf '%s' \"$value\" \\\n"
+    assert stdin_line in script
+    checked = script.replace(stdin_line, "")
+    assert re.search(r"(echo|printf)[^\n]*\$value\b", checked) is None
+    assert re.search(r"(echo|printf)[^\n]*\$\{value\}", checked) is None
 
 
 def test_readme_zero_secrets_says_no_key():
@@ -371,3 +374,125 @@ def test_deploy_html_kit_note():
     assert HELP in html
     assert html.index('id="deploy-kit-note"') < html.index('id="editor"')
     assert "deploy.js?v=20261130a" in html
+
+
+# ---- review fixes ----
+
+def _fields(**over):
+    f = {
+        "name": "svc-abc123", "namespace": "training", "image": IMAGE, "port": 3000,
+        "host": "svc-abc123-training.tools.fubotv.net", "healthcheck_path": "/healthz",
+        "secret_env": [],
+    }
+    f.update(over)
+    return f
+
+
+def test_unsafe_healthcheck_path_with_newline_raises_kiterror(kit_ws):
+    f = _fields(healthcheck_path="/x\nkind: Evil")
+    with pytest.raises(deploy_kit.KitError, match="healthcheck_path"):
+        deploy_kit.build_kit(RUN, str(kit_ws), f, render_yaml(TEMPLATE, **_fields()), "us-east-1")
+
+
+def test_multi_document_yaml_rejected_as_kiterror(kit_ws):
+    f = _fields()
+    app_yaml = render_yaml(TEMPLATE, **f) + "\n---\nkind: Evil\n"
+    with pytest.raises(deploy_kit.KitError, match="app.yaml is not valid YAML"):
+        deploy_kit.build_kit(RUN, str(kit_ws), f, app_yaml, "us-east-1")
+
+
+@pytest.mark.parametrize("old,new", [
+    ("kind: Application", "kind: Other"),
+    ("name: svc-abc123\n", "name: other-name\n"),
+    ("namespace: training", "namespace: kube-system"),
+])
+def test_app_yaml_wrong_kind_or_name_or_namespace_rejected(kit_ws, old, new):
+    f = _fields()
+    good = render_yaml(TEMPLATE, **f)
+    assert old in good
+    bad = good.replace(old, new, 1)
+    with pytest.raises(deploy_kit.KitError):
+        deploy_kit.build_kit(RUN, str(kit_ws), f, bad, "us-east-1")
+
+
+def test_foreign_secret_name_rejected():
+    f = _fields(secret_env=["MY_SERVICE_KEY"])
+    app_yaml = render_yaml(TEMPLATE, **f).replace("name: svc-abc123-my-service", "name: other-app-secret")
+    with pytest.raises(deploy_kit.KitError, match="secret name"):
+        deploy_kit.kit_values(RUN, f, app_yaml, "us-east-1")
+
+
+def test_script_has_no_from_literal_and_uses_stdin():
+    script = deploy_kit.render_script(_values(["OPENWEATHER_API_KEY"]))
+    assert "--from-literal" not in script
+    assert "--from-file=\"$env_name=/dev/stdin\"" in script
+    assert "<<<" not in script and "<<EOF" not in script
+
+
+def test_script_apply_has_namespace_flag():
+    script = deploy_kit.render_script(_values())
+    assert 'kubectl --context "$CTX" -n "$NS" apply -f app.yaml' in script
+
+
+def test_env_variants_and_key_files_excluded_from_zip(kit_ws):
+    for n in [".env.local", ".env.production", "server.pem", "tls.key", ".npmrc", ".netrc",
+              "id_rsa", "id_rsa.pub", "store.p12", "store.pfx"]:
+        (kit_ws / n).write_text("harmless\n")
+    names = _kit_zip().namelist()
+    for n in [".env", ".env.local", ".env.production", "server.pem", "tls.key", ".npmrc",
+              ".netrc", "id_rsa", "id_rsa.pub", "store.p12", "store.pfx"]:
+        assert TOP + "ws/" + n not in names
+    assert TOP + "ws/.env.example" in names
+
+
+def test_credential_like_file_content_refuses_kit_without_echoing_match(kit_ws):
+    secretish = "ab12" * 8
+    (kit_ws / "src" / "config.js").write_text(f"const k = '{secretish}';\n")
+    r = _get(f"/deploy/kit?run={RUN}")
+    assert r.status_code == 400
+    err = r.get_json()["error"]
+    assert "looks like it contains a credential: src/config.js" in err
+    assert secretish not in err
+
+
+def test_sha256_digest_not_flagged(kit_ws):
+    (kit_ws / "src" / "lock.txt").write_text("sha256:" + "ab12" * 16 + "\n")
+    assert _get(f"/deploy/kit?run={RUN}").status_code == 200
+
+
+def test_oversize_workspace_returns_413(kit_ws):
+    (kit_ws / "big.txt").write_text("x" * (5 * 1024 * 1024 + 1))
+    r = _get(f"/deploy/kit?run={RUN}")
+    assert r.status_code == 413
+    assert "error" in r.get_json()
+
+
+@pytest.mark.parametrize("status", [
+    '{"events": [], "complete": false}',
+    '{"events": [], "complete": true, "fatal": "boom"}',
+    '{"events": [{"event": "build:component:error"}], "complete": true}',
+    'not json',
+])
+def test_kit_route_409_when_component_failed_or_not_complete(kit_ws, status):
+    (kit_ws / "_status.json").write_text(status)
+    r = _get(f"/deploy/kit?run={RUN}")
+    assert r.status_code == 409
+    assert r.get_json() == {"error": "The build did not finish successfully; fix it and re-run the build before downloading the kit"}
+
+
+def test_kit_missing_status_json_404(kit_ws):
+    (kit_ws / "_status.json").unlink()
+    assert _get(f"/deploy/kit?run={RUN}").status_code == 404
+
+
+def test_script_strips_cr_and_whitespace_from_pasted_value():
+    script = deploy_kit.render_script(_values(["OPENWEATHER_API_KEY"]))
+    assert "value=${value%$'\\r'}" in script
+    assert 'while [[ "$value" == [[:blank:]]* ]]; do value=${value#?}; done' in script
+    assert 'while [[ "$value" == *[[:blank:]] ]]; do value=${value%?}; done' in script
+    assert script.index("value=${value%$'\\r'}") < script.index('if [ -n "$value" ]')
+
+
+def test_readme_notes_docker_build_credentials():
+    readme = deploy_kit.render_readme(_values())
+    assert "Notes\n  The Docker build runs the generated Dockerfile on your laptop; it is not given any of your credentials or SSH agent." in readme

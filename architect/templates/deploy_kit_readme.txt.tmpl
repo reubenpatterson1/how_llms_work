@@ -34,9 +34,12 @@ Where to type your key
   Never put a key in a file, in chat, or in this README.
 
 Roll back
-  AWS_PROFILE=@@AWS_PROFILE@@ kubectl --context @@KUBE_CONTEXT@@ delete -f app.yaml
+  AWS_PROFILE=@@AWS_PROFILE@@ kubectl --context @@KUBE_CONTEXT@@ -n @@NAMESPACE@@ delete -f app.yaml
 @@ROLLBACK_SECRET_LINES@@
 
 Changing a key later
   Pods read secrets only when they start. Run the roll back commands above,
   then run ./deploy-from-laptop.sh again and type the new key.
+
+Notes
+  The Docker build runs the generated Dockerfile on your laptop; it is not given any of your credentials or SSH agent.

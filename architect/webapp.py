@@ -492,10 +492,29 @@ def deploy_kit_download():
     workspace = _workspace_path(run_id)
     if not os.path.isfile(os.path.join(workspace, "Dockerfile")):
         return jsonify({"error": f"Workspace {run_id} has no Dockerfile — the build has not finished successfully; re-run build"}), 404
+    status_path = os.path.join(workspace, "_status.json")
+    if not os.path.isfile(status_path):
+        return jsonify({"error": f"Workspace not found: {run_id}"}), 404
+    try:
+        with open(status_path) as f:
+            status = json.load(f)
+    except (OSError, ValueError):
+        status = None
+    events = status.get("events") if isinstance(status, dict) else None
+    ok = (
+        isinstance(status, dict)
+        and status.get("complete") is True
+        and not status.get("fatal")
+        and not any(isinstance(ev, dict) and ev.get("event") == "build:component:error" for ev in (events or []))
+    )
+    if not ok:
+        return jsonify({"error": "The build did not finish successfully; fix it and re-run the build before downloading the kit"}), 409
     template_path = os.path.join(os.path.dirname(__file__), "templates", "deploy_template.yaml")
     app_yaml = _deployer.render_yaml(template_path=template_path, **fields)
     try:
         data = _deploy_kit.build_kit(run_id, workspace, fields, app_yaml, _bdcfg.load().aws_region)
+    except _deploy_kit.KitTooLarge as e:
+        return jsonify({"error": f"Cannot build deploy kit: {e}"}), 413
     except _deploy_kit.KitError as e:
         return jsonify({"error": f"Cannot build deploy kit: {e}"}), 400
     return Response(data, mimetype="application/zip", headers={
