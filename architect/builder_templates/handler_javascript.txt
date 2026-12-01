@@ -2,8 +2,8 @@ import express from 'express';
 
 const router = express.Router();
 
-router.get('/path', async (req, res) => {
-  res.status(200).json({ result: 'value' });
+router.get('<ROUTE_PATH>', async (req, res) => {
+  res.status(200).json({ <FIELD_1>: <VALUE_1> });
 });
 
 export default router;

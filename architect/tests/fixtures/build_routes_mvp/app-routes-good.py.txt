@@ -1,0 +1,74 @@
+import os
+
+import requests
+from flask import Blueprint, jsonify, request
+
+bp = Blueprint('app_routes', __name__)
+
+OPENWEATHER_URL = 'https://api.openweathermap.org/data/2.5/weather'
+
+CITIES = [
+    'London', 'New York', 'Tokyo', 'Paris', 'Sydney',
+    'Cairo', 'Mumbai', 'Toronto', 'Berlin', 'Mexico City',
+]
+
+
+@bp.get('/api/weather')
+def get_weather():
+    city = request.args.get('city', '').strip()
+    if not city:
+        return jsonify({'error': 'city is required'}), 400
+    api_key = os.environ.get('OPENWEATHER_API_KEY')
+    if not api_key:
+        return jsonify({'error': 'API key not configured'}), 500
+    try:
+        upstream = requests.get(
+            OPENWEATHER_URL,
+            params={'q': city, 'appid': api_key, 'units': 'metric'},
+            timeout=5,
+        )
+    except requests.RequestException:
+        return jsonify({'error': 'upstream unavailable'}), 502
+    if upstream.status_code != 200:
+        return jsonify({'error': 'upstream unavailable'}), 502
+    data = upstream.json()
+    return jsonify({
+        'temperature': data['main']['temp'],
+        'conditions': data['weather'][0]['description'],
+        'humidity': data['main']['humidity'],
+        'wind': data['wind']['speed'],
+    }), 200
+
+
+@bp.get('/')
+def index():
+    options = ''.join('<option value="' + c + '">' + c + '</option>' for c in CITIES)
+    return PAGE.replace('__OPTIONS__', options)
+
+
+PAGE = """<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Weather</title></head>
+<body>
+  <h1>Current weather</h1>
+  <select id="city">__OPTIONS__</select>
+  <div id="result"></div>
+  <script>
+    async function show() {
+      const city = document.getElementById('city').value;
+      const result = document.getElementById('result');
+      const res = await fetch('/api/weather?city=' + encodeURIComponent(city));
+      const data = await res.json();
+      if (res.ok) {
+        result.textContent = 'Temperature: ' + data.temperature + ', conditions: ' + data.conditions
+          + ', humidity: ' + data.humidity + ', wind: ' + data.wind;
+      } else {
+        result.textContent = data.error;
+      }
+    }
+    document.getElementById('city').addEventListener('change', show);
+    show();
+  </script>
+</body>
+</html>
+"""

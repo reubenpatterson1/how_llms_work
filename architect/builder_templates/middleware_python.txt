@@ -1,0 +1,7 @@
+from flask import jsonify
+
+
+def <FUNCTION_NAME>(<PARAM>):
+    if not <PARAM>:
+        return jsonify({'error': '<ERROR_MESSAGE>'}), 400
+    return None

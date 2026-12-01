@@ -1,8 +1,8 @@
-export class Thing {
-  constructor({ id, name }) {
-    this.id = id;
-    this.name = name;
+export class <MODEL_NAME> {
+  constructor({ <FIELD_1>, <FIELD_2> }) {
+    this.<FIELD_1> = <FIELD_1>;
+    this.<FIELD_2> = <FIELD_2>;
   }
 }
 
-export default Thing;
+export default <MODEL_NAME>;

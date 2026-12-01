@@ -3,29 +3,29 @@ import os
 import requests
 from flask import Blueprint, jsonify, request
 
-bp = Blueprint('items', __name__)
+bp = Blueprint('<RESOURCE>', __name__)
 
-UPSTREAM_URL = 'https://api.example.com/v1/items'
+UPSTREAM_URL = '<UPSTREAM_URL_FROM_SPEC>'
 
 
-@bp.get('/api/items')
-def get_item():
-    name = request.args.get('name', '').strip()
-    if not name:
-        return jsonify({'error': 'name is required'}), 400
-    api_key = os.environ.get('EXAMPLE_API_KEY')
+@bp.get('/api/<RESOURCE>')
+def get_<RESOURCE>():
+    value = request.args.get('<PARAM>', '').strip()
+    if not value:
+        return jsonify({'error': '<PARAM> is required'}), 400
+    api_key = os.environ.get('<SECRET_ENV_VAR>')
     if not api_key:
-        return jsonify({'error': 'EXAMPLE_API_KEY not set'}), 500
+        return jsonify({'error': '<SECRET_ENV_VAR> not set'}), 500
     try:
-        upstream = requests.get(UPSTREAM_URL, params={'q': name, 'key': api_key}, timeout=5)
+        upstream = requests.get(UPSTREAM_URL, params={'<UPSTREAM_PARAM>': value, '<UPSTREAM_KEY_PARAM>': api_key}, timeout=5)
     except requests.RequestException:
         return jsonify({'error': 'upstream unavailable'}), 502
     if upstream.status_code == 404:
-        return jsonify({'error': 'item not found'}), 404
+        return jsonify({'error': '<RESOURCE> not found'}), 404
     if upstream.status_code != 200:
         return jsonify({'error': 'upstream unavailable'}), 502
     data = upstream.json()
-    return jsonify({'name': data['name'], 'price': data['price']}), 200
+    return jsonify({'<FIELD_1>': data['<UPSTREAM_FIELD_1>'], '<FIELD_2>': data['<UPSTREAM_FIELD_2>']}), 200
 
 
 # Only when the spec's API section lists a GET / page:
@@ -36,22 +36,20 @@ def index():
 
 PAGE = """<!DOCTYPE html>
 <html>
-<head><meta charset="utf-8"><title>Items</title></head>
+<head><meta charset="utf-8"><title><PAGE_TITLE></title></head>
 <body>
-  <h1>Item lookup</h1>
-  <input id="name" type="text" value="Widget">
-  <button id="go">Look up</button>
+  <h1><PAGE_TITLE></h1>
+  <input id="<PARAM>" type="text" value="<DEFAULT_VALUE>">
+  <button id="go"><BUTTON_TEXT></button>
   <div id="result"></div>
   <script>
     async function lookUp() {
-      const name = document.getElementById('name').value.trim();
+      const value = document.getElementById('<PARAM>').value.trim();
       const result = document.getElementById('result');
-      const res = await fetch('/api/items?name=' + encodeURIComponent(name));
+      const res = await fetch('/api/<RESOURCE>?<PARAM>=' + encodeURIComponent(value));
       const data = await res.json();
       if (res.ok) {
-        result.textContent = data.name + ': ' + data.price;
-      } else if (res.status === 404) {
-        result.textContent = 'Item not found';
+        result.textContent = data.<FIELD_1> + ': ' + data.<FIELD_2>;
       } else {
         result.textContent = data.error;
       }
