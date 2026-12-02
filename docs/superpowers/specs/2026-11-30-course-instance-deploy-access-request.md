@@ -1,10 +1,10 @@
 # Request: let the course EC2 instance push images to ECR and deploy to `training`
 
-Date: 2026-11-30. Requester: rpatterson@fubo.tv.
+Date: 2026-11-30, updated 2026-12-02. Requester: rpatterson@fubo.tv.
 
 ## What this is
 
-The LLM course site now runs on EC2 instance `i-0ce74e74a6d36f20b` (account 650127479436, subnet `subnet-096ab2aacd7d6af6c`, VPC `vpc-046a0b673ec620363`, role `SSMInstanceProfile`) behind the `applications-internal` ALB. Its "architect" app builds a learner's app and then deploys it: it pushes the image to ECR repo `architect-builds/app`, then applies manifests into namespace `training` on cluster `vat-development-blue` (hostnames `*.app.smo.tools.fubotv.net`). The deploy step currently hangs at the ECR step.
+The LLM course site now runs on EC2 instance `i-0ce74e74a6d36f20b` (account 650127479436, subnet `subnet-096ab2aacd7d6af6c`, VPC `vpc-046a0b673ec620363`, role `SSMInstanceProfile`) behind the `applications-internal` ALB. Its "architect" app builds a learner's app and then deploys it: it pushes the image to ECR repo `architect-builds/app`, then creates a Secret and an `Application` resource (`app.smo.tools.fubotv.net/v1alpha1`) in namespace `training` on cluster `vat-development-blue`; the platform operator then creates the Deployment, Service and Ingress (hostnames `<app>-training.tools.fubotv.net`, ACM certificate required in `spec.ingress.tls.certificateArn`). The deploy step currently hangs at the ECR step.
 
 ## What we found (read-only checks, 2026-11-30)
 
@@ -17,7 +17,11 @@ The LLM course site now runs on EC2 instance `i-0ce74e74a6d36f20b` (account 6501
 
 A. Add an inbound rule, TCP 443, on `sg-01a34a300073b4870` from `sg-033520ad495e01e9b` (or whichever instance group you prefer). This covers both ECR endpoints if they share that group; the EKS endpoint may need the equivalent rule on the cluster security group.
 B. Allow the instance's role to push to ECR repo `architect-builds/app` only (`ecr:GetAuthorizationToken`, `ecr:DescribeRepositories`, `ecr:CreateRepository` scoped to `architect-builds/*`, and the layer-upload and put-image actions on `architect-builds/app`).
-C. Give the instance's role an EKS access entry limited to namespace `training` (create and patch Deployments, Services, Ingresses and Secrets there), and install `kubectl` on the instance.
+C. Give the instance's role an EKS access entry limited to namespace `training`: create, get and patch `Application` resources and Secrets there (the operator creates the Deployments, Services and Ingresses), and install `kubectl` on the instance.
+
+## Interim path (in place since 2026-12-02)
+
+The course app now offers a "Download laptop deploy kit" link after each successful build. The learner's own machine builds the image, pushes to ECR and applies the Application using their own `fubo-tools` SSO role (VPN on). The OpenWeather key is typed locally and stored as a Secret named `<app>-<variable>`; it never passes through the course server. This was proven end to end on 2026-12-01 (`app-ec2bd7`). Learners need ECR push rights on `architect-builds/app` and create/patch rights on Secrets and Applications in `training`; please confirm their role has these. The requests above remove the laptop step.
 
 ## Alternative
 
