@@ -14,6 +14,8 @@ Before you run it
   2. Start Docker Desktop (or another Docker engine).
   3. Log in to AWS:  aws sso login --profile @@AWS_PROFILE@@
   4. Install kubectl and make sure the @@KUBE_CONTEXT@@ context is in your kubeconfig.
+     If it is missing, add it:
+         aws eks update-kubeconfig --region @@REGION@@ --name vat-development-blue --alias @@KUBE_CONTEXT@@ --profile @@AWS_PROFILE@@
   The aws CLI and curl must also be on your PATH.
 
 How to run
