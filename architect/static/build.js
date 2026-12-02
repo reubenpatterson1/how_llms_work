@@ -83,6 +83,21 @@ function addDeployLink() {
   link.textContent = "Continue to Deploy →";
   link.style.cssText = "display:inline-block;margin-top:1rem;color:#60a5fa;font-weight:600;";
   grid.appendChild(link);
+  const kitBox = document.createElement("div");
+  kitBox.id = "deploy-kit-box";
+  kitBox.style.cssText = "margin-top:.75rem;padding:.75rem 1rem;background:#1e293b;border:1px solid #fbbf24;border-radius:8px;";
+  const kitLink = document.createElement("a");
+  kitLink.id = "deploy-kit-link";
+  kitLink.href = `${window.PFX || ""}/deploy/kit?run=${encodeURIComponent(runId)}`;
+  kitLink.textContent = "Download laptop deploy kit";
+  kitLink.style.cssText = "display:inline-block;color:#fbbf24;font-weight:700;font-size:1rem;";
+  const kitHelp = document.createElement("p");
+  kitHelp.id = "deploy-kit-help";
+  kitHelp.textContent = "The course server cannot push to ECR or the cluster. Download this kit and run it from your laptop.";
+  kitHelp.style.cssText = "margin:.4rem 0 0;font-size:.8rem;color:#cbd5e1;";
+  kitBox.appendChild(kitLink);
+  kitBox.appendChild(kitHelp);
+  grid.appendChild(kitBox);
 }
 
 socket.on("build:complete", (p) => {

@@ -1,0 +1,45 @@
+Laptop deploy kit for build run @@RUN_ID@@
+==================================================
+
+The course server cannot push to ECR or reach the cluster, so this kit runs
+the deploy step from your laptop (macOS or Linux; on Windows use WSL).
+
+What it deploys
+  App:    @@NAME@@ (namespace @@NAMESPACE@@)
+  Image:  @@IMAGE@@
+  URL:    https://@@HOST@@/
+
+Before you run it
+  1. Connect to the VPN.
+  2. Start Docker Desktop (or another Docker engine).
+  3. Log in to AWS:  aws sso login --profile @@AWS_PROFILE@@
+  4. Install kubectl and make sure the @@KUBE_CONTEXT@@ context is in your kubeconfig.
+  The aws CLI and curl must also be on your PATH.
+
+How to run
+  Unzip the kit, open a terminal in the unzipped folder, and run:
+      ./deploy-from-laptop.sh
+  If you see "permission denied", run:  bash deploy-from-laptop.sh
+
+What it does
+  1. Checks the prerequisites above and stops with a clear message if one is missing.
+  2. Makes sure the ECR repository exists and logs Docker in to ECR.
+  3. Builds the image from ws/ for linux/amd64 and pushes it.
+  4. @@SECRET_STEP@@
+  5. Applies app.yaml with kubectl (context @@KUBE_CONTEXT@@).
+  6. Waits up to 3 minutes for https://@@HOST@@ (path @@HEALTH_PATH@@) to answer.
+
+Where to type your key
+@@SECRET_HELP@@
+  Never put a key in a file, in chat, or in this README.
+
+Roll back
+  AWS_PROFILE=@@AWS_PROFILE@@ kubectl --context @@KUBE_CONTEXT@@ -n @@NAMESPACE@@ delete -f app.yaml
+@@ROLLBACK_SECRET_LINES@@
+
+Changing a key later
+  Pods read secrets only when they start. Run the roll back commands above,
+  then run ./deploy-from-laptop.sh again and type the new key.
+
+Notes
+  The Docker build runs the generated Dockerfile on your laptop; it is not given any of your credentials or SSH agent.
