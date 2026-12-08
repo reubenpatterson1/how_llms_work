@@ -90,44 +90,14 @@ def test_ingress_address_tuple_on_failure():
         assert _ingress_address("app-abc", "training") == ("lb.example.com", "")
 
 
-@pytest.fixture(autouse=True)
-def _dns_ok(request):
-    if request.node.name in ("test_via_alb_dns_never_appears_times_out_with_dns_message",
-                             "test_via_alb_returns_once_dns_resolves"):
-        yield
-        return
-    with patch("architect.deployer.socket.getaddrinfo", return_value=[("x",)]):
-        yield
-
-
-def _clock():
-    t = [0.0]
-    def now():
-        t[0] += 1.0
-        return t[0]
-    return now
-
-
-def test_via_alb_dns_never_appears_times_out_with_dns_message():
+def test_alb_ok_returns_without_dns_lookup(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("getaddrinfo must not be called")
+    monkeypatch.setattr(socket, "getaddrinfo", boom)
     with patch("architect.deployer.subprocess.run", return_value=_cp(0, "lb.example.com")):
         with patch("architect.deployer.requests.get", return_value=_resp(200)):
-            with patch("architect.deployer.socket.getaddrinfo", side_effect=socket.gaierror("nx")):
-                with patch("architect.deployer.time.time", side_effect=_clock()):
-                    with patch("architect.deployer.time.sleep"):
-                        with pytest.raises(IngressTimeout) as ei:
-                            poll_ingress_via_alb("app-abc", "training", "app.example.com", "/healthz", timeout_s=5)
-    assert "DNS" in str(ei.value)
-
-
-def test_via_alb_returns_once_dns_resolves():
-    with patch("architect.deployer.subprocess.run", return_value=_cp(0, "lb.example.com")):
-        with patch("architect.deployer.requests.get", return_value=_resp(200)):
-            with patch("architect.deployer.socket.getaddrinfo",
-                       side_effect=[socket.gaierror("nx"), [("x",)]]) as gai:
-                with patch("architect.deployer.time.sleep"):
-                    elapsed = poll_ingress_via_alb("app-abc", "training", "app.example.com", "/healthz")
-    assert elapsed >= 0
-    assert gai.call_count == 2
+            elapsed = poll_ingress_via_alb("app-abc", "training", "app.example.com", "/healthz")
+    assert isinstance(elapsed, float)
 
 
 def test_via_alb_falls_back_to_host_when_kubectl_fails():

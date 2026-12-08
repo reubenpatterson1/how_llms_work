@@ -149,7 +149,10 @@ def test_post_deploy_apply_returns_202_and_job_done(client, monkeypatch):
     monkeypatch.setattr("architect.deployer.poll_ingress", lambda url, **kw: 1.5)
     r = client.post("/deploy/apply", json={"yaml": "apiVersion: v1\nkind: Pod\n", "host": "h-training.tools.fubotv.net", "healthcheck_path": "/healthz"})
     assert r.status_code == 202
-    assert _wait_deploy_job(client, r.get_json()["job_id"]) == {
+    result = _wait_deploy_job(client, r.get_json()["job_id"])
+    assert "dns_note" in result["output"]
+    result["output"].pop("dns_note")
+    assert result == {
         "state": "done",
         "output": {"applied": "applied", "ingress_ready_after_s": 1.5, "url": "https://h-training.tools.fubotv.net/"},
     }
