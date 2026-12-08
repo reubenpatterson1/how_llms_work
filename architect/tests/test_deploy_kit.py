@@ -26,7 +26,8 @@ RUN = "abc123def456"
 TOP = f"deploy-kit-{RUN}/"
 SENTINEL = "KIT_SENTINEL_NOT_A_SECRET_7f3e"
 CERT_ARN = "arn:aws:acm:us-east-1:650127479436:certificate/18d4217b-cfa1-4420-8710-269e7cf37f36"
-HELP = "The course server cannot push to ECR or the cluster. Download this kit and run it from your laptop."
+HELP = "Deploy from the next page. If that does not work for you, download this kit and run it from your laptop."
+DEPLOY_HELP = "Use the steps below to deploy from this page. If that does not work for you, download this kit and run it from your laptop."
 IMAGE = "650127479436.dkr.ecr.us-east-1.amazonaws.com/architect-builds/app:abc123"
 PKG = (
     f"# {SENTINEL}\n"
@@ -242,7 +243,7 @@ def test_deploy_page_shows_kit_link(kit_ws):
     html = _get(f"/deploy?run={RUN}").get_data(as_text=True)
     assert 'id="deploy-kit-note"' in html
     assert f'href="{_webapp.URL_PREFIX}/deploy/kit?run={RUN}"' in html
-    assert HELP in html
+    assert DEPLOY_HELP in html
 
 
 # ---- script / README generation ----
@@ -363,7 +364,7 @@ def test_build_js_kit_link_inside_add_deploy_link():
     assert '"Download laptop deploy kit"' in fn
     assert HELP in fn
     assert fn.index('grid.appendChild(link)') < fn.index('grid.appendChild(kitBox)')
-    assert "build.js?v=20261201a" in _read("templates/build.html")
+    assert "build.js?v=20261208a" in _read("templates/build.html")
 
 
 def test_deploy_html_kit_note():
@@ -371,9 +372,9 @@ def test_deploy_html_kit_note():
     assert 'id="deploy-kit-note"' in html
     assert 'id="deploy-kit-link" href="{{ pfx }}/deploy/kit?run={{ run_id | urlencode }}"' in html
     assert ">Download laptop deploy kit</a>" in html
-    assert HELP in html
+    assert DEPLOY_HELP in html
     assert html.index('id="deploy-kit-note"') < html.index('id="editor"')
-    assert "deploy.js?v=20261208b" in html
+    assert "deploy.js?v=20261208d" in html
 
 
 # ---- review fixes ----

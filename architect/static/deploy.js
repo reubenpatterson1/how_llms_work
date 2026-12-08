@@ -202,6 +202,7 @@ applyBtn.addEventListener("click", async () => {
     append(`ERROR: ${res.error}`);
     setBtnState(applyBtn, "error", "3. Apply (retry)");
     setUrlState("idle");
+    if (String(res.error || "").includes("did not become ready")) showSecretPanel(yamlText);
     return;
   }
   if (res.direct && res.direct.kubectl_missing) {
@@ -217,7 +218,59 @@ applyBtn.addEventListener("click", async () => {
   liveLink.innerHTML = `Live at <a href="${body.url}" target="_blank">${body.url}</a>`;
   setUrlState("live");
   setBtnState(applyBtn, "done", "✓ 3. Live");
+  showSecretPanel(yamlText);
 });
+
+function secretRefsFromYaml(yamlText) {
+  const allRefs = [...yamlText.matchAll(/secretKeyRef:\s*\n\s*name:\s*(\S+)\s*\n\s*key:\s*(\S+)/g)];
+  const refs = allRefs.filter(([, secret, key]) =>
+    /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(secret));
+  return {refs, skipped: allRefs.length - refs.length};
+}
+
+function showSecretPanel(yamlText) {
+  const {refs} = secretRefsFromYaml(yamlText);
+  if (refs.length === 0) return;
+  const nameRe = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
+  const metaMatch = yamlText.match(/metadata:\s*\n((?:[ \t]+\S.*\n?)*)/);
+  const metaBlock = metaMatch ? metaMatch[1] : "";
+  const unquote = (v) => v.replace(/^["']|["']$/g, "");
+  const nameMatch = metaBlock.match(/^[ \t]+name:\s*(\S+)/m);
+  const nsMatch = metaBlock.match(/^[ \t]+namespace:\s*(\S+)/m);
+  let appName = nameMatch ? unquote(nameMatch[1]) : "";
+  let ns = nsMatch ? unquote(nsMatch[1]) : "training";
+  if (!nameRe.test(ns)) ns = "training";
+  if (!nameRe.test(appName)) appName = "";
+  const lines = [];
+  for (const [, secret, key] of refs) {
+    lines.push(`printf "${key} value: "; read -rs ${key}; echo`);
+    lines.push(`printf '%s' "$${key}" | AWS_PROFILE=fubo-tools kubectl --context vat-dev -n ${ns} create secret generic ${secret} --from-file=${key}=/dev/stdin --dry-run=client -o yaml | AWS_PROFILE=fubo-tools kubectl --context vat-dev -n ${ns} apply -f -`);
+    lines.push(`unset ${key}`);
+  }
+  if (appName) {
+    lines.push(`AWS_PROFILE=fubo-tools kubectl --context vat-dev -n ${ns} rollout restart deployment/${appName}`);
+  }
+  const cmd = lines.join("\n");
+  let panel = document.getElementById("secret-panel");
+  if (!panel) {
+    panel = document.createElement("div");
+    panel.id = "secret-panel";
+    panel.style.cssText = "margin-top: 1rem; padding: 1rem; background: #1e293b; border: 1px solid #38bdf8; border-radius: 8px;";
+    log.parentNode.insertBefore(panel, log.nextSibling);
+  }
+  panel.innerHTML = `
+    <h3 style="margin: 0 0 .5rem; font-size: .9rem; color: #38bdf8;">Set the API key</h3>
+    <p style="font-size: .8rem; color: #cbd5e1; margin-bottom: .75rem;">The app reads its API key from a Kubernetes Secret. Create it from your laptop (the key is typed hidden and never goes through the course server). You need the VPN and a current \`aws sso login --profile fubo-tools\`. Paste ONE line at a time. Running it again replaces the Secret, so a typo is fixable. Until the Secret exists and the app restarts, the app reports the key as not set.</p>
+    <textarea id="secret-panel-cmd" readonly style="width: 100%; height: ${lines.length * 1.4 + 1.5}rem; font-family: 'IBM Plex Mono', monospace; font-size: .75rem; background: #020617; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: .75rem; resize: vertical;"></textarea>
+    <button id="copy-secret-panel-cmd" class="btn btn-ghost" style="font-size: .8rem; margin: .25rem 0 0;">Copy command</button>
+  `;
+  document.getElementById("secret-panel-cmd").value = cmd;
+  document.getElementById("copy-secret-panel-cmd").onclick = async () => {
+    await navigator.clipboard.writeText(cmd);
+    document.getElementById("copy-secret-panel-cmd").textContent = "Copied ✓";
+    setTimeout(() => { document.getElementById("copy-secret-panel-cmd").textContent = "Copy command"; }, 1500);
+  };
+}
 
 function showApplyHandoff(body) {
   let panel = document.getElementById("manual-apply-panel");
@@ -228,10 +281,8 @@ function showApplyHandoff(body) {
     log.parentNode.insertBefore(panel, log.nextSibling);
   }
   const yamlText = body.yaml || "";
-  const allRefs = [...yamlText.matchAll(/secretKeyRef:\s*\n\s*name:\s*(\S+)\s*\n\s*key:\s*(\S+)/g)];
-  const refs = allRefs.filter(([, secret, key]) =>
-    /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(secret));
-  const skippedNote = refs.length < allRefs.length
+  const {refs, skipped} = secretRefsFromYaml(yamlText);
+  const skippedNote = skipped > 0
     ? `<p style="font-size: .8rem; color: #fbbf24;">Skipped an invalid secret reference in the YAML</p>` : "";
   const secretLines = [];
   for (const [, secret, key] of refs) {

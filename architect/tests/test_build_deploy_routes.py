@@ -147,11 +147,11 @@ def test_post_deploy_apply_returns_202_and_job_done(client, monkeypatch):
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/kubectl")
     monkeypatch.setattr("architect.deployer.kubectl_apply", lambda p: "applied")
     monkeypatch.setattr("architect.deployer.poll_ingress", lambda url, **kw: 1.5)
-    r = client.post("/deploy/apply", json={"yaml": "apiVersion: v1\nkind: Pod\n", "host": "h.example.com", "healthcheck_path": "/healthz"})
+    r = client.post("/deploy/apply", json={"yaml": "apiVersion: v1\nkind: Pod\n", "host": "h-training.tools.fubotv.net", "healthcheck_path": "/healthz"})
     assert r.status_code == 202
     assert _wait_deploy_job(client, r.get_json()["job_id"]) == {
         "state": "done",
-        "output": {"applied": "applied", "ingress_ready_after_s": 1.5, "url": "https://h.example.com/"},
+        "output": {"applied": "applied", "ingress_ready_after_s": 1.5, "url": "https://h-training.tools.fubotv.net/"},
     }
 
 
@@ -164,7 +164,7 @@ def test_post_deploy_apply_ingress_timeout_is_job_error(client, monkeypatch):
     def slow(url, **kw):
         raise IngressTimeout("ingress not ready after 120s")
     monkeypatch.setattr("architect.deployer.poll_ingress", slow)
-    r = client.post("/deploy/apply", json={"yaml": "a: b\n", "host": "h.example.com"})
+    r = client.post("/deploy/apply", json={"yaml": "a: b\n", "host": "h-training.tools.fubotv.net"})
     assert r.status_code == 202
     body = _wait_deploy_job(client, r.get_json()["job_id"])
     assert body["state"] == "error"
@@ -173,7 +173,7 @@ def test_post_deploy_apply_ingress_timeout_is_job_error(client, monkeypatch):
 
 def test_post_deploy_apply_kubectl_missing_is_synchronous(client, monkeypatch):
     monkeypatch.setattr("shutil.which", lambda name: None)
-    r = client.post("/deploy/apply", json={"yaml": "a: b\n", "host": "h.example.com", "healthcheck_path": "/healthz"})
+    r = client.post("/deploy/apply", json={"yaml": "a: b\n", "host": "h-training.tools.fubotv.net", "healthcheck_path": "/healthz"})
     assert r.status_code == 200
     body = r.get_json()
     assert body["kubectl_missing"] is True
@@ -181,5 +181,15 @@ def test_post_deploy_apply_kubectl_missing_is_synchronous(client, monkeypatch):
 
 
 def test_post_deploy_apply_missing_fields_returns_400(client):
-    assert client.post("/deploy/apply", json={"host": "h.example.com"}).status_code == 400
+    assert client.post("/deploy/apply", json={"host": "h-training.tools.fubotv.net"}).status_code == 400
     assert client.post("/deploy/apply", json={"yaml": "a: b\n"}).status_code == 400
+
+
+def test_post_deploy_apply_rejects_bad_host_or_path(client):
+    r = client.post("/deploy/apply", json={"yaml": "a: b\n", "host": "evil.example.com", "healthcheck_path": "/healthz"})
+    assert r.status_code == 400
+    assert r.get_json() == {"error": "invalid host or healthcheck_path"}
+    r = client.post("/deploy/apply", json={"yaml": "a: b\n", "host": "h-training.tools.fubotv.net",
+                                           "healthcheck_path": "@other.host:8443/x"})
+    assert r.status_code == 400
+    assert r.get_json() == {"error": "invalid host or healthcheck_path"}

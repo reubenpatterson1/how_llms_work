@@ -93,7 +93,7 @@ function addDeployLink() {
   kitLink.style.cssText = "display:inline-block;color:#fbbf24;font-weight:700;font-size:1rem;";
   const kitHelp = document.createElement("p");
   kitHelp.id = "deploy-kit-help";
-  kitHelp.textContent = "The course server cannot push to ECR or the cluster. Download this kit and run it from your laptop.";
+  kitHelp.textContent = "Deploy from the next page. If that does not work for you, download this kit and run it from your laptop.";
   kitHelp.style.cssText = "margin:.4rem 0 0;font-size:.8rem;color:#cbd5e1;";
   kitBox.appendChild(kitLink);
   kitBox.appendChild(kitHelp);
