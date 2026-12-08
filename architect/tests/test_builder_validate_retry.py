@@ -131,11 +131,22 @@ def test_retry_reason_names_placeholder_attribute_and_todo_names(tmp_path):
     ollama = _ScriptedOllama(['import os\nPAGE = \'<input placeholder="City">\'\n', "import os\n"])
     _run(tmp_path, ollama)
     assert len(ollama.prompts) == 2
-    assert ("the word 'placeholder' is forbidden anywhere in the file, including the HTML placeholder= "
-            "attribute; set the default with value= instead and do not use the word") in ollama.prompts[1]
+    assert ("the word 'placeholder' is forbidden anywhere in the file: not in code, not in comments, "
+            "not in docstrings, not in strings, and not as an HTML placeholder= attribute (set the "
+            "default with value= instead). Write no comments that describe missing or assumed data. "
+            "If the spec fixes a list (for example a set of cities), define it directly as a constant "
+            "in the file") in ollama.prompts[1]
     ollama = _ScriptedOllama(["import os\nTODOS = []\n", "import os\n"])
     (tmp_path / "second").mkdir()
     _run(tmp_path / "second", ollama)
     assert len(ollama.prompts) == 2
     assert ("the text 'TODO' is forbidden anywhere in the file, including names such as TODOS and titles; "
             "rename it") in ollama.prompts[1]
+
+
+def test_placeholder_reason_names_comments_and_constants():
+    reason = validate_generated_code("# a placeholder function\nx = 1\n", "python")
+    assert reason is not None
+    assert "not in comments" in reason
+    assert "not in docstrings" in reason
+    assert "define it directly as a constant" in reason

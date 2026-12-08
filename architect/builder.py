@@ -537,8 +537,11 @@ def validate_generated_code(code: str, language: str, secret_names: list[str] | 
     if m:
         found = m.group(0)
         if found == "placeholder":
-            return ("the word 'placeholder' is forbidden anywhere in the file, including the HTML "
-                    "placeholder= attribute; set the default with value= instead and do not use the word")
+            return ("the word 'placeholder' is forbidden anywhere in the file: not in code, not in "
+                    "comments, not in docstrings, not in strings, and not as an HTML placeholder= "
+                    "attribute (set the default with value= instead). Write no comments that describe "
+                    "missing or assumed data. If the spec fixes a list (for example a set of cities), "
+                    "define it directly as a constant in the file")
         if found == "TODO":
             return ("the text 'TODO' is forbidden anywhere in the file, including names such as TODOS "
                     "and titles; rename it")
