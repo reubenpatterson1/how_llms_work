@@ -220,6 +220,7 @@ _PY_FILE_RULES = [
     "The app shell loads this file on its own. Other generated files cannot be imported. Do not import project modules, and do not write mock, fake, stub, placeholder or hard-coded stand-in classes or data for them. Implement everything this file needs directly with the allowed packages.",
     'No `if __name__ == "__main__":` block, no example usage, no TODO comments.',
     "Read environment variables inside functions at request time, never at import time. Never log, return or render a secret.",
+    "If this file calls the OpenWeather API (api.openweathermap.org), the request must include units=imperial (as a query-string parameter or a params entry) unless the spec names different units. Label temperatures with the matching unit symbol (°F for imperial, °C for metric) and wind speed in mph for imperial.",
 ]
 _PY_HANDLER_RULES = [
     "The app shell already serves GET /healthz. Do not define it.",
@@ -458,6 +459,15 @@ def find_bad_percent_format(source: str) -> list[int]:
     return sorted(lines)
 
 
+_OWM_UNITS_RE = re.compile(r"""units["']?\s*[=:]""")
+
+
+def find_openweather_without_units(source: str) -> bool:
+    """True when the source calls the OpenWeather host but never sets a units parameter (URL query or
+    params dict), so the API returns Kelvin and m/s."""
+    return "api.openweathermap.org" in source and not _OWM_UNITS_RE.search(source)
+
+
 _ENV_READ_RES = [
     re.compile(r"""(?:os\.)?environ\.get\(\s*['"](\w+)['"]"""),
     re.compile(r"""(?:os\.)?environ\[\s*['"](\w+)['"]\s*\]"""),
@@ -562,6 +572,8 @@ def validate_generated_code(code: str, language: str, secret_names: list[str] | 
                 "(for example '100%' in CSS or '%' in JavaScript), so Python raises an error when the page is served. "
                 "Do not use % formatting or .format() to build HTML. Use a plain triple-quoted string with a marker such as "
                 "__OPTIONS__ and call .replace('__OPTIONS__', value), and write % normally in the text.")
+    if find_openweather_without_units(code):
+        return ("the OpenWeather request has no units parameter, so it returns temperature in Kelvin and wind in m/s. Add units=imperial to the request (for example params={..., 'units': 'imperial'} or &units=imperial in the URL), or the units the spec names, and label the values with the matching unit.")
     m = _STUB_MARKER_RE.search(code)
     if m:
         found = m.group(0)
