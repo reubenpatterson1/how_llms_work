@@ -216,6 +216,7 @@ applyBtn.addEventListener("click", async () => {
   append((body.applied || "").trim() || "(applied)");
   append(`Ingress ready after ${body.ingress_ready_after_s.toFixed(1)}s`);
   liveLink.innerHTML = `Live at <a href="${body.url}" target="_blank">${body.url}</a>`;
+  if (typeof body.dns_note === "string") append(body.dns_note);
   setUrlState("live");
   setBtnState(applyBtn, "done", "✓ 3. Live");
   showSecretPanel(yamlText);

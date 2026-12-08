@@ -508,7 +508,8 @@ def _apply_and_poll(yaml_path: str, host: str, healthcheck_path: str) -> dict:
             os.unlink(yaml_path)
         except OSError:
             pass
-    return {"applied": apply_out, "ingress_ready_after_s": elapsed, "url": f"https://{host}/"}
+    return {"applied": apply_out, "ingress_ready_after_s": elapsed, "url": f"https://{host}/",
+            "dns_note": "The app is running. DNS for its address can take a few minutes to appear. If the link does not open yet, wait 2 to 3 minutes and try again; opening it too early can make your computer remember the failure."}
 
 
 @app.post("/deploy/image-build")

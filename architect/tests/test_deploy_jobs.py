@@ -311,6 +311,8 @@ def test_apply_job_done_carries_dict(client, monkeypatch):
     r = _apply_post(client)
     assert r.status_code == 202
     body = wait(client, r.get_json()["job_id"])
+    assert "dns_note" in body["output"]
+    body["output"].pop("dns_note")
     assert body == {"state": "done", "output": {
         "applied": "applied\n", "ingress_ready_after_s": 2.5, "url": "https://h-training.tools.fubotv.net/"}}
 

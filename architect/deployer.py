@@ -2,7 +2,6 @@
 
 import os
 import re
-import socket
 import subprocess
 import sys
 import time
@@ -349,7 +348,6 @@ def _ingress_address(name: str, namespace: str) -> tuple:
 def poll_ingress_via_alb(name: str, namespace: str, host: str, healthcheck_path: str,
                          timeout_s: int = 300, interval_s: int = 5) -> float:
     started = time.time()
-    alb_ok = False
     last_err = ""
     while True:
         addr, err = _ingress_address(name, namespace)
@@ -362,7 +360,7 @@ def poll_ingress_via_alb(name: str, namespace: str, host: str, healthcheck_path:
                     r = requests.get(f"https://{addr}{healthcheck_path}", headers={"Host": host},
                                      timeout=5, allow_redirects=False, verify=False)
                 if r.status_code in (200, 302):
-                    alb_ok = True
+                    return time.time() - started
             except requests.RequestException:
                 pass
         else:
@@ -372,17 +370,9 @@ def poll_ingress_via_alb(name: str, namespace: str, host: str, healthcheck_path:
                     return time.time() - started
             except requests.RequestException:
                 pass
-        if alb_ok:
-            try:
-                socket.getaddrinfo(host, 443)
-                return time.time() - started
-            except socket.gaierror:
-                pass
         if time.time() - started >= timeout_s:
             msg = (f"https://{host}{healthcheck_path} did not become ready within {timeout_s}s "
                    f"(checked through the load balancer)")
-            if alb_ok:
-                msg += f"; the app is up but DNS for {host} had not appeared yet, wait a minute and retry"
             if last_err:
                 msg += f"; kubectl said: {last_err}"
             raise IngressTimeout(msg)
