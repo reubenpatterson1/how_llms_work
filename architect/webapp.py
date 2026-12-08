@@ -407,6 +407,77 @@ def deploy_render():
     return jsonify(resp)
 
 
+# Image build/push run as background jobs: a push of fresh layers outlasts the 60s
+# proxy idle timeout, so the client polls GET /deploy/job/<id> instead of waiting.
+# in-memory, per process: requires a single server process
+_DEPLOY_JOB_TTL_S = 3600
+_deploy_jobs: dict[str, dict] = {}
+_deploy_jobs_lock = threading.Lock()
+
+
+def _purge_deploy_jobs():
+    """Drop finished jobs older than the TTL. Caller must hold _deploy_jobs_lock."""
+    cutoff = time.time() - _DEPLOY_JOB_TTL_S
+    for jid in [j for j, rec in _deploy_jobs.items()
+                if rec["state"] != "running" and rec["finished"] is not None and rec["finished"] < cutoff]:
+        del _deploy_jobs[jid]
+
+
+def _run_deploy_job(job_id: str, fn, args: tuple, kwargs: dict):
+    output = None
+    error = None
+    auth = False
+    try:
+        output = fn(*args, **kwargs)
+    except _deployer.EcrAuthError as e:
+        error = str(e)
+        auth = True
+    except _deployer.DeployError as e:
+        error = str(e)
+    except Exception as e:
+        traceback.print_exc()
+        error = f"{type(e).__name__}: {e}"
+    with _deploy_jobs_lock:
+        rec = _deploy_jobs.get(job_id)
+        if rec is not None:
+            if error is None:
+                rec["state"] = "done"
+                rec["output"] = output
+            else:
+                rec["state"] = "error"
+                rec["error"] = error
+                rec["auth"] = auth
+            rec["finished"] = time.time()
+
+
+def _start_deploy_job(kind: str, image: str, fn, *args, **kwargs) -> str:
+    """Start fn(*args, **kwargs) in a daemon thread and return the job id.
+    If a job of the same kind for the same image is still running, return its id instead."""
+    with _deploy_jobs_lock:
+        _purge_deploy_jobs()
+        for rec in _deploy_jobs.values():
+            if rec["kind"] == kind and rec["image"] == image and rec["state"] == "running":
+                return rec["job_id"]
+        job_id = uuid.uuid4().hex
+        _deploy_jobs[job_id] = {
+            "job_id": job_id, "kind": kind, "image": image, "state": "running",
+            "output": None, "error": None, "auth": False,
+            "started": time.time(), "finished": None,
+        }
+    try:
+        threading.Thread(target=_run_deploy_job, args=(job_id, fn, args, kwargs), daemon=True).start()
+    except Exception:
+        traceback.print_exc()
+        with _deploy_jobs_lock:
+            rec = _deploy_jobs.get(job_id)
+            if rec is not None:
+                rec["state"] = "error"
+                rec["error"] = "could not start the background job"
+                rec["auth"] = False
+                rec["finished"] = time.time()
+    return job_id
+
+
 @app.post("/deploy/image-build")
 def deploy_image_build():
     body = request.get_json(silent=True) or {}
@@ -415,11 +486,8 @@ def deploy_image_build():
     if not run_id or not image:
         return jsonify({"error": "Missing run_id or image"}), 400
     ws = _workspace_path(run_id)
-    try:
-        out = _deployer.docker_build(image, ws)
-        return jsonify({"output": out})
-    except _deployer.DeployError as e:
-        return jsonify({"error": str(e)}), 500
+    job_id = _start_deploy_job("build", image, _deployer.docker_build, image, ws)
+    return jsonify({"job_id": job_id}), 202
 
 
 @app.post("/deploy/image-push")
@@ -429,13 +497,25 @@ def deploy_image_push():
     if not image:
         return jsonify({"error": "Missing image"}), 400
     cfg = _bdcfg.load()
-    try:
-        out = _deployer.docker_push(image, region=cfg.aws_region, registry=cfg.ecr_registry)
-        return jsonify({"output": out})
-    except _deployer.EcrAuthError as e:
-        return jsonify({"error": str(e)}), 401
-    except _deployer.DeployError as e:
-        return jsonify({"error": str(e)}), 500
+    job_id = _start_deploy_job("push", image, _deployer.docker_push, image,
+                               region=cfg.aws_region, registry=cfg.ecr_registry)
+    return jsonify({"job_id": job_id}), 202
+
+
+@app.get("/deploy/job/<job_id>")
+def deploy_job_status(job_id):
+    with _deploy_jobs_lock:
+        _purge_deploy_jobs()
+        rec = _deploy_jobs.get(job_id)
+        if rec is None:
+            return jsonify({"error": "unknown job"}), 404
+        if rec["state"] == "done":
+            out = {"state": "done", "output": rec["output"]}
+        elif rec["state"] == "error":
+            out = {"state": "error", "error": rec["error"], "auth": rec["auth"]}
+        else:
+            out = {"state": "running"}
+    return jsonify(out)
 
 
 @app.post("/deploy/apply")

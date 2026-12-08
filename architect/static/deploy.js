@@ -99,20 +99,72 @@ function setBtnState(btn, state, label) {
   btn.style.opacity = state === "done" ? "0.7" : "";
 }
 
+// Image build and push run as server-side jobs: POST starts the job (202 {job_id}),
+// then GET /deploy/job/<id> is polled. A single long request would outlive the 60s
+// proxy idle timeout. Resolves to {ok: true, output} or {ok: false, error}.
+const JOB_POLL_MS = 2000;
+const JOB_LIMIT_MS = 20 * 60 * 1000;
+const JOB_HEARTBEAT_MS = 30000;
+
+async function runJob(path, payload) {
+  const pfx = window.PFX || "";
+  let r;
+  try {
+    r = await fetch(`${pfx}${path}`, {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+    });
+  } catch (e) {
+    return {ok: false, error: `could not reach the server (${e.message || e})`};
+  }
+  let body = {};
+  try { body = await r.json(); } catch (_) { body = {}; }
+  if (!r.ok || !body.job_id) {
+    return {ok: false, error: body.error || `HTTP ${r.status}`};
+  }
+  const jobUrl = `${pfx}/deploy/job/${encodeURIComponent(body.job_id)}`;
+  const started = Date.now();
+  let lastBeat = started;
+  while (true) {
+    await new Promise(res => setTimeout(res, JOB_POLL_MS));
+    const now = Date.now();
+    if (now - started >= JOB_LIMIT_MS) {
+      return {ok: false, error: "timed out waiting for the server"};
+    }
+    if (now - lastBeat >= JOB_HEARTBEAT_MS) {
+      append("still working…");
+      lastBeat = now;
+    }
+    let jr;
+    let job;
+    try {
+      jr = await fetch(jobUrl, {cache: "no-store"});
+      if (jr.status === 404) {
+        return {ok: false, error: "the server restarted; click retry"};
+      }
+      if (jr.status === 401 || jr.status === 403) {
+        return {ok: false, error: "your session expired; reload the page and sign in again"};
+      }
+      if (!jr.ok) continue;  // proxy hiccup (502/504): keep polling until the limit
+      job = await jr.json();
+    } catch (_) {
+      continue;  // network blip or non-JSON body: keep polling until the limit
+    }
+    if (job.state === "done") return {ok: true, output: job.output || ""};
+    if (job.state === "error") return {ok: false, error: job.error || "unknown error"};
+  }
+}
+
 buildBtn.addEventListener("click", async () => {
   setBtnState(buildBtn, "running", "1. Building image…");
   append(`> docker build --platform linux/amd64 -t ${imageTag} <workspace>`);
-  const r = await fetch(`${window.PFX || ""}/deploy/image-build`, {
-    method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({run_id: window.RUN_ID, image: imageTag}),
-  });
-  const body = await r.json();
-  if (r.ok) {
-    append((body.output || "").trim() || "(image built)");
+  const res = await runJob("/deploy/image-build", {run_id: window.RUN_ID, image: imageTag});
+  if (res.ok) {
+    append((res.output || "").trim() || "(image built)");
     setBtnState(buildBtn, "done", "✓ 1. Image built");
     setBtnState(pushBtn, "idle", "2. Push to ECR");
   } else {
-    append(`ERROR: ${body.error}`);
+    append(`ERROR: ${res.error}`);
     setBtnState(buildBtn, "error", "1. Build Image (retry)");
   }
 });
@@ -120,17 +172,13 @@ buildBtn.addEventListener("click", async () => {
 pushBtn.addEventListener("click", async () => {
   setBtnState(pushBtn, "running", "2. Pushing to ECR…");
   append(`> docker push ${imageTag}`);
-  const r = await fetch(`${window.PFX || ""}/deploy/image-push`, {
-    method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({image: imageTag}),
-  });
-  const body = await r.json();
-  if (r.ok) {
-    append((body.output || "").trim() || "(pushed)");
+  const res = await runJob("/deploy/image-push", {image: imageTag});
+  if (res.ok) {
+    append((res.output || "").trim() || "(pushed)");
     setBtnState(pushBtn, "done", "✓ 2. Pushed to ECR");
     setBtnState(applyBtn, "idle", "3. Apply");
   } else {
-    append(`ERROR: ${body.error}`);
+    append(`ERROR: ${res.error}`);
     setBtnState(pushBtn, "error", "2. Push to ECR (retry)");
   }
 });
