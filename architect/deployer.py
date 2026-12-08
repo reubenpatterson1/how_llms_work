@@ -3,6 +3,7 @@
 import os
 import re
 import subprocess
+import sys
 import time
 
 import requests
@@ -150,16 +151,25 @@ class EcrAuthError(DeployError):
 
 _ECR_AUTH_MARKERS = ("no basic auth credentials", "denied: User", "401 Unauthorized", "authorization token has expired")
 
+# docker build/push of fresh layers can take minutes; bound them so a stuck daemon
+# cannot pin a background job forever.
+_DOCKER_TIMEOUT_S = 900
+_ECR_LOGIN_TIMEOUT_S = 60
+
 
 def docker_build(image_tag: str, workspace: str, platform: str = "linux/amd64") -> str:
     # Pin platform so Mac (arm64) hosts produce amd64 images for the fubo cluster.
     # Caught in Phase 4 smoke test 2026-05-05: pod entered ImagePullBackOff with
     # "no match for platform in manifest" because docker on Apple Silicon defaulted to arm64.
-    cp = subprocess.run(
-        ["docker", "build", "--platform", platform, "-t", image_tag, workspace],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        cp = subprocess.run(
+            ["docker", "build", "--platform", platform, "-t", image_tag, workspace],
+            capture_output=True,
+            text=True,
+            timeout=_DOCKER_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        raise DeployError(f"docker build timed out after {_DOCKER_TIMEOUT_S}s") from None
     if cp.returncode != 0:
         raise DeployError(f"docker build failed: {cp.stderr.strip() or cp.stdout.strip()}")
     return cp.stdout
@@ -205,7 +215,56 @@ def ensure_ecr_repository(image_tag: str, region: str, registry: str) -> str:
     return repo
 
 
+def ecr_login(region: str, registry: str) -> None:
+    """Refresh this host's docker login to ECR (tokens expire after 12 hours).
+
+    Runs `aws ecr get-login-password` and feeds its output to
+    `docker login --password-stdin` through stdin. The token is never logged,
+    returned, or included in an exception message.
+    """
+    try:
+        pw = subprocess.run(
+            ["aws", "ecr", "get-login-password", "--region", region],
+            capture_output=True,
+            text=True,
+            timeout=_ECR_LOGIN_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        raise DeployError(f"aws ecr get-login-password timed out after {_ECR_LOGIN_TIMEOUT_S}s") from None
+    except OSError as e:
+        raise DeployError(f"aws ecr get-login-password could not run: {e.__class__.__name__}") from None
+    if pw.returncode != 0:
+        detail = (pw.stderr or "").strip() or f"exit code {pw.returncode}"
+        raise DeployError(f"aws ecr get-login-password failed: {detail}")
+    token = (pw.stdout or "").strip()
+    if not token:
+        raise DeployError("aws ecr get-login-password returned an empty token")
+    try:
+        login = subprocess.run(
+            ["docker", "login", "--username", "AWS", "--password-stdin", registry],
+            input=token,
+            capture_output=True,
+            text=True,
+            timeout=_ECR_LOGIN_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        raise DeployError(f"docker login timed out after {_ECR_LOGIN_TIMEOUT_S}s") from None
+    except OSError as e:
+        raise DeployError(f"docker login could not run: {e.__class__.__name__}") from None
+    if login.returncode != 0:
+        detail = (login.stderr or "").replace(token, "[REDACTED]").strip() or f"exit code {login.returncode}"
+        raise DeployError(f"docker login to {registry} failed: {detail}")
+
+
 def docker_push(image_tag: str, region: str, registry: str) -> str:
+    # Refresh the ECR login first: nothing else renews the 12-hour token on the server.
+    # A failure is ignored so a host that is already logged in (e.g. a developer laptop)
+    # still pushes; docker push then surfaces the real error.
+    try:
+        ecr_login(region, registry)
+    except DeployError as e:
+        print(f"[Deployer] ECR login failed: {e}", file=sys.stderr)
+
     # Auto-create the ECR repo if it doesn't exist yet.
     # First deploy of any new spec lands here — failing on missing repo is unfriendly.
     try:
@@ -214,11 +273,15 @@ def docker_push(image_tag: str, region: str, registry: str) -> str:
         # If we can't create (e.g. IAM policy), let docker push surface the real error
         pass
 
-    cp = subprocess.run(
-        ["docker", "push", image_tag],
-        capture_output=True,
-        text=True,
-    )
+    try:
+        cp = subprocess.run(
+            ["docker", "push", image_tag],
+            capture_output=True,
+            text=True,
+            timeout=_DOCKER_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        raise DeployError(f"docker push timed out after {_DOCKER_TIMEOUT_S}s") from None
     if cp.returncode != 0:
         stderr = cp.stderr or ""
         if any(marker in stderr for marker in _ECR_AUTH_MARKERS):

@@ -103,23 +103,41 @@ def test_get_deploy_without_run_returns_400(client):
     assert r.status_code == 400
 
 
-def test_post_deploy_image_build_returns_200(client, tmp_path, monkeypatch):
+def _wait_deploy_job(client, job_id, timeout=5):
+    import time
+    end = time.time() + timeout
+    while time.time() < end:
+        body = client.get(f"/deploy/job/{job_id}").get_json()
+        if body["state"] != "running":
+            return body
+        time.sleep(0.02)
+    raise AssertionError("deploy job did not finish")
+
+
+def test_post_deploy_image_build_returns_202_and_finishes(client, tmp_path, monkeypatch):
+    from architect import webapp as _webapp
+    _webapp._deploy_jobs.clear()
     ws = tmp_path / "ws"
     (ws / "src").mkdir(parents=True)
     monkeypatch.setattr("architect.webapp._workspace_path", lambda run_id: str(ws))
     monkeypatch.setattr("architect.deployer.docker_build", lambda img, ws_: "ok\n")
     r = client.post("/deploy/image-build", json={"run_id": "abc", "image": "img:tag"})
-    assert r.status_code == 200
+    assert r.status_code == 202
+    assert _wait_deploy_job(client, r.get_json()["job_id"]) == {"state": "done", "output": "ok\n"}
 
 
 def test_post_deploy_image_push_surfaces_ecr_auth_error(client, monkeypatch):
+    from architect import webapp as _webapp
     from architect.deployer import EcrAuthError
+    _webapp._deploy_jobs.clear()
     def boom(*a, **kw):
         raise EcrAuthError("ECR auth missing or expired. Run: aws ecr get-login-password ...")
     monkeypatch.setattr("architect.deployer.docker_push", boom)
     r = client.post("/deploy/image-push", json={"image": "img:tag"})
-    assert r.status_code == 401
-    body = r.get_json()
+    assert r.status_code == 202
+    body = _wait_deploy_job(client, r.get_json()["job_id"])
+    assert body["state"] == "error"
+    assert body["auth"] is True
     assert "aws ecr get-login-password" in body["error"]
 
 

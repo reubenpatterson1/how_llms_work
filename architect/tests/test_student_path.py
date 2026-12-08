@@ -60,7 +60,7 @@ def test_build_js_guards_continue_link_on_failures():
 
 def test_templates_cache_bust_scripts():
     assert "?v=20261201a" in _read("templates/build.html")
-    assert "?v=20261130a" in _read("templates/deploy.html")
+    assert "?v=20261208a" in _read("templates/deploy.html")
 
 
 def test_build_js_single_deploy_link():
