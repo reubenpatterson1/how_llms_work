@@ -478,6 +478,19 @@ def _start_deploy_job(kind: str, image: str, fn, *args, **kwargs) -> str:
     return job_id
 
 
+def _apply_and_poll(yaml_path: str, host: str, healthcheck_path: str) -> dict:
+    """Worker for the apply job: kubectl apply, then wait for the ingress. Always removes yaml_path."""
+    try:
+        apply_out = _deployer.kubectl_apply(yaml_path)
+        elapsed = _deployer.poll_ingress(f"https://{host}{healthcheck_path}", timeout_s=120)
+    finally:
+        try:
+            os.unlink(yaml_path)
+        except OSError:
+            pass
+    return {"applied": apply_out, "ingress_ready_after_s": elapsed, "url": f"https://{host}/"}
+
+
 @app.post("/deploy/image-build")
 def deploy_image_build():
     body = request.get_json(silent=True) or {}
@@ -549,14 +562,17 @@ def deploy_apply():
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as tf:
         tf.write(yaml_text)
         tf_path = tf.name
-    try:
-        apply_out = _deployer.kubectl_apply(tf_path)
-        elapsed = _deployer.poll_ingress(f"https://{host}{healthcheck_path}", timeout_s=120)
-        return jsonify({"applied": apply_out, "ingress_ready_after_s": elapsed, "url": f"https://{host}/"})
-    except _deployer.IngressTimeout as e:
-        return jsonify({"error": str(e)}), 504
-    except _deployer.DeployError as e:
-        return jsonify({"error": str(e)}), 500
+    started_before = time.time()
+    job_id = _start_deploy_job("apply", host, _apply_and_poll, tf_path, host, healthcheck_path)
+    with _deploy_jobs_lock:
+        rec = _deploy_jobs.get(job_id)
+    if rec and rec["started"] < started_before:
+        # Deduped onto an apply that is already running: this call's temp file is unused.
+        try:
+            os.unlink(tf_path)
+        except OSError:
+            pass
+    return jsonify({"job_id": job_id}), 202
 
 
 @app.get("/deploy/kit")

@@ -141,10 +141,45 @@ def test_post_deploy_image_push_surfaces_ecr_auth_error(client, monkeypatch):
     assert "aws ecr get-login-password" in body["error"]
 
 
-def test_post_deploy_apply_returns_200_and_polls(client, tmp_path, monkeypatch):
-    yaml_path = tmp_path / "d.yaml"
-    yaml_path.write_text("apiVersion: v1\nkind: Pod\n")
+def test_post_deploy_apply_returns_202_and_job_done(client, monkeypatch):
+    from architect import webapp as _webapp
+    _webapp._deploy_jobs.clear()
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/kubectl")
     monkeypatch.setattr("architect.deployer.kubectl_apply", lambda p: "applied")
     monkeypatch.setattr("architect.deployer.poll_ingress", lambda url, **kw: 1.5)
     r = client.post("/deploy/apply", json={"yaml": "apiVersion: v1\nkind: Pod\n", "host": "h.example.com", "healthcheck_path": "/healthz"})
+    assert r.status_code == 202
+    assert _wait_deploy_job(client, r.get_json()["job_id"]) == {
+        "state": "done",
+        "output": {"applied": "applied", "ingress_ready_after_s": 1.5, "url": "https://h.example.com/"},
+    }
+
+
+def test_post_deploy_apply_ingress_timeout_is_job_error(client, monkeypatch):
+    from architect import webapp as _webapp
+    from architect.deployer import IngressTimeout
+    _webapp._deploy_jobs.clear()
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/kubectl")
+    monkeypatch.setattr("architect.deployer.kubectl_apply", lambda p: "applied")
+    def slow(url, **kw):
+        raise IngressTimeout("ingress not ready after 120s")
+    monkeypatch.setattr("architect.deployer.poll_ingress", slow)
+    r = client.post("/deploy/apply", json={"yaml": "a: b\n", "host": "h.example.com"})
+    assert r.status_code == 202
+    body = _wait_deploy_job(client, r.get_json()["job_id"])
+    assert body["state"] == "error"
+    assert "ingress not ready after 120s" in body["error"]
+
+
+def test_post_deploy_apply_kubectl_missing_is_synchronous(client, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    r = client.post("/deploy/apply", json={"yaml": "a: b\n", "host": "h.example.com", "healthcheck_path": "/healthz"})
     assert r.status_code == 200
+    body = r.get_json()
+    assert body["kubectl_missing"] is True
+    assert "job_id" not in body
+
+
+def test_post_deploy_apply_missing_fields_returns_400(client):
+    assert client.post("/deploy/apply", json={"host": "h.example.com"}).status_code == 400
+    assert client.post("/deploy/apply", json={"yaml": "a: b\n"}).status_code == 400
