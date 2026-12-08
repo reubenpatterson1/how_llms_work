@@ -12,7 +12,8 @@ from architect.builder import parse_build_package, run_build, wrap_prompt
 FIX = Path(__file__).parent / "fixtures" / "build_run1"
 # Re-baselined 2026-11-30 (build-route-ownership spec, Fix 4: neutral handler template + relabelled shape).
 # The 2026-10-26 gemma4:e4b box validation in the module docstring applied to the previous bytes.
-VALIDATED_PROMPT_SHA256 = "61922e3a4fbd0a5f19a82b5865e7a8436c8c05ba124dc8bb24631f6a18174120"
+# Re-baselined 2026-12-08: added the OpenWeather units=imperial rule to _PY_FILE_RULES (not re-run against a box model).
+VALIDATED_PROMPT_SHA256 = "877ed48a3f5770ca740508b0ecfbb0fa414049f979098920aa069f6025e36b41"
 
 
 def _pkg():
