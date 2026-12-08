@@ -11,10 +11,12 @@ Production-level dashboard with:
 
 import json
 import os
+import re
 import threading
 import time
 import traceback
 import uuid
+import yaml
 from flask import Flask, render_template, request, jsonify, session, Response, redirect
 from flask_socketio import SocketIO, emit
 
@@ -481,8 +483,26 @@ def _start_deploy_job(kind: str, image: str, fn, *args, **kwargs) -> str:
 def _apply_and_poll(yaml_path: str, host: str, healthcheck_path: str) -> dict:
     """Worker for the apply job: kubectl apply, then wait for the ingress. Always removes yaml_path."""
     try:
+        try:
+            with open(yaml_path) as f:
+                doc = yaml.safe_load(f)
+            if not isinstance(doc, dict):
+                doc = {}
+        except Exception:
+            doc = {}
+        try:
+            name = doc["metadata"]["name"]
+            namespace = doc["metadata"].get("namespace") or "training"
+            if not isinstance(name, str) or not isinstance(namespace, str):
+                name = ""
+        except (KeyError, TypeError, AttributeError):
+            name = namespace = ""
+        k8s_name = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
         apply_out = _deployer.kubectl_apply(yaml_path)
-        elapsed = _deployer.poll_ingress(f"https://{host}{healthcheck_path}", timeout_s=120)
+        if name and k8s_name.match(name) and k8s_name.match(namespace):
+            elapsed = _deployer.poll_ingress_via_alb(name, namespace, host, healthcheck_path, timeout_s=300)
+        else:
+            elapsed = _deployer.poll_ingress(f"https://{host}{healthcheck_path}", timeout_s=300)
     finally:
         try:
             os.unlink(yaml_path)
@@ -538,6 +558,10 @@ def deploy_apply():
     yaml_text = body.get("yaml")
     host = body.get("host")
     healthcheck_path = body.get("healthcheck_path", "/")
+    if (not isinstance(host, str) or not re.fullmatch(r"[a-z0-9-]+-training\.tools\.fubotv\.net", host)
+            or not isinstance(healthcheck_path, str)
+            or not re.fullmatch(r"/[A-Za-z0-9._~/-]*", healthcheck_path)):
+        return jsonify({"error": "invalid host or healthcheck_path"}), 400
     if not yaml_text or not host:
         return jsonify({"error": "Missing yaml or host"}), 400
 

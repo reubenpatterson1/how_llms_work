@@ -300,7 +300,7 @@ def test_deploy_js_polls_jobs():
 
 # ---- apply ----
 
-def _apply_post(client, host="h.example.com"):
+def _apply_post(client, host="h-training.tools.fubotv.net"):
     return client.post("/deploy/apply", json={"yaml": "a: b\n", "host": host, "healthcheck_path": "/healthz"})
 
 
@@ -312,7 +312,7 @@ def test_apply_job_done_carries_dict(client, monkeypatch):
     assert r.status_code == 202
     body = wait(client, r.get_json()["job_id"])
     assert body == {"state": "done", "output": {
-        "applied": "applied\n", "ingress_ready_after_s": 2.5, "url": "https://h.example.com/"}}
+        "applied": "applied\n", "ingress_ready_after_s": 2.5, "url": "https://h-training.tools.fubotv.net/"}}
 
 
 def test_apply_ingress_timeout_becomes_error(client, monkeypatch):
@@ -371,3 +371,33 @@ def test_apply_deduped_per_host_removes_second_temp_file(client, monkeypatch):
         release.set()
     wait(client, first)
     assert not os.path.exists(applied[0])
+
+
+def _apply_and_poll_setup(monkeypatch, yaml_text):
+    import tempfile
+    calls = []
+    f = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False)
+    f.write(yaml_text)
+    f.close()
+    monkeypatch.setattr("architect.deployer.kubectl_apply", lambda p: "applied")
+    monkeypatch.setattr("architect.deployer.poll_ingress",
+                        lambda *a, **kw: calls.append(("poll_ingress", a, kw)) or 1.0)
+    monkeypatch.setattr("architect.deployer.poll_ingress_via_alb",
+                        lambda *a, **kw: calls.append(("via_alb", a, kw)) or 2.0)
+    return f.name, calls
+
+
+def test_apply_and_poll_uses_alb_for_valid_name(monkeypatch):
+    path, calls = _apply_and_poll_setup(
+        monkeypatch, "metadata:\n  name: app-abc123\n  namespace: training\n")
+    webapp._apply_and_poll(path, "h.example.com", "/healthz")
+    assert calls == [("via_alb", ("app-abc123", "training", "h.example.com", "/healthz"),
+                      {"timeout_s": 300})]
+    assert not os.path.exists(path)
+
+
+def test_apply_and_poll_falls_back_for_bad_name(monkeypatch):
+    path, calls = _apply_and_poll_setup(monkeypatch, "metadata:\n  name: 'Bad Name!'\n")
+    webapp._apply_and_poll(path, "h.example.com", "/healthz")
+    assert calls == [("poll_ingress", ("https://h.example.com/healthz",), {"timeout_s": 300})]
+    assert not os.path.exists(path)
