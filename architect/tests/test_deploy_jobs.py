@@ -296,3 +296,78 @@ def test_deploy_js_polls_jobs():
                    "append(`> docker build --platform linux/amd64 -t ${imageTag} <workspace>`);",
                    "append(`> docker push ${imageTag}`);"]:
         assert needle in js
+
+
+# ---- apply ----
+
+def _apply_post(client, host="h.example.com"):
+    return client.post("/deploy/apply", json={"yaml": "a: b\n", "host": host, "healthcheck_path": "/healthz"})
+
+
+def test_apply_job_done_carries_dict(client, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/kubectl")
+    monkeypatch.setattr("architect.deployer.kubectl_apply", lambda p: "applied\n")
+    monkeypatch.setattr("architect.deployer.poll_ingress", lambda url, **kw: 2.5)
+    r = _apply_post(client)
+    assert r.status_code == 202
+    body = wait(client, r.get_json()["job_id"])
+    assert body == {"state": "done", "output": {
+        "applied": "applied\n", "ingress_ready_after_s": 2.5, "url": "https://h.example.com/"}}
+
+
+def test_apply_ingress_timeout_becomes_error(client, monkeypatch):
+    from architect.deployer import IngressTimeout
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/kubectl")
+    monkeypatch.setattr("architect.deployer.kubectl_apply", lambda p: "applied")
+    def boom(url, **kw):
+        raise IngressTimeout("ingress never became ready")
+    monkeypatch.setattr("architect.deployer.poll_ingress", boom)
+    body = wait(client, _apply_post(client).get_json()["job_id"])
+    assert body["state"] == "error"
+    assert body["error"] == "ingress never became ready"
+
+
+def test_apply_removes_temp_yaml(client, monkeypatch):
+    seen = []
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/kubectl")
+    def fake_apply(p):
+        assert os.path.exists(p)
+        seen.append(p)
+        return "applied"
+    monkeypatch.setattr("architect.deployer.kubectl_apply", fake_apply)
+    monkeypatch.setattr("architect.deployer.poll_ingress", lambda url, **kw: 1.0)
+    wait(client, _apply_post(client).get_json()["job_id"])
+    assert len(seen) == 1
+    assert not os.path.exists(seen[0])
+
+
+def test_apply_deduped_per_host_removes_second_temp_file(client, monkeypatch):
+    import tempfile
+    release = threading.Event()
+    applied = []
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/kubectl")
+    def fake_apply(p):
+        applied.append(p)
+        release.wait(5)
+        return "applied"
+    monkeypatch.setattr("architect.deployer.kubectl_apply", fake_apply)
+    monkeypatch.setattr("architect.deployer.poll_ingress", lambda url, **kw: 1.0)
+    created = []
+    real_ntf = tempfile.NamedTemporaryFile
+    def spy(*a, **kw):
+        tf = real_ntf(*a, **kw)
+        created.append(tf.name)
+        return tf
+    monkeypatch.setattr("tempfile.NamedTemporaryFile", spy)
+    try:
+        first = _apply_post(client).get_json()["job_id"]
+        time.sleep(0.05)
+        second = _apply_post(client).get_json()["job_id"]
+        assert second == first
+        assert len(created) == 2
+        second_path = [c for c in created if c not in applied][0]
+        assert not os.path.exists(second_path)
+    finally:
+        release.set()
+    wait(client, first)
+    assert not os.path.exists(applied[0])

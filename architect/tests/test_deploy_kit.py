@@ -373,7 +373,7 @@ def test_deploy_html_kit_note():
     assert ">Download laptop deploy kit</a>" in html
     assert HELP in html
     assert html.index('id="deploy-kit-note"') < html.index('id="editor"')
-    assert "deploy.js?v=20261208a" in html
+    assert "deploy.js?v=20261208b" in html
 
 
 # ---- review fixes ----

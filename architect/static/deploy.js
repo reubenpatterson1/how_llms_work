@@ -119,9 +119,8 @@ async function runJob(path, payload) {
   }
   let body = {};
   try { body = await r.json(); } catch (_) { body = {}; }
-  if (!r.ok || !body.job_id) {
-    return {ok: false, error: body.error || `HTTP ${r.status}`};
-  }
+  if (!r.ok) return {ok: false, error: body.error || `HTTP ${r.status}`};
+  if (!body.job_id) return {ok: true, direct: body};
   const jobUrl = `${pfx}/deploy/job/${encodeURIComponent(body.job_id)}`;
   const started = Date.now();
   let lastBeat = started;
@@ -198,23 +197,21 @@ applyBtn.addEventListener("click", async () => {
   }
   setUrlState("deploying");
   append(`> kubectl apply -f <rendered.yaml>`);
-  const r = await fetch(`${window.PFX || ""}/deploy/apply`, {
-    method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({yaml: yamlText, host, healthcheck_path}),
-  });
-  const body = await r.json();
-  if (!r.ok) {
-    append(`ERROR: ${body.error}`);
+  const res = await runJob("/deploy/apply", {yaml: yamlText, host, healthcheck_path});
+  if (!res.ok) {
+    append(`ERROR: ${res.error}`);
     setBtnState(applyBtn, "error", "3. Apply (retry)");
     setUrlState("idle");
     return;
   }
-  if (body.kubectl_missing) {
+  if (res.direct && res.direct.kubectl_missing) {
+    const body = res.direct;
     append("kubectl not available on the agent host — apply from a machine with cluster auth.");
     showApplyHandoff(body);
     setBtnState(applyBtn, "done", "3. See manual-apply panel ↓");
     return;
   }
+  const body = res.output;
   append((body.applied || "").trim() || "(applied)");
   append(`Ingress ready after ${body.ingress_ready_after_s.toFixed(1)}s`);
   liveLink.innerHTML = `Live at <a href="${body.url}" target="_blank">${body.url}</a>`;
