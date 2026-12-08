@@ -435,6 +435,29 @@ def find_js_template_in_fstring(source: str) -> list[int]:
     return sorted(lines)
 
 
+_PCT_SPEC_RE = re.compile(r"%(?:\([^)]*\))?[#0\- +]*(?:\*|\d+)?(?:\.(?:\*|\d+))?[hlL]?[diouxXeEfFgGcrsa%]")
+
+
+def find_bad_percent_format(source: str) -> list[int]:
+    """Line numbers of `"<text>" % value` expressions whose string literal holds a % that is not a valid
+    format specifier, so Python raises when the expression runs (typically HTML/CSS/JS text such as
+    '100%' or  + '%' next to a %s)."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    lines: set[int] = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod)):
+            continue
+        left = node.left
+        if not (isinstance(left, ast.Constant) and isinstance(left.value, str)):
+            continue
+        if "%" in re.sub(_PCT_SPEC_RE, "", left.value):
+            lines.add(node.lineno)
+    return sorted(lines)
+
+
 _ENV_READ_RES = [
     re.compile(r"""(?:os\.)?environ\.get\(\s*['"](\w+)['"]"""),
     re.compile(r"""(?:os\.)?environ\[\s*['"](\w+)['"]\s*\]"""),
@@ -533,6 +556,12 @@ def validate_generated_code(code: str, language: str, secret_names: list[str] | 
                 "when served. Do not build HTML with f-strings. Use a plain (non-f) triple-quoted string "
                 "with a marker such as __CITY__ and call .replace('__CITY__', value), and use normal "
                 "single braces in the JavaScript.")
+    bad_pct = find_bad_percent_format(code)
+    if bad_pct:
+        return (f"Line {bad_pct[0]}: a string is formatted with the % operator but its text contains a literal % "
+                "(for example '100%' in CSS or '%' in JavaScript), so Python raises an error when the page is served. "
+                "Do not use % formatting or .format() to build HTML. Use a plain triple-quoted string with a marker such as "
+                "__OPTIONS__ and call .replace('__OPTIONS__', value), and write % normally in the text.")
     m = _STUB_MARKER_RE.search(code)
     if m:
         found = m.group(0)
