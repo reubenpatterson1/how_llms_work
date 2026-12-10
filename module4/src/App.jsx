@@ -200,7 +200,8 @@ dag:
     body: 'On this platform the apply is a manual step shown in the Deploy panel: run the shown commands on your laptop with AWS_PROFILE=fubo-tools and --context vat-dev. The "poll" button only works over https pages, so verify with the curl line instead of relying on ~90s polling.' },
 
   { id: 's15', type: 'text', title: 'Live Walkthrough',
-    body: 'Switch to architect tool now → walk Stages 1-3 with the HelloWorld spec.' },
+    body: 'Switch to architect tool now → walk Stages 1-3 with the HelloWorld spec.',
+    link: { href: '/architect/', label: 'Open the Architect' } },
 
   { id: 's16', type: 'text', title: "What This Doesn't Cover",
     body: 'No automated tests run as part of the build. No deploy-config validation. No health-monitoring dashboards. No rollback or blue-green. All of that is Module 5: Testing & CI/CD.' },
@@ -279,7 +280,16 @@ export default function App() {
         </div>
       );
     }
-    return <pre style={{whiteSpace: 'pre-wrap', fontFamily: 'inherit'}}>{slide.body}</pre>;
+    return (
+      <>
+        <pre style={{whiteSpace: 'pre-wrap', fontFamily: 'inherit'}}>{slide.body}</pre>
+        {slide.link && (
+          <p className="slide-link">
+            <a href={slide.link.href} target="_blank" rel="noopener noreferrer">{slide.link.label} ↗</a>
+          </p>
+        )}
+      </>
+    );
   };
 
   return (
