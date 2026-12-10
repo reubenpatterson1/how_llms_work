@@ -24,7 +24,7 @@ def new_code(n: int = 20) -> str:
 
 
 def add_invite(path: Path, name: str, role: str = "tester") -> Invite:
-    if not name or "\t" in name or "\n" in name or len(name.splitlines()) != 1:
+    if not name or "\t" in name or name.splitlines() != [name]:
         raise ValueError("invalid name")
     if role not in ROLES:
         raise ValueError("unknown role")

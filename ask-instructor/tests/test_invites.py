@@ -63,5 +63,6 @@ def test_add_after_file_without_final_newline(tmp_path):
 
 
 def test_add_rejects_other_line_breaks(tmp_path):
-    with pytest.raises(ValueError):
-        add_invite(tmp_path / "i.tsv", "Ana\rLopez")
+    for name in ["Ana\rLopez", "Ana\r", "Ana\x0b", "Ana\x85"]:
+        with pytest.raises(ValueError):
+            add_invite(tmp_path / "i.tsv", name)
