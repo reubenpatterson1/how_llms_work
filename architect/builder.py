@@ -387,6 +387,24 @@ def post_process_output(raw: str) -> str:
 # Mirrors the plan's Task 2.2 Step 5 stub grep (plus the single-quote form of the old template's
 # stub), so a component that passes this check passes that grep.
 _STUB_MARKER_RE = re.compile(r"""\{["']result["']: ?["']value["']\}|TODO|placeholder""")
+
+# The HTML hint attribute on a text box is not stub code, but the local model writes it on every
+# retry. Drop it from <input>/<textarea> tags so the stub check below never sees it.
+_HTML_PLACEHOLDER_ATTR_RE = re.compile(
+    r"""(<(?:input|textarea)\b[^<>]*?)\s+placeholder\s*=\s*(\\?["'])(?:(?!\2).)*?\2""",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def strip_html_placeholder_attrs(code: str) -> str:
+    """Remove placeholder="..." attributes from <input> and <textarea> tags in `code`."""
+    previous = None
+    while previous != code:
+        previous = code
+        code = _HTML_PLACEHOLDER_ATTR_RE.sub(r"\1", code)
+    return code
+
+
 _MAX_ATTEMPTS = 3  # handler components: first try + two retries with the rejection reason appended
 _MAX_ATTEMPTS_NON_HANDLER = 2  # every other component type: first try + one retry
 
@@ -996,7 +1014,7 @@ def _build_component(
             emit("build:component:error", {"component_id": component_id, "error": str(e), "attempts": attempt})
             return {"component_id": component_id, "ok": False, "error": str(e)}
         try:
-            cleaned = post_process_output(raw)
+            cleaned = strip_html_placeholder_attrs(post_process_output(raw))
             reason = validate_generated_code(
                 cleaned, package.language, package.secret_env,
                 check_examples=component.get("type") != "test", spec_text=spec_text,
