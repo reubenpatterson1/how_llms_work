@@ -2,7 +2,7 @@
 
 ## What this is
 
-A small Flask service that runs next to a local Gemma server on a GPU machine. It answers a learner's question about one course part from that part's slides (a "knowledge pack"). It takes typed or spoken questions (speech-to-text with faster-whisper on the same GPU), checks each answer, and logs it. It is reached only through the course site's relay with a shared key, and only by browsers holding an invite.
+A small Flask service that runs next to a local Gemma server on a GPU machine. It answers a learner's question about one course part from that part's slides (a "knowledge pack"). It takes typed or spoken questions (speech-to-text with faster-whisper on the same GPU), checks each answer, and logs it. It is meant to be reached only through the course site's relay, which holds the shared key; the port should also be closed to everything else at the network level. Only browsers holding an invite are served.
 
 ## Data folder
 
@@ -13,7 +13,7 @@ The service reads and writes everything under `/data` (set by `ASK_DATA_DIR`):
 - `canaries.txt` - optional. One phrase per line that must never appear in an answer.
 - `invites.tsv` - tab-separated code, name, role.
 - `service.key` - required. The shared key, at least 32 characters.
-- `tls/cert.pem` and `tls/key.pem` - the certificate and key gunicorn serves with.
+- `tls/cert.pem` and `tls/key.pem` - required. The certificate and key gunicorn serves with; the server does not start without them.
 - `log.sqlite3` - created on first start. Questions and answers, never audio.
 - `models/` - download cache for the speech model.
 
@@ -27,17 +27,17 @@ Environment variables, read in `ask_service/config.py`:
 | `ASK_GEMMA_URL` | `http://127.0.0.1:8000/v1` | Base URL of the Gemma server. |
 | `ASK_GEMMA_MODEL` | `gemma4` | Model name sent to the Gemma server. |
 | `ASK_WIDGET_VERSION` | `1` | Version string put in the widget URL that `/me` returns. |
-| `ASK_SECOND_IMAGE` | `1` | Any value except `0` turns the second image on. |
-| `ASK_STT` | `whisper` | Speech-to-text backend. |
+| `ASK_SECOND_IMAGE` | `1` | When on, the model may choose one extra slide picture to look at before answering; `0` turns that off. |
+| `ASK_STT` | `whisper` | Speech-to-text backend. `off` turns speech-to-text off and the speech model is never loaded. |
 
 ## Routes
 
 Every route except `/healthz` needs the shared key in the `X-Ask-Key` header and answers 401 without it. Routes that act for a learner also need an `X-Ask-Invite` header holding a valid invite code and a non-empty `X-Requested-With` header, otherwise 403.
 
 - `GET /healthz` - returns `ok`; no key needed.
-- `GET /me?module=<module>` - key and invite; says whether this invite may ask about the module, whether Gemma is ready, and gives the widget URL, the label and the no-ask slides.
-- `POST /transcribe?module=<module>` - key, invite and header; body is `audio/webm` or `audio/mp4` audio; returns the transcribed text.
-- `POST /answer` - key, invite and header; JSON body with `module`, `question` (1 to 500 characters), `source`, `slide_id`, `stage`, `learner`, `history`, `tid`; returns the checked answer.
+- `GET /me?module=<module>` - needs only the key (and the invite header, if any). Answers `200 {"allowed": false}` for a missing or unknown invite or a part with no pack (it never answers 403). Otherwise says whether Gemma is ready and gives the widget URL, the label and the no-ask slides.
+- `POST /transcribe?module=<module>` - key, invite and header; body is `audio/webm` or `audio/mp4` audio; returns `text`, `audio_seconds` and a `tid`.
+- `POST /answer` - key, invite and header; JSON body with required `module`, `question` (1 to 500 characters) and `source` (`spoken` or `typed`), and optional `slide_id`, `stage`, `learner`, `history` and `tid` (the `tid` from `/transcribe`); returns the checked answer.
 - `POST /feedback` - key, invite and header; JSON `{"id": ..., "rating": "up" | "down"}` for one of the invite's own answers; returns 204.
 - `GET /log` - key and an invite with the `owner` role; returns the 200 most recent rows, optionally filtered by `name` and `module`.
 
@@ -56,13 +56,15 @@ Run these from this folder. The tests need neither a GPU nor faster-whisper.
 python tools/build_pack.py --captures <captures> --out <data>/packs/<module> --module <module> --label "<label>" [--no-ask <slide> ...] [--width 1440]
 ```
 
+The builder runs on a development machine (it needs `requirements.txt`; `tools/` is not in the image) and writes `terms.candidates.txt` as the starting point for the hand-curated `terms.txt`. Packs, `rules.txt`, `canaries.txt` and `service.key` are read only when the service starts; restart the container after changing them.
+
 ## Add an invite
 
 ```
-python -m ask_service.invites add --file /data/invites.tsv --name "<name>" --base-url https://<course-site>/part4/
+docker exec ask-service python -m ask_service.invites add --file /data/invites.tsv --name "<name>" --base-url https://<course-site>/part4/
 ```
 
-This prints one link. Add `--role owner` for the instructor. Removing the line from the file revokes the invite without a restart.
+This prints one link. Add `--role owner` for the instructor. The command runs inside the running container, so `/data/invites.tsv` is the container path of `<data>/invites.tsv`. The file is created owned by root with mode 600, so editing it on the host needs root. Removing a line revokes that invite without a restart.
 
 ## Run
 
