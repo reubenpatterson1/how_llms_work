@@ -51,7 +51,7 @@
       try { c = JSON.parse(c); } catch (e) { return ''; }
     }
     if (!Array.isArray(c)) return '';
-    return c.map(function (x) { return x && x.slide_id; }).filter(Boolean).join(', ');
+    return c.map(function (x) { return typeof x === 'string' ? x : (x && x.slide_id); }).filter(Boolean).join(', ');
   }
   function fmtRow(r) {
     var slide = r.slide_id ? r.slide_id + ' · ' + (r.stage === null || r.stage === undefined ? '' : r.stage) : '—';

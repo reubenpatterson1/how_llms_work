@@ -597,7 +597,7 @@ const LOG_ROWS = [
   {
     id: 'r2', ts: '2026-12-10T10:05:00Z', invite_name: 'Ana', module: 'part4', slide_id: 's5', stage: 2,
     source: 'typed', question: 'Second question?', answer: 'Second answer.', in_scope: true,
-    citations: [{ slide_id: 's13', number: 21, title: 'Image Build & Push' }, { slide_id: 's2', number: 2, title: 'Two' }],
+    citations: ['s13', 's2'],
     rating: 'up', error: null, ms_total: 1234,
   },
   {

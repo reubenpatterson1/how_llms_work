@@ -224,6 +224,8 @@ test("the course's page script is not fooled by an answer", async ({ page }) => 
   await page.getByRole('button', { name: 'Next', exact: true }).click()
   await expect.poll(() => slideInfo(page).then((s) => s.id)).toBe('s0b')
   await page.waitForTimeout(2500)
+  await expect(page.locator('#llm-flow-bar')).toBeAttached()
+  expect(events.length).toBeGreaterThan(0)
   expect(events.some((b) => b && JSON.parse(b).event_type === 'quiz_complete')).toBe(false)
   await expect(page.locator('#llm-complete-btn')).toBeHidden()
   expect(await page.evaluate(() => document.body.innerText)).not.toContain('Certificate')
