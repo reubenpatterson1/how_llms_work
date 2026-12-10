@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Ask fixture deck</title>
+</head>
+<body>
+<div class="app"><header id="t"></header><main><span class="pipeline-counter">2 / 5</span></main><footer><button id="prev">Prev</button><span id="n"></span><button id="next">Next</button></footer></div>
+<script>
+var slides = [{ id: 's1', title: 'One' }, { id: 's2', title: 'Two' }, { id: 's18', title: 'Assessment' }];
+var cur = 0;
+function show(k) {
+  if (k < 0) k = 0;
+  if (k >= slides.length) k = slides.length - 1;
+  cur = k;
+  var s = slides[k];
+  document.getElementById('t').textContent = s.title;
+  document.getElementById('n').textContent = (k + 1) + ' / ' + slides.length;
+  window.__LLM_SLIDE__ = { id: s.id, index: k, total: slides.length };
+  window.dispatchEvent(new CustomEvent('llm:slide-change', { detail: window.__LLM_SLIDE__ }));
+}
+document.getElementById('prev').addEventListener('click', function () { show(cur - 1); });
+document.getElementById('next').addEventListener('click', function () { show(cur + 1); });
+window.addEventListener('llm:goto-slide', function (e) {
+  var k = slides.findIndex(function (s) { return s.id === e.detail.id; });
+  if (k !== -1) show(k);
+});
+window.__LLM_MODULE_ID__ = 'part4';
+localStorage.llm_user_id = 'u_test';
+show(0);
+</script>
+<script>
+  (function () {
+    try {
+      var K = 'llm_ask_invite', q = new URLSearchParams(location.search), c = q.get('ask');
+      if (c !== null) {
+        if (c === 'off') localStorage.removeItem(K); else localStorage.setItem(K, c);
+        q.delete('ask');
+        history.replaceState(null, '', location.pathname + (q.toString() ? '?' + q : '') + location.hash);
+      }
+      var invite = localStorage.getItem(K);
+      if (!invite) return;
+      var mod = window.__LLM_MODULE_ID__, ctl = new AbortController();
+      setTimeout(function () { ctl.abort(); }, 3000);
+      fetch('/api/ask/me?module=' + encodeURIComponent(mod), { headers: { 'X-Ask-Invite': invite }, cache: 'no-store', signal: ctl.signal })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (me) {
+          if (!me || me.allowed !== true || typeof me.widget !== 'string') return;
+          if (!/^\/ask-instructor\/[A-Za-z0-9._-]+\.js(\?v=[A-Za-z0-9._-]+)?$/.test(me.widget)) return;
+          window.__LLM_ASK__ = { invite: invite, module: mod, me: me };
+          var s = document.createElement('script');
+          s.type = 'module';
+          s.src = me.widget;
+          document.body.appendChild(s);
+        })
+        .catch(function () {});
+    } catch (e) {}
+  })();
+</script>
+</body>
+</html>
