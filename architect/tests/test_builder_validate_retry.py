@@ -128,7 +128,7 @@ def test_ollama_error_is_not_retried(tmp_path):
 
 
 def test_retry_reason_names_placeholder_attribute_and_todo_names(tmp_path):
-    ollama = _ScriptedOllama(['import os\nPAGE = \'<input placeholder="City">\'\n', "import os\n"])
+    ollama = _ScriptedOllama(['import os\nPAGE = "<div>placeholder</div>"\n', "import os\n"])
     _run(tmp_path, ollama)
     assert len(ollama.prompts) == 2
     assert ("the word 'placeholder' is forbidden anywhere in the file: not in code, not in comments, "
