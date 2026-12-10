@@ -28,7 +28,7 @@ def _pem_path(pem_text):
     global _pem_cache
     with _pem_lock:
         cached_text, cached_path = _pem_cache
-        if cached_text != pem_text:
+        if cached_text != pem_text or not cached_path or not os.path.exists(cached_path):
             fd, path = tempfile.mkstemp(prefix="ask-relay-", suffix=".pem")
             os.fchmod(fd, 0o600)
             with os.fdopen(fd, "w") as f:
@@ -56,7 +56,7 @@ def relay(name):
     url = os.environ.get("ASK_SERVICE_URL", "")
     key = os.environ.get("ASK_SERVICE_KEY", "")
     pem = os.environ.get("ASK_SERVICE_CERT_PEM", "")
-    if not url or not key or not pem:
+    if not url.startswith("https://") or not key or not pem:
         abort(404)
     if ALLOWED.get(name) != request.method:
         abort(404)
@@ -81,9 +81,10 @@ def relay(name):
             data=body,
             headers=headers,
             timeout=(3, 60),
+            allow_redirects=False,
             verify=_pem_path(pem),
         )
-    except requests.RequestException:
+    except OSError:
         if name == "me":
             return _json({"allowed": False})
         return _json({"error": "failed"}, 502)

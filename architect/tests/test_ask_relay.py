@@ -1,5 +1,7 @@
 """Tests for the /api/ask/<name> relay to the ask service."""
 
+import os
+import stat
 from types import SimpleNamespace
 
 import pytest
@@ -17,20 +19,23 @@ class _Calls:
         self._reply = None
         self._exc = None
 
-    def reply(self, status, body, content_type):
+    def reply(self, status, body, content_type, headers=None):
         self._exc = None
         self._reply = SimpleNamespace(
-            status_code=status, content=body, headers={"Content-Type": content_type}
+            status_code=status, content=body,
+            headers=headers if headers is not None else {"Content-Type": content_type},
         )
 
     def raises(self, exc):
         self._exc = exc
 
-    def __call__(self, method, url, params=None, data=None, headers=None, timeout=None, verify=None):
+    def __call__(self, method, url, params=None, data=None, headers=None, timeout=None, verify=None,
+                 allow_redirects=True):
         self.count += 1
         self.last = SimpleNamespace(
             method=method, url=url, params=params, data=data,
             headers=headers, timeout=timeout, verify=verify,
+            allow_redirects=allow_redirects,
         )
         if self._exc is not None:
             raise self._exc
@@ -159,3 +164,60 @@ def test_nothing_logged(client, env, calls, caplog, capsys):
     text = caplog.text + "".join(capsys.readouterr())
     assert "TOPSECRET" not in text
     assert "SERVICE-KEY-123" not in text
+
+
+def test_pem_file_recreated_when_deleted(client, env, calls):
+    calls.reply(200, b"ok", "text/plain")
+    client.get("/api/ask/healthz")
+    os.remove(calls.last.verify)
+    client.get("/api/ask/healthz")
+    path = calls.last.verify
+    assert os.path.exists(path)
+    assert open(path).read() == "PEM-TEXT"
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+def test_pem_path_reused(client, env, calls):
+    calls.reply(200, b"ok", "text/plain")
+    client.get("/api/ask/healthz")
+    first = calls.last.verify
+    client.get("/api/ask/healthz")
+    assert calls.last.verify == first
+
+
+def test_oserror_is_handled(client, env, calls):
+    calls.raises(OSError("no bundle"))
+    r = client.get("/api/ask/healthz")
+    assert (r.status_code, r.get_json()) == (502, {"error": "failed"})
+    r = client.get("/api/ask/me?module=part4")
+    assert (r.status_code, r.get_json()) == (200, {"allowed": False})
+
+
+def test_redirects_not_followed(client, env, calls):
+    calls.reply(200, b"ok", "text/plain")
+    client.get("/api/ask/healthz")
+    assert calls.last.allow_redirects is False
+    calls.reply(302, b"", "text/html")
+    r = client.post("/api/ask/answer", json={})
+    assert r.status_code == 302
+    assert "Location" not in r.headers
+
+
+def test_http_url_is_treated_as_unset(client, env, calls, monkeypatch):
+    monkeypatch.setenv("ASK_SERVICE_URL", "http://box.test:8443")
+    assert client.get("/api/ask/healthz").status_code == 404
+    assert calls.count == 0
+
+
+def test_no_store_and_only_content_type_passed_back(client, env, calls):
+    calls.reply(200, b"{}", "application/json",
+                headers={"Content-Type": "application/json", "Set-Cookie": "a=b", "X-Other": "1"})
+    r = client.post("/api/ask/answer", json={})
+    assert r.headers["Cache-Control"] == "no-store"
+    assert "Set-Cookie" not in r.headers
+    assert "X-Other" not in r.headers
+    r = client.post("/api/ask/transcribe", data=b"x" * 2_097_153, headers={"Content-Type": "audio/webm"})
+    assert (r.status_code, r.headers["Cache-Control"]) == (413, "no-store")
+    calls.raises(requests.ConnectionError("no"))
+    r = client.post("/api/ask/answer", json={})
+    assert (r.status_code, r.headers["Cache-Control"]) == (502, "no-store")
