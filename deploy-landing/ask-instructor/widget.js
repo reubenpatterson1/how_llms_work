@@ -549,10 +549,8 @@ export function mount(doc, win, boot) {
     })()
     s.pending.catch(() => {
       s.failed = true
-      if (session === s) {
-        hold.cancel()
-        applyMicRefused()
-      }
+      if (session === s) hold.cancel()
+      applyMicRefused()
     })
   }
 
@@ -560,17 +558,18 @@ export function mount(doc, win, boot) {
     try {
       await s.pending
     } catch {
+      if (send) setBusy(false)
       return
     }
     const rec = s.recorder
     const stopped = new Promise((resolve) => {
       rec.onstop = resolve
     })
-    if (rec.state !== 'inactive') rec.stop()
-    else rec.onstop = null
+    const active = rec.state !== 'inactive'
+    if (active) rec.stop()
     stopTracks(s.stream)
     if (!send) return
-    if (rec.state !== 'inactive') await stopped
+    if (active) await stopped
     askSpoken(new Blob(s.chunks, { type: rec.mimeType }))
   }
 
@@ -823,6 +822,7 @@ export function mount(doc, win, boot) {
   function close(focusOpen) {
     if (!isOpen) return
     hold.cancel()
+    foldGreeting()
     isOpen = false
     stopRecheck()
     doc.body.style.marginRight = prevMargin

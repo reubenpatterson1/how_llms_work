@@ -319,6 +319,7 @@ test('hold 700 ms: Listening shows, transcribe then answer are called, bubble ta
   await page.mouse.up()
   await expect.poll(() => rec.transcribe.length).toBe(1)
   expect(rec.transcribe[0].headers()['content-type']).toMatch(/^audio\/webm/)
+  expect(rec.transcribe[0].postDataBuffer().length).toBeGreaterThan(0)
   await expect.poll(() => rec.answer.length).toBe(1)
   const body = rec.answer[0].postDataJSON()
   expect(body.source).toBe('spoken')
@@ -372,6 +373,7 @@ test('holding Space on the focused mic records and sends', async ({ page }) => {
   await page.waitForTimeout(700)
   await page.keyboard.up('Space')
   await expect.poll(() => rec.transcribe.length).toBe(1)
+  expect(rec.transcribe[0].postDataBuffer().length).toBeGreaterThan(0)
   await expect.poll(() => rec.answer.length).toBe(1)
   expect(rec.answer[0].postDataJSON().source).toBe('spoken')
 })
@@ -392,6 +394,11 @@ test('controls are disabled, with the Answering text, until the answer has finis
   await start(page, { answer: { ...ANSWER, answer: words }, answerDelay: 300 })
   await openPanel(page)
   await typeQuestion(page, 'Long one?')
+  await expect(ask(page, 'mic')).toBeDisabled()
+  await expect(ask(page, 'text')).toBeDisabled()
+  await expect(ask(page, 'status')).toHaveText('Answering…')
+  await expect(host(page).locator('[data-ask="msg"][data-role="assistant"]')).toContainText('word0')
+  await expect(ask(page, 'up')).toHaveCount(0)
   await expect(ask(page, 'mic')).toBeDisabled()
   await expect(ask(page, 'text')).toBeDisabled()
   await expect(ask(page, 'status')).toHaveText('Answering…')
@@ -513,7 +520,7 @@ test('answer arrives after the slide changed: it still lands in the chat', async
 })
 
 test('out-of-scope answer shows no chips', async ({ page }) => {
-  await start(page, { answer: { id: 'a2', in_scope: false, answer: 'That is outside this module.', citations: [] } })
+  await start(page, { answer: { id: 'a2', in_scope: false, answer: 'That is outside this module.', citations: [{ slide_id: 's2', number: 2, title: 'Two' }] } })
   await openPanel(page)
   await typeQuestion(page, 'Weather?')
   await expect(host(page).locator('[data-ask="msg"][data-role="assistant"]')).toContainText('That is outside this module.')
@@ -550,4 +557,37 @@ test('nothing is added to the page outside the host', async ({ page }) => {
   expect(after.head).toBe(before.head)
   expect(after.styles).toBe(before.styles)
   expect(after.body).toEqual([...before.body, 'DIV#llm-ask-host'])
+})
+
+test('microphone fails after release: controls come back and typing works', async ({ page }) => {
+  await page.addInitScript(() => {
+    const md = navigator.mediaDevices
+    const prev = md.getUserMedia
+    let calls = 0
+    md.getUserMedia = (c) => {
+      calls += 1
+      if (calls === 1) return prev.call(md, c)
+      return new Promise((_, reject) => setTimeout(() => reject(new DOMException('denied', 'NotAllowedError')), 900))
+    }
+  })
+  const rec = await start(page)
+  await openPanel(page)
+  await holdMic(page, 600)
+  await expect(host(page).locator('[data-ask="msg"][data-role="note"]')).toHaveText('The microphone is blocked for this site. You can still type your question.')
+  await expect(ask(page, 'status')).toBeHidden()
+  await expect(ask(page, 'text')).toBeEnabled()
+  await expect(ask(page, 'text')).toHaveAttribute('placeholder', 'Type your question')
+  await expect(ask(page, 'mic')).toBeDisabled()
+  await typeQuestion(page, 'Still works?')
+  await expect(host(page).locator('[data-ask="msg"][data-role="assistant"]')).toContainText('Because of dependencies.')
+  expect(rec.transcribe.length).toBe(0)
+})
+
+test('closing the panel stops the greeting', async ({ page }) => {
+  await start(page)
+  await openPanel(page)
+  await expect.poll(() => ask(page, 'clip').evaluate((v) => !v.paused)).toBe(true)
+  await ask(page, 'close').click()
+  await expect(ask(page, 'panel')).toBeHidden()
+  expect(await ask(page, 'clip').evaluate((v) => v.paused)).toBe(true)
 })
