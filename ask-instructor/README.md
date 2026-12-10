@@ -10,7 +10,7 @@ The service reads and writes everything under `/data` (set by `ASK_DATA_DIR`):
 
 - `packs/<module>/` - one knowledge pack per course part, built by `tools/build_pack.py`. Holds `pack.json`, `img/` and an optional hand-curated `terms.txt`.
 - `rules.txt` - required. The model's instructions; `{label}` is replaced by the part's label.
-- `canaries.txt` - optional. One phrase per line that must never appear in an answer.
+- `canaries.txt` - one phrase per line that must never appear in an answer. Without it (or if it is empty) the leak check is off and a warning is logged at start.
 - `invites.tsv` - tab-separated code, name, role.
 - `service.key` - required. The shared key, at least 32 characters.
 - `tls/cert.pem` and `tls/key.pem` - required. The certificate and key gunicorn serves with; the server does not start without them.
@@ -41,6 +41,10 @@ Every route except `/healthz` needs the shared key in the `X-Ask-Key` header and
 - `POST /feedback` - key, invite and header; JSON `{"id": ..., "rating": "up" | "down"}` for one of the invite's own answers; returns 204.
 - `GET /log` - key and an invite with the `owner` role; returns the 200 most recent rows, optionally filtered by `name` and `module`.
 
+## Relay settings
+
+The course site's app needs three settings to reach this service: `ASK_SERVICE_URL` (the https URL of this service), `ASK_SERVICE_KEY` (the content of `service.key`) and `ASK_SERVICE_CERT_PEM` (the content of `tls/cert.pem`). Without all three the relay answers 404.
+
 ## Tests
 
 ```
@@ -56,7 +60,7 @@ Run these from this folder. The tests need neither a GPU nor faster-whisper.
 python tools/build_pack.py --captures <captures> --out <data>/packs/<module> --module <module> --label "<label>" [--no-ask <slide> ...] [--width 1440]
 ```
 
-The builder runs on a development machine (it needs `requirements.txt`; `tools/` is not in the image) and writes `terms.candidates.txt` as the starting point for the hand-curated `terms.txt`. Packs, `rules.txt`, `canaries.txt` and `service.key` are read only when the service starts; restart the container after changing them.
+The builder runs on a development machine (it needs `requirements.txt`) and writes `terms.candidates.txt` as the starting point for the hand-curated `terms.txt`. The image copies in only `tools/check_av.py`, for the build check; the pack and invite tools are run from a checkout or, for invites, with `python -m ask_service.invites`. Packs, `rules.txt`, `canaries.txt` and `service.key` are read only when the service starts; restart the container after changing them.
 
 ## Add an invite
 

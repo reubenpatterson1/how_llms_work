@@ -99,7 +99,7 @@ K = "k" * 32
 def deps(tmp_path, P):
     data = tmp_path / "data"
     data.mkdir()
-    (data / "invites.tsv").write_text("TESTER\tAna\ttester\nOWNER\tReuben\towner\n")
+    (data / "invites.tsv").write_text("TESTER\tAna\ttester\nOWNER\tOwner\towner\n")
     settings = Settings(data_dir=data, gemma_url="http://g/v1", gemma_model="gemma4",
                         widget_version="1", second_image=True, stt="off")
     return Deps(settings=settings, packs={"part4": P}, systems={"part4": "SYS"}, canaries=(),
