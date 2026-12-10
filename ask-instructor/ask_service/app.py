@@ -1,0 +1,275 @@
+"""The ask service's web layer: Flask routes over the packs, pipeline, limiter and log."""
+from __future__ import annotations
+
+import hmac
+import secrets
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+from flask import Flask, jsonify, request
+from werkzeug.exceptions import HTTPException
+
+from .config import Settings
+from .invites import InviteStore
+from .limits import Limiter
+from .logdb import LogDB
+from .packs import Pack
+from .pipeline import answer_question
+from .stt import NoSpeech, SttError, TooLong
+
+MAX_AUDIO_BYTES = 1_572_864
+TID_TTL = 300
+
+
+@dataclass
+class Deps:
+    settings: Settings
+    packs: dict[str, Pack]
+    systems: dict[str, str]
+    canaries: tuple[str, ...]
+    invites: InviteStore
+    limiter: Limiter
+    gemma: object
+    transcriber: object
+    logdb: LogDB
+    key: str
+    clock: Callable[[], float] = time.monotonic
+
+
+def _error(code: str, status: int):
+    return jsonify({"error": code}), status
+
+
+def _valid_history(history) -> bool:
+    return isinstance(history, list) and all(
+        isinstance(h, dict) and isinstance(h.get("question"), str) and isinstance(h.get("answer"), str)
+        for h in history)
+
+
+def create_app(deps: Deps) -> Flask:
+    app = Flask(__name__)
+    tids: dict[str, tuple[int, float]] = {}
+    tids_lock = threading.Lock()
+
+    def purge_tids(now: float) -> None:
+        for tid in [t for t, (_ms, stored) in tids.items() if now - stored > TID_TTL]:
+            del tids[tid]
+
+    def store_tid(ms_stt: int) -> str:
+        tid = secrets.token_hex(16)
+        now = deps.clock()
+        with tids_lock:
+            purge_tids(now)
+            tids[tid] = (ms_stt, now)
+        return tid
+
+    def pop_tid(tid) -> int | None:
+        with tids_lock:
+            purge_tids(deps.clock())
+            entry = tids.pop(tid, None)
+        return entry[0] if entry else None
+
+    @app.after_request
+    def no_store(response):
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.errorhandler(Exception)
+    def unexpected(exc):
+        if isinstance(exc, HTTPException):
+            return exc
+        return _error("failed", 502)
+
+    def key_ok() -> bool:
+        given = request.headers.get("X-Ask-Key", "")
+        return hmac.compare_digest(given.encode(), deps.key.encode())
+
+    def invite():
+        return deps.invites.lookup(request.headers.get("X-Ask-Invite"))
+
+    def has_header() -> bool:
+        return bool(request.headers.get("X-Requested-With"))
+
+    @app.get("/healthz")
+    def healthz():
+        return "ok", 200
+
+    @app.get("/me")
+    def me():
+        if not key_ok():
+            return _error("unauthorized", 401)
+        inv = invite()
+        pack = deps.packs.get(request.args.get("module", ""))
+        if inv is None or pack is None:
+            return jsonify({"allowed": False})
+        return jsonify({"allowed": True, "ready": deps.gemma.ready(),
+                        "widget": f"/ask-instructor/widget.js?v={deps.settings.widget_version}",
+                        "label": pack.label, "no_ask": pack.no_ask()})
+
+    @app.post("/transcribe")
+    def transcribe():
+        if not key_ok():
+            return _error("unauthorized", 401)
+        inv = invite()
+        if inv is None or not has_header():
+            return _error("forbidden", 403)
+        module = request.args.get("module", "")
+        pack = deps.packs.get(module)
+        if pack is None:
+            return _error("failed", 400)
+        content_type = request.content_type or ""
+        if not (content_type.startswith("audio/webm") or content_type.startswith("audio/mp4")):
+            return _error("failed", 400)
+
+        def log_error(code: str) -> None:
+            deps.logdb.add(invite_name=inv.name, module=module, source="spoken", error=code)
+
+        if request.content_length is not None and request.content_length > MAX_AUDIO_BYTES:
+            log_error("too_long")
+            return _error("too_long", 413)
+        body = request.get_data()
+        if not body:
+            return _error("failed", 400)
+        if len(body) > MAX_AUDIO_BYTES:
+            log_error("too_long")
+            return _error("too_long", 413)
+        busy = deps.limiter.start(inv.code, counted=False)
+        if busy is not None:
+            return _error(busy, 429)
+        try:
+            started = deps.clock()
+            try:
+                heard = deps.transcriber.transcribe(body, pack.terms)
+            except NoSpeech:
+                log_error("no_speech")
+                return _error("no_speech", 422)
+            except TooLong:
+                log_error("too_long")
+                return _error("too_long", 413)
+            except Exception:
+                log_error("failed")
+                return _error("failed", 502)
+            ms_stt = int(round((deps.clock() - started) * 1000))
+        finally:
+            deps.limiter.finish(inv.code)
+        tid = store_tid(ms_stt)
+        return jsonify({"text": heard.text, "audio_seconds": heard.audio_seconds, "tid": tid})
+
+    @app.post("/answer")
+    def answer():
+        started = deps.clock()
+        if not key_ok():
+            return _error("unauthorized", 401)
+        inv = invite()
+        if inv is None or not has_header():
+            return _error("forbidden", 403)
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return _error("failed", 400)
+        module = data.get("module")
+        question = data.get("question")
+        source = data.get("source")
+        slide_id = data.get("slide_id")
+        stage = data.get("stage", 1)
+        learner = data.get("learner")
+        history = data.get("history")
+        tid = data.get("tid")
+        if not isinstance(module, str) or module not in deps.packs:
+            return _error("failed", 400)
+        if not isinstance(question, str):
+            return _error("failed", 400)
+        question = question.strip()
+        if not 1 <= len(question) <= 500:
+            return _error("failed", 400)
+        if source not in ("spoken", "typed"):
+            return _error("failed", 400)
+        if slide_id is not None and not isinstance(slide_id, str):
+            return _error("failed", 400)
+        if not isinstance(stage, int) or isinstance(stage, bool):
+            return _error("failed", 400)
+        if learner is not None and not isinstance(learner, str):
+            return _error("failed", 400)
+        if history is not None and not _valid_history(history):
+            return _error("failed", 400)
+        if tid is not None and not isinstance(tid, str):
+            return _error("failed", 400)
+        learner = learner[:64] if learner is not None else None
+        history = [{"question": h["question"], "answer": h["answer"]} for h in (history or [])][-3:]
+        pack = deps.packs[module]
+        slide = pack.slide(slide_id) if slide_id is not None else None
+        if slide is not None:
+            stage = max(1, min(stage, len(slide.stages)))
+            log_slide, log_stage = slide.id, stage
+        else:
+            stage = 1
+            log_slide, log_stage = None, None
+        ms_stt = pop_tid(tid) if tid is not None else None
+        fields = dict(invite_name=inv.name, learner=learner, module=module, source=source,
+                      slide_id=log_slide, stage=log_stage, question=question)
+
+        def fail(code: str, status: int, **extra):
+            deps.logdb.add(**fields, **extra, error=code, ms_stt=ms_stt,
+                           ms_total=int(round((deps.clock() - started) * 1000)))
+            return _error(code, status)
+
+        if slide is not None and not slide.ask:
+            return fail("not_here", 403)
+        if not deps.gemma.ready():
+            return fail("not_ready", 503)
+        blocked = deps.limiter.start(inv.code, counted=inv.role != "owner")
+        if blocked is not None:
+            return fail(blocked, 429)
+        try:
+            result = answer_question(deps.gemma, deps.settings.gemma_model, pack, deps.systems[module],
+                                     deps.canaries, deps.settings.second_image, slide, stage, history,
+                                     question, clock=deps.clock)
+        finally:
+            deps.limiter.finish(inv.code)
+        if result.error is not None or result.checked is None:
+            return fail("failed", 502, ms_pick=result.ms_pick, ms_answer=result.ms_answer,
+                        retried=result.retried)
+        checked = result.checked
+        extra_slide = f"{result.extra[0]}:{result.extra[1]}" if result.extra is not None else None
+        row_id = deps.logdb.add(**fields, answer=checked.answer, in_scope=checked.in_scope,
+                                citations=list(checked.citations), extra_slide=extra_slide,
+                                ms_pick=result.ms_pick, ms_answer=result.ms_answer,
+                                retried=result.retried, leaked=checked.leaked, ms_stt=ms_stt,
+                                ms_total=int(round((deps.clock() - started) * 1000)))
+        citations = []
+        for cited in checked.citations:
+            cited_slide = pack.slide(cited)
+            if cited_slide is not None:
+                citations.append({"slide_id": cited_slide.id, "number": cited_slide.number,
+                                  "title": cited_slide.title})
+        return jsonify({"id": row_id, "in_scope": checked.in_scope, "answer": checked.answer,
+                        "citations": citations})
+
+    @app.post("/feedback")
+    def feedback():
+        if not key_ok():
+            return _error("unauthorized", 401)
+        inv = invite()
+        if inv is None or not has_header():
+            return _error("forbidden", 403)
+        data = request.get_json(silent=True)
+        if (not isinstance(data, dict) or not isinstance(data.get("id"), str)
+                or data.get("rating") not in ("up", "down")):
+            return _error("failed", 400)
+        if not deps.logdb.set_rating(data["id"], inv.name, data["rating"]):
+            return _error("failed", 404)
+        return "", 204
+
+    @app.get("/log")
+    def log():
+        if not key_ok():
+            return _error("unauthorized", 401)
+        inv = invite()
+        if inv is None or inv.role != "owner":
+            return _error("forbidden", 403)
+        rows = deps.logdb.recent(limit=200, name=request.args.get("name") or None,
+                                 module=request.args.get("module") or None)
+        return jsonify({"rows": rows})
+
+    return app

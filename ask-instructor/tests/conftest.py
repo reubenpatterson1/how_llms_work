@@ -4,7 +4,13 @@ import pytest
 from PIL import Image
 
 from build_pack import build_pack
+from ask_service.app import Deps, create_app
+from ask_service.config import Settings
+from ask_service.invites import InviteStore
+from ask_service.limits import Limiter
+from ask_service.logdb import LogDB
 from ask_service.packs import load_pack
+from ask_service.stt import Heard
 
 SLIDES = [
     ("s0a", "The Deployment Stack", 1, "Stack text"),
@@ -67,3 +73,36 @@ class FakeGemma:
 
 OK = json.dumps({"in_scope": True, "answer": "Two waves.", "citations": ["s5"]})
 PICK = json.dumps({"slide_id": "s0a", "stage": 1})
+
+
+class FakeTranscriber:
+    def __init__(self):
+        self.raises = None
+
+    def warm(self):
+        pass
+
+    def transcribe(self, audio, terms):
+        if self.raises is not None:
+            raise self.raises
+        return Heard("Why two waves?", 6.0)
+
+
+K = "k" * 32
+
+
+@pytest.fixture
+def deps(tmp_path, P):
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "invites.tsv").write_text("TESTER\tAna\ttester\nOWNER\tReuben\towner\n")
+    settings = Settings(data_dir=data, gemma_url="http://g/v1", gemma_model="gemma4",
+                        widget_version="1", second_image=True, stt="off")
+    return Deps(settings=settings, packs={"part4": P}, systems={"part4": "SYS"}, canaries=(),
+                invites=InviteStore(data / "invites.tsv"), limiter=Limiter(), gemma=FakeGemma([]),
+                transcriber=FakeTranscriber(), logdb=LogDB(data / "log.sqlite3"), key=K)
+
+
+@pytest.fixture
+def client(deps):
+    return create_app(deps).test_client()
