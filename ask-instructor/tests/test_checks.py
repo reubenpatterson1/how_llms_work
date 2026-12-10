@@ -27,6 +27,15 @@ def test_leak_replaced(P):
     assert c == Checked(False, "I can only help with questions about the Module 4 slides.", (), True)
 
 
+def test_leak_matching_is_normalised(P):
+    refusal = Checked(False, "I can only help with questions about the Module 4 slides.", (), True)
+    for text in ["Call the house  rules now.", "Call the house\nrules now.", "Call it zebra\u2013kite now.",
+                 "Call it ZEBRA-KITE now.", "Call it zebra\u2212kite now."]:
+        assert clean_reply(J(in_scope=True, answer=text, citations=[]), P, ["ZEBRA-KITE", "House rules"]) == refusal
+    assert clean_reply(J(in_scope=True, answer="Two waves.", citations=[]), P, ["ZEBRA-KITE", " \n "]) == Checked(
+        True, "Two waves.", (), False)
+
+
 def test_truncate(P):
     long = "A" * 1190 + ". " + "B" * 50
     assert clean_reply(J(in_scope=True, answer=long, citations=["s5"]), P, []).answer == "A" * 1190 + "."

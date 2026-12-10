@@ -58,10 +58,12 @@ class FakeGemma:
     def __init__(self, replies):
         self.replies = list(replies)
         self.bodies = []
+        self.timeouts = []
         self.is_ready = True
 
-    def chat(self, body):
+    def chat(self, body, timeout=None):
         self.bodies.append(body)
+        self.timeouts.append(timeout)
         reply = self.replies.pop(0)
         if isinstance(reply, Exception):
             raise reply

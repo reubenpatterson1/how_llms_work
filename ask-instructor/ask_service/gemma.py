@@ -18,9 +18,9 @@ class GemmaClient:
         self._ready_at: float | None = None
         self._ready_value = False
 
-    def chat(self, body: dict) -> str:
+    def chat(self, body: dict, timeout: float | None = None) -> str:
         try:
-            resp = self.session.post(f"{self.base_url}/chat/completions", json=body, timeout=self.timeout)
+            resp = self.session.post(f"{self.base_url}/chat/completions", json=body, timeout=timeout if timeout is not None else self.timeout)
         except requests.RequestException as e:
             raise GemmaError(f"request failed: {e!r}") from e
         if resp.status_code != 200:

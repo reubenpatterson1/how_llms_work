@@ -38,3 +38,12 @@ def test_two_bad_replies_fail(P):
 def test_gemma_error_fails(P):
     r = answer_question(FakeGemma([GemmaError("down")]), "gemma4", P, "SYS", [], False, None, 1, [], "Why?")
     assert r.error == "failed"
+
+
+def test_timeouts_are_passed(P):
+    g = FakeGemma([PICK, OK])
+    answer_question(g, "gemma4", P, "SYS", [], True, P.slide("s5"), 1, [], "Why?")
+    assert g.timeouts == [10.0, 17.0]
+    g = FakeGemma(["garbage", OK])
+    answer_question(g, "gemma4", P, "SYS", [], False, None, 1, [], "Why?")
+    assert g.timeouts == [17.0, 17.0]

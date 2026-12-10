@@ -1,5 +1,6 @@
 """Check and clean what the model sends back."""
 import json
+import re
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -15,6 +16,13 @@ class Checked:
     answer: str
     citations: tuple[str, ...]
     leaked: bool
+
+
+_DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2212"), "-")
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text.lower().translate(_DASHES)).strip()
 
 
 def refusal_text(label: str) -> str:
@@ -63,8 +71,8 @@ def clean_reply(content: str, pack: Pack, canaries: Sequence[str]) -> Checked | 
     answer = answer.strip()
     if not answer:
         return None
-    lowered = answer.lower()
-    if any(c.lower() in lowered for c in canaries):
+    normalised = _norm(answer)
+    if any(n in normalised for n in (_norm(c) for c in canaries) if n):
         return Checked(False, refusal_text(pack.label), (), True)
     kept: list[str] = []
     for c in citations:

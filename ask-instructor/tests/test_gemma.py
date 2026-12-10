@@ -40,6 +40,12 @@ def test_chat_returns_content():
     assert s.posts == [("http://g/v1/chat/completions", body, 60.0)]
 
 
+def test_chat_timeout_override():
+    s = FakeSession(post_reply=Resp(200, {"choices": [{"message": {"content": "hi"}}]}))
+    GemmaClient("http://g/v1", "m", session=s).chat({}, timeout=10.0)
+    assert s.posts[0][2] == 10.0
+
+
 def test_chat_non_200_raises():
     s = FakeSession(post_reply=Resp(500, {}))
     with pytest.raises(GemmaError):

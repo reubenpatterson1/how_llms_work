@@ -10,6 +10,9 @@ from .packs import Pack, Slide
 from .prompt import answer_body, data_url, pick_body
 
 
+PICK_TIMEOUT = 10.0
+ANSWER_TIMEOUT = 17.0
+
 log = logging.getLogger("ask_service")
 
 
@@ -35,7 +38,8 @@ def answer_question(gemma, model: str, pack: Pack, system: str, canaries: Sequen
     if second_image:
         start = clock()
         try:
-            pick = parse_pick(gemma.chat(pick_body(model, system, slide, stage_n, history, question)), pack, slide)
+            pick = parse_pick(gemma.chat(pick_body(model, system, slide, stage_n, history, question),
+                                       timeout=PICK_TIMEOUT), pack, slide)
         except Exception:
             log.exception("pick failed, continuing without it")
             pick = None
@@ -54,10 +58,10 @@ def answer_question(gemma, model: str, pack: Pack, system: str, canaries: Sequen
     retried = False
     checked = None
     try:
-        checked = clean_reply(gemma.chat(body), pack, canaries)
+        checked = clean_reply(gemma.chat(body, timeout=ANSWER_TIMEOUT), pack, canaries)
         if checked is None:
             retried = True
-            checked = clean_reply(gemma.chat(body), pack, canaries)
+            checked = clean_reply(gemma.chat(body, timeout=ANSWER_TIMEOUT), pack, canaries)
     except GemmaError:
         checked = None
     ms_answer = _ms(start, clock)
