@@ -623,11 +623,13 @@ const LOG_ROWS = [
     source: 'typed', question: 'Second question?', answer: 'Second answer.', in_scope: true,
     citations: ['s13', 's2'],
     rating: 'up', error: null, ms_total: 1234,
+    learner: 'learner-ana', leaked: true, retried: 1,
   },
   {
     id: 'r1', ts: '2026-12-10T10:00:00Z', invite_name: 'Ben', module: 'part3', slide_id: null, stage: null,
     source: 'spoken', question: 'First question?', answer: null, in_scope: null,
     citations: null, rating: null, error: 'failed', ms_total: null,
+    learner: null, leaked: false, retried: 0,
   },
 ]
 
@@ -658,10 +660,12 @@ test('log page: owner sees rows in the order received', async ({ page }) => {
   expect(first[8]).toBe('s13, s2')
   expect(first[9]).toBe('up')
   expect(first[11]).toBe('1.2')
+  expect(first.slice(12)).toEqual(['learner-ana', 'yes', 'yes'])
   const second = await rows.nth(1).locator('td').allTextContents()
   expect(second[1]).toBe('Ben')
   expect(second[3]).toBe('—')
   expect(second[10]).toBe('failed')
+  expect(second.slice(12)).toEqual(['', '', ''])
   expect(seen).toEqual(['CODE'])
 })
 

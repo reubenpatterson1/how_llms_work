@@ -30,6 +30,7 @@
     <tr>
       <th>time</th><th>who</th><th>part</th><th>slide</th><th>how asked</th><th>question</th>
       <th>answer</th><th>in scope</th><th>slides cited</th><th>thumbs</th><th>error</th><th>seconds</th>
+      <th>learner</th><th>leaked</th><th>retried</th>
     </tr>
   </thead>
   <tbody id="rows"></tbody>
@@ -67,7 +68,10 @@
       fmtCited(r.citations),
       r.rating === 'up' || r.rating === 'down' ? r.rating : '',
       r.error,
-      r.ms_total === null || r.ms_total === undefined ? '' : (r.ms_total / 1000).toFixed(1)
+      r.ms_total === null || r.ms_total === undefined ? '' : (r.ms_total / 1000).toFixed(1),
+      r.learner || '',
+      r.leaked ? 'yes' : '',
+      r.retried ? 'yes' : ''
     ];
   }
   function render(rows) {

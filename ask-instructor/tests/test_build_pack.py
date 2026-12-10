@@ -33,6 +33,13 @@ def test_build_pack(captures_dir, tmp_path):
     assert not (out / "terms.txt").exists()
 
 
+def test_build_pack_rejects_unknown_no_ask_id(captures_dir, tmp_path):
+    out = tmp_path / "part4"
+    with pytest.raises(ValueError, match="s99"):
+        build_pack(captures_dir, out, "part4", "Module 4", no_ask=["s18", "s99"])
+    assert not out.exists()
+
+
 def test_term_candidates_finds_names():
     got = term_candidates(["T"], ["WeatherHandler calls OPENWEATHER_API_KEY and build-package.yaml twice. WeatherHandler"])
     assert got[:2] == ["T", "WeatherHandler"]

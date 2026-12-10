@@ -50,6 +50,9 @@ def build_pack(captures: Path, out: Path, module: str, label: str,
     captures = Path(captures)
     out = Path(out)
     cap = json.loads((captures / "capture.json").read_text())
+    unknown = [sid for sid in no_ask if sid not in cap["slides"]]
+    if unknown:
+        raise ValueError(f"--no-ask names slides that are not in the deck: {', '.join(unknown)}")
     (out / "img").mkdir(parents=True, exist_ok=True)
     slides = []
     titles = []
