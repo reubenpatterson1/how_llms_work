@@ -53,8 +53,8 @@ def _json(payload, status=200):
 
 @bp.route("/api/ask/<name>", methods=["GET", "POST"])
 def relay(name):
-    url = os.environ.get("ASK_SERVICE_URL", "")
-    key = os.environ.get("ASK_SERVICE_KEY", "")
+    url = os.environ.get("ASK_SERVICE_URL", "").strip()
+    key = os.environ.get("ASK_SERVICE_KEY", "").strip()
     pem = os.environ.get("ASK_SERVICE_CERT_PEM", "")
     if not url.startswith("https://") or not key or not pem:
         abort(404)
@@ -80,11 +80,11 @@ def relay(name):
             params=list(request.args.items(multi=True)),
             data=body,
             headers=headers,
-            timeout=(3, 60),
+            timeout=(3, 60) if name in ("transcribe", "answer") else (3, 5),
             allow_redirects=False,
             verify=_pem_path(pem),
         )
-    except OSError:
+    except Exception:
         if name == "me":
             return _json({"allowed": False})
         return _json({"error": "failed"}, 502)

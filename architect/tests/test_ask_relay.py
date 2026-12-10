@@ -82,7 +82,7 @@ def test_me_relayed(client, env, calls):
     assert r.headers["Cache-Control"] == "no-store"
     c = calls.last
     assert (c.method, c.url, dict(c.params), c.timeout) == (
-        "GET", "https://box.test:8443/me", {"module": "part4"}, (3, 60),
+        "GET", "https://box.test:8443/me", {"module": "part4"}, (3, 5),
     )
     assert c.headers == {"X-Ask-Key": "SERVICE-KEY-123", "X-Ask-Invite": "CODE"}
     assert open(c.verify).read() == "PEM-TEXT"
@@ -191,6 +191,37 @@ def test_oserror_is_handled(client, env, calls):
     assert (r.status_code, r.get_json()) == (502, {"error": "failed"})
     r = client.get("/api/ask/me?module=part4")
     assert (r.status_code, r.get_json()) == (200, {"allowed": False})
+
+
+def test_any_upstream_exception_is_handled(client, env, calls):
+    calls.raises(ValueError("bad"))
+    r = client.get("/api/ask/healthz")
+    assert (r.status_code, r.get_json()) == (502, {"error": "failed"})
+    r = client.get("/api/ask/me?module=part4")
+    assert (r.status_code, r.get_json()) == (200, {"allowed": False})
+
+
+def test_settings_are_stripped(client, monkeypatch, calls):
+    monkeypatch.setenv("ASK_SERVICE_URL", "https://box.test:8443/\n")
+    monkeypatch.setenv("ASK_SERVICE_KEY", "SERVICE-KEY-123\n")
+    monkeypatch.setenv("ASK_SERVICE_CERT_PEM", "PEM-TEXT")
+    calls.reply(200, b"ok", "text/plain")
+    client.get("/api/ask/healthz")
+    assert calls.last.url == "https://box.test:8443/healthz"
+    assert calls.last.headers["X-Ask-Key"] == "SERVICE-KEY-123"
+
+
+def test_timeouts_by_route(client, env, calls):
+    calls.reply(200, b"{}", "application/json")
+    client.get("/api/ask/me?module=part4")
+    assert calls.last.timeout == (3, 5)
+    client.post("/api/ask/answer", data=b"{}")
+    assert calls.last.timeout == (3, 60)
+    client.post("/api/ask/transcribe?module=part4", data=b"abc")
+    assert calls.last.timeout == (3, 60)
+    for name, method in [("healthz", "get"), ("log", "get"), ("feedback", "post")]:
+        getattr(client, method)(f"/api/ask/{name}")
+        assert calls.last.timeout == (3, 5)
 
 
 def test_redirects_not_followed(client, env, calls):
