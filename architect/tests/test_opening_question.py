@@ -2,7 +2,7 @@ import uuid
 
 import pytest
 
-from architect.intake import IntakeEngine, OPENING_QUESTION, LANGUAGE_QUESTION
+from architect.intake import IntakeEngine, OPENING_QUESTION, LANGUAGE_QUESTION, GENERIC_TEMPLATES
 from architect.channels import ChannelRegistry
 from architect.llm_judge import ProjectPhase, PHASE_CHANNEL_WEIGHTS
 
@@ -66,3 +66,17 @@ def test_first_question_route_in_poc_phase():
         r = c.get(f"/api/first-question?sid={sid}")
         assert r.status_code == 200
         assert r.get_json()["question"] == OPENING_QUESTION
+
+
+def test_opening_question_consumes_the_first_purpose_template():
+    eng = _engine(ProjectPhase.POC, poc_defaults=True)
+    eng.first_question()
+    assert eng._question_index.get("purpose", 0) >= 1
+
+
+def test_purpose_template_is_not_asked_after_the_opening_question():
+    eng = _engine(ProjectPhase.POC, poc_defaults=True)
+    asked = [eng.first_question()]
+    for answer in ["A weather dashboard for commuters", "Python with Flask", "none", "none"]:
+        asked.append(eng.process_response(answer).next_question)
+    assert GENERIC_TEMPLATES["purpose"][0] not in asked

@@ -648,5 +648,6 @@ class IntakeEngine:
     def first_question(self) -> str:
         if self._response_count == 0:
             self._asked_questions.append(OPENING_QUESTION)
+            self._question_index["purpose"] = max(self._question_index.get("purpose", 0), 1)
             return OPENING_QUESTION
         return self._next_question()
