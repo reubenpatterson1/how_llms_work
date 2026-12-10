@@ -24,13 +24,24 @@ def new_code(n: int = 20) -> str:
 
 
 def add_invite(path: Path, name: str, role: str = "tester") -> Invite:
-    if not name or "\t" in name or "\n" in name:
+    if not name or "\t" in name or "\n" in name or len(name.splitlines()) != 1:
         raise ValueError("invalid name")
     if role not in ROLES:
         raise ValueError("unknown role")
     invite = Invite(new_code(), name, role)
+    needs_newline = False
+    try:
+        with open(path, "rb") as existing:
+            existing.seek(0, os.SEEK_END)
+            if existing.tell() > 0:
+                existing.seek(-1, os.SEEK_END)
+                needs_newline = existing.read(1) != b"\n"
+    except FileNotFoundError:
+        pass
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     with os.fdopen(fd, "a") as fh:
+        if needs_newline:
+            fh.write("\n")
         fh.write(f"{invite.code}\t{invite.name}\t{invite.role}\n")
     os.chmod(path, 0o600)
     return invite

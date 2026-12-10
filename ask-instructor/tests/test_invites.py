@@ -52,3 +52,16 @@ def test_cli_prints_link(tmp_path, capsys):
     invites.main(["add", "--file", str(tmp_path / "i.tsv"), "--name", "Di", "--base-url", "https://x.test/part4/"])
     out = capsys.readouterr().out.strip()
     assert re.fullmatch(r"https://x\.test/part4/\?ask=[A-Z2-9]{20}", out)
+
+
+def test_add_after_file_without_final_newline(tmp_path):
+    f = tmp_path / "i.tsv"
+    f.write_text("GOOD\tCy\ttester")
+    new = add_invite(f, "Di")
+    assert InviteStore(f).lookup("GOOD").name == "Cy"
+    assert InviteStore(f).lookup(new.code).name == "Di"
+
+
+def test_add_rejects_other_line_breaks(tmp_path):
+    with pytest.raises(ValueError):
+        add_invite(tmp_path / "i.tsv", "Ana\rLopez")
