@@ -591,3 +591,100 @@ test('closing the panel stops the greeting', async ({ page }) => {
   await expect(ask(page, 'panel')).toBeHidden()
   expect(await ask(page, 'clip').evaluate((v) => v.paused)).toBe(true)
 })
+
+const LOG_URL = 'http://localhost:8765/ask-instructor/log.html'
+const LOG_ROWS = [
+  {
+    id: 'r2', ts: '2026-12-10T10:05:00Z', invite_name: 'Ana', module: 'part4', slide_id: 's5', stage: 2,
+    source: 'typed', question: 'Second question?', answer: 'Second answer.', in_scope: true,
+    citations: [{ slide_id: 's13', number: 21, title: 'Image Build & Push' }, { slide_id: 's2', number: 2, title: 'Two' }],
+    rating: 'up', error: null, ms_total: 1234,
+  },
+  {
+    id: 'r1', ts: '2026-12-10T10:00:00Z', invite_name: 'Ben', module: 'part3', slide_id: null, stage: null,
+    source: 'spoken', question: 'First question?', answer: null, in_scope: null,
+    citations: null, rating: null, error: 'failed', ms_total: null,
+  },
+]
+
+async function logInvite(page) {
+  await page.addInitScript(() => {
+    localStorage.llm_ask_invite = 'CODE'
+  })
+}
+
+test('log page: owner sees rows in the order received', async ({ page }) => {
+  await logInvite(page)
+  const seen = []
+  await page.route('**/api/ask/log**', async (route) => {
+    seen.push(route.request().headers()['x-ask-invite'])
+    await route.fulfill(json({ rows: LOG_ROWS }))
+  })
+  await page.goto(LOG_URL)
+  const rows = page.locator('#rows tr')
+  await expect(rows).toHaveCount(2)
+  const first = await rows.nth(0).locator('td').allTextContents()
+  expect(first[1]).toBe('Ana')
+  expect(first[2]).toBe('part4')
+  expect(first[3]).toBe('s5 · 2')
+  expect(first[4]).toBe('typed')
+  expect(first[5]).toBe('Second question?')
+  expect(first[6]).toBe('Second answer.')
+  expect(first[7]).toBe('yes')
+  expect(first[8]).toBe('s13, s2')
+  expect(first[9]).toBe('up')
+  expect(first[11]).toBe('1.2')
+  const second = await rows.nth(1).locator('td').allTextContents()
+  expect(second[1]).toBe('Ben')
+  expect(second[3]).toBe('—')
+  expect(second[10]).toBe('failed')
+  expect(seen).toEqual(['CODE'])
+})
+
+test('log page: 403 shows the cannot-open text', async ({ page }) => {
+  await logInvite(page)
+  await page.route('**/api/ask/log**', (route) => route.fulfill(json({ error: 'forbidden' }, 403)))
+  await page.goto(LOG_URL)
+  await expect(page.locator('#msg')).toHaveText('This invite cannot open the log.')
+  await expect(page.locator('#rows tr')).toHaveCount(0)
+})
+
+test('log page: no invite shows the no-invite text and makes no request', async ({ page }) => {
+  const urls = []
+  page.on('request', (r) => {
+    if (r.url().includes('/api/')) urls.push(r.url())
+  })
+  await page.route('**/api/ask/log**', (route) => route.fulfill(json({ rows: [] })))
+  await page.goto(LOG_URL)
+  await expect(page.locator('#msg')).toHaveText('No invite in this browser.')
+  await page.waitForTimeout(300)
+  expect(urls).toEqual([])
+})
+
+test('log page: a question containing <script> is shown as text', async ({ page }) => {
+  await logInvite(page)
+  const evil = '<script>window.__pwned = 1</script>'
+  await page.route('**/api/ask/log**', (route) =>
+    route.fulfill(json({ rows: [{ ...LOG_ROWS[0], question: evil }] })))
+  await page.goto(LOG_URL)
+  await expect(page.locator('#rows tr')).toHaveCount(1)
+  expect(await page.locator('#rows tr td').nth(5).textContent()).toBe(evil)
+  await expect(page.locator('#rows script')).toHaveCount(0)
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined()
+})
+
+test('log page: filters are sent as name and module', async ({ page }) => {
+  await logInvite(page)
+  const urls = []
+  await page.route('**/api/ask/log**', async (route) => {
+    urls.push(route.request().url())
+    await route.fulfill(json({ rows: [] }))
+  })
+  await page.goto(LOG_URL)
+  await expect.poll(() => urls.length).toBe(1)
+  await page.locator('#f-name').fill('Ana')
+  await page.locator('#f-module').fill('part4')
+  await page.locator('#f-apply').click()
+  await expect.poll(() => urls.length).toBe(2)
+  expect(urls[1].endsWith('?name=Ana&module=part4')).toBe(true)
+})

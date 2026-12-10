@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Ask the instructor: log</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; margin: 16px; color: #1e293b; }
+  h1 { font-size: 1.3rem; margin: 0 0 12px; }
+  .filters { display: flex; gap: 8px; margin-bottom: 12px; }
+  input, button { font: inherit; padding: 4px 8px; }
+  #msg { min-height: 1.2em; color: #b91c1c; }
+  table { border-collapse: collapse; width: 100%; font-size: 0.85rem; }
+  th, td { border: 1px solid #cbd5e1; padding: 4px 6px; text-align: left; vertical-align: top; }
+  th { background: #f1f5f9; position: sticky; top: 0; }
+  tbody tr:nth-child(even) { background: #f8fafc; }
+</style>
+</head>
+<body>
+<h1>Ask the instructor: log</h1>
+<div class="filters">
+  <input id="f-name" type="text" placeholder="Name">
+  <input id="f-module" type="text" placeholder="Part, e.g. part4">
+  <button id="f-apply" type="button">Apply</button>
+</div>
+<p id="msg"></p>
+<table>
+  <thead>
+    <tr>
+      <th>time</th><th>who</th><th>part</th><th>slide</th><th>how asked</th><th>question</th>
+      <th>answer</th><th>in scope</th><th>slides cited</th><th>thumbs</th><th>error</th><th>seconds</th>
+    </tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+<script>
+(function () {
+  var msg = document.getElementById('msg');
+  var rowsEl = document.getElementById('rows');
+  var invite = null;
+  try { invite = localStorage.getItem('llm_ask_invite'); } catch (e) { invite = null; }
+
+  function fmtTime(ts) {
+    if (ts === null || ts === undefined || ts === '') return '';
+    var d = typeof ts === 'number' ? new Date(ts * 1000) : new Date(ts);
+    return isNaN(d.getTime()) ? String(ts) : d.toLocaleString();
+  }
+  function fmtCited(c) {
+    if (typeof c === 'string') {
+      try { c = JSON.parse(c); } catch (e) { return ''; }
+    }
+    if (!Array.isArray(c)) return '';
+    return c.map(function (x) { return x && x.slide_id; }).filter(Boolean).join(', ');
+  }
+  function fmtRow(r) {
+    var slide = r.slide_id ? r.slide_id + ' · ' + (r.stage === null || r.stage === undefined ? '' : r.stage) : '—';
+    return [
+      fmtTime(r.ts),
+      r.invite_name,
+      r.module,
+      slide,
+      r.source,
+      r.question,
+      r.answer,
+      r.in_scope === null || r.in_scope === undefined ? '' : (r.in_scope ? 'yes' : 'no'),
+      fmtCited(r.citations),
+      r.rating === 'up' || r.rating === 'down' ? r.rating : '',
+      r.error,
+      r.ms_total === null || r.ms_total === undefined ? '' : (r.ms_total / 1000).toFixed(1)
+    ];
+  }
+  function render(rows) {
+    rowsEl.textContent = '';
+    rows.forEach(function (r) {
+      var tr = document.createElement('tr');
+      fmtRow(r).forEach(function (v) {
+        var td = document.createElement('td');
+        td.textContent = v === null || v === undefined ? '' : String(v);
+        tr.appendChild(td);
+      });
+      rowsEl.appendChild(tr);
+    });
+  }
+  function load() {
+    var q = new URLSearchParams();
+    var name = document.getElementById('f-name').value;
+    var mod = document.getElementById('f-module').value;
+    if (name) q.set('name', name);
+    if (mod) q.set('module', mod);
+    var qs = q.toString();
+    fetch('/api/ask/log' + (qs ? '?' + qs : ''), { headers: { 'X-Ask-Invite': invite }, cache: 'no-store' })
+      .then(function (r) {
+        if (r.status === 403) throw new Error('forbidden');
+        if (!r.ok) throw new Error('failed');
+        return r.json();
+      })
+      .then(function (data) {
+        rowsEl.textContent = '';
+        msg.textContent = '';
+        render(data.rows || []);
+      })
+      .catch(function (e) {
+        rowsEl.textContent = '';
+        msg.textContent = e && e.message === 'forbidden' ? 'This invite cannot open the log.' : 'The log could not be loaded.';
+      });
+  }
+
+  if (!invite) {
+    msg.textContent = 'No invite in this browser.';
+    return;
+  }
+  document.getElementById('f-apply').addEventListener('click', load);
+  load();
+})();
+</script>
+</body>
+</html>
