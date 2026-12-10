@@ -197,3 +197,12 @@
 .pipeline-btn-primary:hover { background: #2563eb; }
 .pipeline-btn-secondary { background: #334155; color: #e2e8f0; }
 .pipeline-btn-secondary:hover { background: #475569; }
+
+.slide-link { margin-top: 1.25rem; font-size: 1.15rem; }
+.slide-link a {
+  color: #60a5fa;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.slide-link a:hover, .slide-link a:focus-visible { color: #a78bfa; }
