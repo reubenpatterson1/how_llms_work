@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from ask_service.packs import PackError, load_pack, load_packs
@@ -29,3 +31,20 @@ def test_missing_image(built_pack):
 def test_load_packs(built_pack, tmp_path):
     assert list(load_packs(built_pack.parent)) == ["part4"]
     assert load_packs(tmp_path / "missing") == {}
+
+
+@pytest.mark.parametrize("edit", [
+    lambda d: d["slides"][0].update(ask="false"),
+    lambda d: d["slides"][0].update(id=None),
+    lambda d: d["slides"][0].update(number=2.7),
+    lambda d: d["slides"][0].update(number=True),
+    lambda d: d["slides"][0].update(stages=[]),
+    lambda d: d["slides"][0]["stages"][0].update(n="1"),
+    lambda d: d.update(slides={}),
+])
+def test_bad_field_types(built_pack, edit):
+    data = json.loads((built_pack / "pack.json").read_text())
+    edit(data)
+    (built_pack / "pack.json").write_text(json.dumps(data))
+    with pytest.raises(PackError):
+        load_pack(built_pack)
