@@ -74,3 +74,5 @@ docker run -d --name ask-service --gpus all --network host -v <data>:/data --res
 ```
 
 A single gunicorn worker is required because limits and short-lived state are kept in memory.
+
+PyAV is pinned below 18 in `requirements-gpu.txt` because faster-whisper 1.x passes `metadata_errors` to `av.open`, which newer PyAV rejects; the image build checks this.
