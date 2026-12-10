@@ -1,0 +1,74 @@
+import pytest
+import requests
+
+from ask_service.gemma import GemmaClient, GemmaError
+
+
+class Resp:
+    def __init__(self, status_code=200, payload=None):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+class FakeSession:
+    def __init__(self, post_reply=None, get_reply=None):
+        self.post_reply = post_reply
+        self.get_reply = get_reply
+        self.posts = []
+        self.gets = []
+
+    def post(self, url, json=None, timeout=None):
+        self.posts.append((url, json, timeout))
+        if isinstance(self.post_reply, Exception):
+            raise self.post_reply
+        return self.post_reply
+
+    def get(self, url, timeout=None):
+        self.gets.append((url, timeout))
+        if isinstance(self.get_reply, Exception):
+            raise self.get_reply
+        return self.get_reply
+
+
+def test_chat_returns_content():
+    s = FakeSession(post_reply=Resp(200, {"choices": [{"message": {"content": "hi"}}]}))
+    body = {"a": 1}
+    assert GemmaClient("http://g/v1", "m", session=s).chat(body) == "hi"
+    assert s.posts == [("http://g/v1/chat/completions", body, 60.0)]
+
+
+def test_chat_non_200_raises():
+    s = FakeSession(post_reply=Resp(500, {}))
+    with pytest.raises(GemmaError):
+        GemmaClient("http://g/v1", "m", session=s).chat({})
+
+
+def test_chat_bad_shape_raises():
+    s = FakeSession(post_reply=Resp(200, {}))
+    with pytest.raises(GemmaError):
+        GemmaClient("http://g/v1", "m", session=s).chat({})
+
+
+def test_chat_timeout_raises():
+    s = FakeSession(post_reply=requests.Timeout("slow"))
+    with pytest.raises(GemmaError):
+        GemmaClient("http://g/v1", "m", session=s).chat({})
+
+
+def test_ready_cached():
+    now = [100.0]
+    s = FakeSession(get_reply=Resp(200, {}))
+    c = GemmaClient("http://g/v1", "m", session=s, clock=lambda: now[0])
+    assert c.ready() is True
+    now[0] += 1.0
+    assert c.ready() is True
+    assert s.gets == [("http://g/v1/models", 2)]
+    now[0] += 5.1
+    assert c.ready() is True
+    assert len(s.gets) == 2
+    s.get_reply = RuntimeError("down")
+    now[0] += 5.1
+    assert c.ready() is False

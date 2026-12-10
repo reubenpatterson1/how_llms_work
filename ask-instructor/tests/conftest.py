@@ -46,3 +46,24 @@ def built_pack(captures_dir, tmp_path):
 @pytest.fixture
 def P(built_pack):
     return load_pack(built_pack)
+
+
+class FakeGemma:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.bodies = []
+        self.is_ready = True
+
+    def chat(self, body):
+        self.bodies.append(body)
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def ready(self):
+        return self.is_ready
+
+
+OK = json.dumps({"in_scope": True, "answer": "Two waves.", "citations": ["s5"]})
+PICK = json.dumps({"slide_id": "s0a", "stage": 1})
