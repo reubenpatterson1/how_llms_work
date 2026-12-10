@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hmac
+import json
 import secrets
 import threading
 import time
@@ -20,6 +21,7 @@ from .pipeline import answer_question
 from .stt import NoSpeech, SttError, TooLong
 
 MAX_AUDIO_BYTES = 1_572_864
+MAX_JSON_BYTES = 65_536
 TID_TTL = 300
 
 
@@ -90,7 +92,22 @@ def create_app(deps: Deps) -> Flask:
         return deps.invites.lookup(request.headers.get("X-Ask-Invite"))
 
     def has_header() -> bool:
-        return bool(request.headers.get("X-Requested-With"))
+        return request.headers.get("X-Requested-With") == "ask-instructor"
+
+    def read_json():
+        """Return (dict, None) or (None, error response); reads at most MAX_JSON_BYTES."""
+        if request.content_length is not None and request.content_length > MAX_JSON_BYTES:
+            return None, _error("too_long", 413)
+        raw = request.stream.read(MAX_JSON_BYTES + 1)
+        if len(raw) > MAX_JSON_BYTES:
+            return None, _error("too_long", 413)
+        try:
+            data = json.loads(raw)
+        except (ValueError, RecursionError):
+            return None, _error("failed", 400)
+        if not isinstance(data, dict):
+            return None, _error("failed", 400)
+        return data, None
 
     @app.get("/healthz")
     def healthz():
@@ -129,7 +146,7 @@ def create_app(deps: Deps) -> Flask:
         if request.content_length is not None and request.content_length > MAX_AUDIO_BYTES:
             log_error("too_long")
             return _error("too_long", 413)
-        body = request.get_data()
+        body = request.stream.read(MAX_AUDIO_BYTES + 1)
         if not body:
             return _error("failed", 400)
         if len(body) > MAX_AUDIO_BYTES:
@@ -165,9 +182,9 @@ def create_app(deps: Deps) -> Flask:
         inv = invite()
         if inv is None or not has_header():
             return _error("forbidden", 403)
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            return _error("failed", 400)
+        data, bad = read_json()
+        if bad is not None:
+            return bad
         module = data.get("module")
         question = data.get("question")
         source = data.get("source")
@@ -225,6 +242,8 @@ def create_app(deps: Deps) -> Flask:
             result = answer_question(deps.gemma, deps.settings.gemma_model, pack, deps.systems[module],
                                      deps.canaries, deps.settings.second_image, slide, stage, history,
                                      question, clock=deps.clock)
+        except Exception:
+            return fail("failed", 502)
         finally:
             deps.limiter.finish(inv.code)
         if result.error is not None or result.checked is None:
@@ -253,9 +272,10 @@ def create_app(deps: Deps) -> Flask:
         inv = invite()
         if inv is None or not has_header():
             return _error("forbidden", 403)
-        data = request.get_json(silent=True)
-        if (not isinstance(data, dict) or not isinstance(data.get("id"), str)
-                or data.get("rating") not in ("up", "down")):
+        data, bad = read_json()
+        if bad is not None:
+            return bad
+        if not isinstance(data.get("id"), str) or data.get("rating") not in ("up", "down"):
             return _error("failed", 400)
         if not deps.logdb.set_rating(data["id"], inv.name, data["rating"]):
             return _error("failed", 404)

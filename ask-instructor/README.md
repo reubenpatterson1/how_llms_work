@@ -32,7 +32,7 @@ Environment variables, read in `ask_service/config.py`:
 
 ## Routes
 
-Every route except `/healthz` needs the shared key in the `X-Ask-Key` header and answers 401 without it. Routes that act for a learner also need an `X-Ask-Invite` header holding a valid invite code and a non-empty `X-Requested-With` header, otherwise 403.
+Every route except `/healthz` needs the shared key in the `X-Ask-Key` header and answers 401 without it. Routes that act for a learner also need an `X-Ask-Invite` header holding a valid invite code and the header `X-Requested-With: ask-instructor`, otherwise 403.
 
 - `GET /healthz` - returns `ok`; no key needed.
 - `GET /me?module=<module>` - needs only the key (and the invite header, if any). Answers `200 {"allowed": false}` for a missing or unknown invite or a part with no pack (it never answers 403). Otherwise says whether Gemma is ready and gives the widget URL, the label and the no-ask slides.

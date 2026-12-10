@@ -1,4 +1,5 @@
 import importlib
+import io
 import shutil
 import sys
 
@@ -204,3 +205,37 @@ def test_build_deps(tmp_path, built_pack, monkeypatch):
             pass
     finally:
         sys.modules.pop("ask_service.wsgi", None)
+
+
+def test_answer_unexpected_pipeline_error_is_logged(client, deps):
+    deps.gemma.replies = [PICK, RuntimeError("boom")]
+    r = client.post("/answer", headers=H, json=BODY)
+    assert (r.status_code, r.get_json()) == (502, {"error": "failed"})
+    assert "Traceback" not in r.get_data(as_text=True)
+    assert deps.logdb.recent()[0]["error"] == "failed" and len(deps.logdb.recent()) == 1
+    assert deps.limiter.start("TESTER", True) is None
+
+
+def test_transcribe_body_without_length_is_bounded(client, deps):
+    r = client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/webm"},
+                    environ_overrides={"wsgi.input": io.BytesIO(b"x" * 2_000_000),
+                                       "wsgi.input_terminated": True},
+                    content_length=None)
+    assert (r.status_code, r.get_json()) == (413, {"error": "too_long"})
+    assert deps.transcriber.calls == 0
+
+
+def test_json_body_limits(client, deps):
+    ct = "application/json"
+    r = client.post("/answer", headers=H, data=b"{" + b" " * 70_000 + b"}", content_type=ct)
+    assert (r.status_code, r.get_json()) == (413, {"error": "too_long"})
+    assert deps.logdb.recent() == []
+    r = client.post("/answer", headers=H, data=b"[" * 5000, content_type=ct)
+    assert (r.status_code, r.get_json()) == (400, {"error": "failed"})
+    assert client.post("/answer", headers=H, data=b"\xff\xfe", content_type=ct).status_code == 400
+    assert client.post("/feedback", headers=H, data=b"[1]", content_type=ct).status_code == 400
+
+
+def test_requested_with_must_match(client):
+    r = client.post("/answer", headers={**H, "X-Requested-With": "something-else"}, json=BODY)
+    assert (r.status_code, r.get_json()) == (403, {"error": "forbidden"})

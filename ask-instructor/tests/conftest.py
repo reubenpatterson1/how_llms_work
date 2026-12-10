@@ -78,11 +78,13 @@ PICK = json.dumps({"slide_id": "s0a", "stage": 1})
 class FakeTranscriber:
     def __init__(self):
         self.raises = None
+        self.calls = 0
 
     def warm(self):
         pass
 
     def transcribe(self, audio, terms):
+        self.calls += 1
         if self.raises is not None:
             raise self.raises
         return Heard("Why two waves?", 6.0)
