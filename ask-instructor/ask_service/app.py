@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import logging
 import secrets
 import threading
 import time
@@ -19,6 +20,8 @@ from .logdb import LogDB
 from .packs import Pack
 from .pipeline import answer_question
 from .stt import NoSpeech, SttError, TooLong
+
+log = logging.getLogger("ask_service")
 
 MAX_AUDIO_BYTES = 1_572_864
 MAX_JSON_BYTES = 65_536
@@ -82,6 +85,7 @@ def create_app(deps: Deps) -> Flask:
     def unexpected(exc):
         if isinstance(exc, HTTPException):
             return exc
+        log.error("unexpected error", exc_info=exc)
         return _error("failed", 502)
 
     def key_ok() -> bool:
@@ -152,6 +156,9 @@ def create_app(deps: Deps) -> Flask:
         if len(body) > MAX_AUDIO_BYTES:
             log_error("too_long")
             return _error("too_long", 413)
+        if not (body[:4] == b"\x1a\x45\xdf\xa3" or body[4:8] == b"ftyp"):
+            log_error("failed")
+            return _error("failed", 502)
         busy = deps.limiter.start(inv.code, counted=False)
         if busy is not None:
             return _error(busy, 429)
@@ -166,6 +173,7 @@ def create_app(deps: Deps) -> Flask:
                 log_error("too_long")
                 return _error("too_long", 413)
             except Exception:
+                log.exception("transcribe failed")
                 log_error("failed")
                 return _error("failed", 502)
             ms_stt = int(round((deps.clock() - started) * 1000))
@@ -198,7 +206,7 @@ def create_app(deps: Deps) -> Flask:
         if not isinstance(question, str):
             return _error("failed", 400)
         question = question.strip()
-        if not 1 <= len(question) <= 500:
+        if not 1 <= len(question) <= (1000 if source == "spoken" else 500):
             return _error("failed", 400)
         if source not in ("spoken", "typed"):
             return _error("failed", 400)
@@ -243,6 +251,7 @@ def create_app(deps: Deps) -> Flask:
                                      deps.canaries, deps.settings.second_image, slide, stage, history,
                                      question, clock=deps.clock)
         except Exception:
+            log.exception("answer failed")
             return fail("failed", 502)
         finally:
             deps.limiter.finish(inv.code)
@@ -281,8 +290,8 @@ def create_app(deps: Deps) -> Flask:
             return _error("failed", 404)
         return "", 204
 
-    @app.get("/log")
-    def log():
+    @app.get("/log", endpoint="log")
+    def log_rows():
         if not key_ok():
             return _error("unauthorized", 401)
         inv = invite()

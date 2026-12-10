@@ -1,4 +1,5 @@
 """The answer pipeline: optional extra-picture pick, then the grounded answer."""
+import logging
 import time
 from dataclasses import dataclass
 from typing import Sequence
@@ -7,6 +8,9 @@ from .checks import Checked, clean_reply, parse_pick
 from .gemma import GemmaError
 from .packs import Pack, Slide
 from .prompt import answer_body, data_url, pick_body
+
+
+log = logging.getLogger("ask_service")
 
 
 @dataclass(frozen=True)
@@ -33,6 +37,7 @@ def answer_question(gemma, model: str, pack: Pack, system: str, canaries: Sequen
         try:
             pick = parse_pick(gemma.chat(pick_body(model, system, slide, stage_n, history, question)), pack, slide)
         except Exception:
+            log.exception("pick failed, continuing without it")
             pick = None
         ms_pick = _ms(start, clock)
 

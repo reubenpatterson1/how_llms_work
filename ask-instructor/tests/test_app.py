@@ -1,5 +1,6 @@
 import importlib
 import io
+import logging
 import shutil
 import sys
 
@@ -12,6 +13,7 @@ from conftest import OK, PICK
 K = "k" * 32
 H = {"X-Ask-Key": K, "X-Ask-Invite": "TESTER", "X-Requested-With": "ask-instructor"}
 BODY = {"module": "part4", "question": "q", "source": "typed"}
+AUDIO = b"\x1a\x45\xdf\xa3" + b"abc"
 
 
 def test_healthz(client):
@@ -114,7 +116,7 @@ def test_rate_limit_and_owner_exempt(client, deps):
 
 def test_transcribe_accepts_browser_types(client, deps):
     for ct in ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"]:
-        r = client.post("/transcribe?module=part4", headers={**H, "Content-Type": ct}, data=b"abc")
+        r = client.post("/transcribe?module=part4", headers={**H, "Content-Type": ct}, data=AUDIO)
         j = r.get_json()
         assert r.status_code == 200 and j["text"] == "Why two waves?" and j["audio_seconds"] == 6.0
         assert len(j["tid"]) >= 16
@@ -122,13 +124,13 @@ def test_transcribe_accepts_browser_types(client, deps):
         assert client.post("/transcribe?module=part4", headers={**H, "Content-Type": ct},
                            data=data).status_code == 400
     assert client.post("/transcribe?module=part9", headers={**H, "Content-Type": "audio/webm"},
-                       data=b"abc").status_code == 400
+                       data=AUDIO).status_code == 400
 
 
 def test_transcribe_errors(client, deps):
     for exc, status, code in [(NoSpeech(), 422, "no_speech"), (TooLong(), 413, "too_long")]:
         deps.transcriber.raises = exc
-        r = client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/webm"}, data=b"abc")
+        r = client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/webm"}, data=AUDIO)
         assert (r.status_code, r.get_json()) == (status, {"error": code})
     r = client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/webm"},
                     data=b"x" * 1_572_865)
@@ -139,17 +141,17 @@ def test_transcribe_errors(client, deps):
 
 def test_transcribe_garbage_is_failed(client, deps):
     deps.transcriber.raises = SttError("bad")
-    r = client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/webm"}, data=b"zz")
+    r = client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/webm"}, data=AUDIO)
     assert (r.status_code, r.get_json()) == (502, {"error": "failed"})
     assert "Traceback" not in r.get_data(as_text=True)
     deps.transcriber.raises = RuntimeError("boom")
-    r = client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/webm"}, data=b"zz")
+    r = client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/webm"}, data=AUDIO)
     assert (r.status_code, r.get_json()) == (502, {"error": "failed"})
 
 
 def test_tid_links_stt_time(client, deps):
     tid = client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/webm"},
-                      data=b"abc").get_json()["tid"]
+                      data=AUDIO).get_json()["tid"]
     deps.gemma.replies = [OK, OK]
     client.post("/answer", headers=H, json={**BODY, "question": "Why two waves?", "source": "spoken",
                                             "tid": tid})
@@ -239,3 +241,54 @@ def test_json_body_limits(client, deps):
 def test_requested_with_must_match(client):
     r = client.post("/answer", headers={**H, "X-Requested-With": "something-else"}, json=BODY)
     assert (r.status_code, r.get_json()) == (403, {"error": "forbidden"})
+
+
+def test_question_length_depends_on_source(client, deps):
+    r = client.post("/answer", headers=H, json={**BODY, "question": "x" * 501})
+    assert (r.status_code, r.get_json()) == (400, {"error": "failed"})
+    tid = client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/webm"},
+                      data=AUDIO).get_json()["tid"]
+    deps.gemma.replies = [PICK, OK, OK]
+    r = client.post("/answer", headers=H, json={**BODY, "question": "x" * 900, "source": "spoken",
+                                                "tid": tid})
+    assert r.status_code == 200
+    r = client.post("/answer", headers=H, json={**BODY, "question": "x" * 1001, "source": "spoken"})
+    assert (r.status_code, r.get_json()) == (400, {"error": "failed"})
+
+
+def test_transcribe_rejects_non_audio_container(client, deps):
+    r = client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/webm"},
+                    data=b"#EXTM3U\n#EXT-X-VERSION:3\n")
+    assert (r.status_code, r.get_json()) == (502, {"error": "failed"})
+    assert deps.transcriber.calls == 0
+    assert deps.logdb.recent()[0]["error"] == "failed"
+
+
+def test_transcribe_accepts_mp4_container(client, deps):
+    r = client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/mp4"},
+                    data=b"\x00\x00\x00\x18ftypmp42" + b"x" * 32)
+    assert r.status_code == 200
+    assert deps.transcriber.calls == 1
+
+
+def test_transcribe_failure_is_logged_with_traceback(client, deps, caplog):
+    deps.transcriber.raises = RuntimeError("boom")
+    with caplog.at_level(logging.ERROR, logger="ask_service"):
+        client.post("/transcribe?module=part4", headers={**H, "Content-Type": "audio/webm"}, data=AUDIO)
+    assert any(r.name == "ask_service" and r.exc_info for r in caplog.records)
+
+
+def test_build_deps_warns_without_canaries(tmp_path, built_pack, monkeypatch, caplog):
+    data = tmp_path / "datadir"
+    shutil.copytree(built_pack, data / "packs" / "part4")
+    (data / "rules.txt").write_text("Rules for {label}.\n")
+    (data / "service.key").write_text("k" * 32 + "\n")
+    monkeypatch.setenv("ASK_DATA_DIR", str(data))
+    monkeypatch.setenv("ASK_STT", "off")
+    sys.modules.pop("ask_service.wsgi", None)
+    try:
+        with caplog.at_level(logging.WARNING, logger="ask_service"):
+            importlib.import_module("ask_service.wsgi")
+        assert any("canaries.txt is missing or empty" in r.getMessage() for r in caplog.records)
+    finally:
+        sys.modules.pop("ask_service.wsgi", None)

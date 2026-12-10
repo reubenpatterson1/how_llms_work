@@ -1,4 +1,5 @@
 """Gunicorn entry point: ask_service.wsgi:app"""
+import logging
 import threading
 
 from .app import Deps, create_app
@@ -28,6 +29,9 @@ def build_deps(settings: Settings) -> Deps:
     canaries = ()
     if canaries_file.is_file():
         canaries = tuple(line.strip() for line in canaries_file.read_text().splitlines() if line.strip())
+    if not canaries:
+        logging.getLogger("ask_service").warning(
+            "canaries.txt is missing or empty: the rules-leak check is OFF")
     packs = load_packs(data / "packs")
     if settings.stt == "off":
         transcriber = OffTranscriber()

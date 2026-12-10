@@ -1,8 +1,11 @@
 import io
+import logging
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
+
+log = logging.getLogger("ask_service")
 
 MAX_SECONDS = 35.0
 SAMPLE_RATE = 16000
@@ -62,7 +65,7 @@ class WhisperTranscriber:
             try:
                 self._load()
             except Exception:
-                pass
+                log.exception("speech model failed to load")
 
     def transcribe(self, audio: bytes, terms: Sequence[str]) -> Heard:
         try:
