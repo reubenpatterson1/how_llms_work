@@ -20,6 +20,11 @@ LANGUAGE_QUESTION = (
     "Supported for build: Python (Flask) or JavaScript (Node/Express)."
 )
 
+OPENING_QUESTION = (
+    "What are you looking to build today? "
+    "Describe it in a sentence or two: what it does and who it's for."
+)
+
 SECRET_QUESTION = (
     "This app calls an external API or service that needs a credential (API key or token). "
     "What environment variable name should the app read it from? Reply with the exact name, "
@@ -641,4 +646,7 @@ class IntakeEngine:
         return question
 
     def first_question(self) -> str:
+        if self._response_count == 0:
+            self._asked_questions.append(OPENING_QUESTION)
+            return OPENING_QUESTION
         return self._next_question()
