@@ -1,0 +1,869 @@
+export const LIMITS = {
+  minHoldMs: 400,
+  maxRecordMs: 30000,
+  maxChars: 500,
+  historyTurns: 3,
+  replyTimeoutMs: 45000,
+  wordDelayMs: 60,
+  hintMs: 1800,
+  recheckMs: 30000,
+  greetingFallbackMs: 8000,
+}
+
+export const TEXT = {
+  open: 'Ask the instructor',
+  title: 'Ask the instructor',
+  sub: (label) => `AI assistant · answers come from the ${label} slides`,
+  greeting: "Go ahead and ask your question and I'll respond in this chat window.",
+  intro: (label) => `Ask about anything in ${label}. Questions and answers are saved for the instructor to review. Recordings are not kept.`,
+  placeholder: 'Hold the mic and speak, or type here',
+  typeOnly: 'Type your question',
+  shortPress: 'Keep the button down while you speak.',
+  discarded: 'Thrown away. Nothing was sent.',
+  answering: 'Answering…',
+  listening: (s) => `Listening 0:${String(s).padStart(2, '0')} · let go to send`,
+  micBlocked: 'The microphone is blocked for this site. You can still type your question.',
+  notReady: 'The assistant is starting up. Try again in a few minutes.',
+  chip: (c) => `Slide ${c.number} · ${c.title}`,
+}
+
+export function errorMessage(code) {
+  if (code === 'no_speech') return "I didn't catch that. Hold the button and try again."
+  if (code === 'rate') return "You've reached the limit for now. Try again later."
+  if (code === 'not_ready') return TEXT.notReady
+  return 'Something went wrong on my side. Please ask again.'
+}
+
+export function readStage(doc) {
+  const el = doc.querySelector('.pipeline-counter')
+  if (!el) return 1
+  const m = /^\s*(\d+)\s*\/\s*\d+/.exec(el.textContent)
+  if (!m) return 1
+  const k = parseInt(m[1], 10)
+  return k >= 1 ? k : 1
+}
+
+export function panelWidth(windowWidth) {
+  return Math.min(520, Math.max(360, Math.round(windowWidth * 0.28)))
+}
+
+export function pickMime(isSupported) {
+  for (const type of ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']) {
+    if (isSupported(type)) return type
+  }
+  return ''
+}
+
+export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeoutMs }) {
+  async function call(url, init) {
+    const ctl = new AbortController()
+    const timer = setTimeout(() => ctl.abort(), timeoutMs)
+    try {
+      const res = await fetch(url, { ...init, signal: ctl.signal })
+      if (res.status === 204) return { ok: true, data: null }
+      if (res.status >= 200 && res.status < 300) {
+        try {
+          return { ok: true, data: await res.json() }
+        } catch {
+          return { ok: false, error: 'failed' }
+        }
+      }
+      let error = 'failed'
+      try {
+        const body = await res.json()
+        if (body && typeof body.error === 'string' && body.error) error = body.error
+      } catch {
+        // no usable body
+      }
+      return { ok: false, error }
+    } catch {
+      return { ok: false, error: 'failed' }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  const getHeaders = { 'X-Ask-Invite': invite }
+  const postHeaders = (type) => ({ 'X-Ask-Invite': invite, 'X-Requested-With': 'ask-instructor', 'Content-Type': type })
+
+  return {
+    me() {
+      return call('/api/ask/me?module=' + encodeURIComponent(module), { headers: getHeaders, cache: 'no-store' })
+    },
+    log(params) {
+      const q = new URLSearchParams()
+      for (const [k, v] of Object.entries(params || {})) {
+        if (v !== undefined && v !== null && v !== '') q.append(k, v)
+      }
+      const qs = q.toString()
+      return call('/api/ask/log' + (qs ? '?' + qs : ''), { headers: getHeaders, cache: 'no-store' })
+    },
+    transcribe(blob) {
+      return call('/api/ask/transcribe?module=' + encodeURIComponent(module), {
+        method: 'POST',
+        headers: postHeaders(blob.type),
+        body: blob,
+      })
+    },
+    answer(payload) {
+      return call('/api/ask/answer', {
+        method: 'POST',
+        headers: postHeaders('application/json'),
+        body: JSON.stringify({ ...payload, module }),
+      })
+    },
+    feedback(id, rating) {
+      return call('/api/ask/feedback', {
+        method: 'POST',
+        headers: postHeaders('application/json'),
+        body: JSON.stringify({ id, rating }),
+      })
+    },
+  }
+}
+
+export function createHold({ start, stop, cancel, onState, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout }) {
+  let state = 'idle'
+  let startedAt = 0
+  let timer = null
+
+  function clear() {
+    if (timer !== null) {
+      clearTimer(timer)
+      timer = null
+    }
+  }
+
+  function press() {
+    if (state !== 'idle') return
+    start()
+    startedAt = now()
+    state = 'recording'
+    timer = setTimer(release, LIMITS.maxRecordMs)
+    onState('recording')
+  }
+
+  function release() {
+    if (state !== 'recording') return
+    clear()
+    const short = now() - startedAt < LIMITS.minHoldMs
+    state = 'idle'
+    if (short) {
+      cancel()
+      onState('short')
+    } else {
+      stop()
+    }
+    onState('idle')
+  }
+
+  function cancelHold() {
+    if (state !== 'recording') return
+    clear()
+    state = 'idle'
+    cancel()
+    onState('discarded')
+    onState('idle')
+  }
+
+  function setEnabled(enabled) {
+    if (enabled) {
+      if (state !== 'disabled') return
+      state = 'idle'
+      onState('idle')
+      return
+    }
+    if (state === 'disabled') return
+    if (state === 'recording') {
+      clear()
+      state = 'disabled'
+      cancel()
+    }
+    state = 'disabled'
+    onState('disabled')
+  }
+
+  return {
+    press,
+    release,
+    cancel: cancelHold,
+    setEnabled,
+    get state() { return state },
+  }
+}
+
+export function createChat() {
+  const turns = []
+  return {
+    add(turn) { turns.push(turn) },
+    history() {
+      return turns.slice(-LIMITS.historyTurns).map((t) => ({ question: t.question, answer: t.answer }))
+    },
+    turns,
+  }
+}
+
+const MIC_PATH = 'M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-3.1A7 7 0 0 0 19 11h-2z'
+
+const PANEL_CSS = `
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+.aq-pop{position:absolute;background:#101a30;border:1px solid #2b3c62;box-shadow:0 calc(1.5 * var(--u)) calc(4 * var(--u)) rgba(0,0,0,.55);display:flex;flex-direction:column;overflow:hidden;color:#c9d4e5;font-family:-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;text-align:left}
+.aq-ph{display:flex;align-items:center;gap:calc(.8 * var(--u));padding:calc(.9 * var(--u)) calc(1.2 * var(--u));border-bottom:1px solid #1f2c4a}
+.aq-ph b{font-size:calc(1.25 * var(--u));color:#e8eefb}
+.aq-tag{font-size:calc(.78 * var(--u));color:#8fa0bd;display:block;margin-top:calc(.15 * var(--u))}
+.aq-x{margin-left:auto;font-size:calc(1.5 * var(--u));color:#8fa0bd}
+.aq-vid{background:#000 url(/ask-instructor/greeting.jpg) center/cover;border-radius:calc(.9 * var(--u));aspect-ratio:1/1;position:relative;border:1px solid #2b3c62}
+.aq-say{font-size:calc(.9 * var(--u));line-height:1.5;color:#aebbd0;margin-top:calc(.7 * var(--u))}
+.aq-greet{overflow:hidden;max-height:calc(30 * var(--u));padding:calc(1 * var(--u)) calc(1.2 * var(--u));border-bottom:1px solid #1f2c4a;transition:max-height .6s ease,padding .6s ease,opacity .5s ease}
+.aq-greet.tucked{max-height:0;padding-top:0;padding-bottom:0;opacity:0;border-bottom-color:transparent}
+.aq-chat{flex:1;display:flex;flex-direction:column;gap:calc(.8 * var(--u));padding:calc(1.1 * var(--u)) calc(1.2 * var(--u));overflow:hidden;min-height:0}
+.aq-chat.live{overflow-y:auto;scrollbar-width:thin}
+.aq-empty{margin:auto;text-align:center;font-size:calc(.9 * var(--u));line-height:1.6;color:#62718d;max-width:80%}
+.aq-me{align-self:flex-end;max-width:84%;background:#2f6fe4;color:#fff;border-radius:calc(1 * var(--u)) calc(1 * var(--u)) calc(.25 * var(--u)) calc(1 * var(--u));padding:calc(.65 * var(--u)) calc(.95 * var(--u));font-size:calc(1.05 * var(--u));line-height:1.45}
+.aq-me small{display:block;font-size:calc(.7 * var(--u));opacity:.8;margin-bottom:calc(.15 * var(--u))}
+.aq-ai{align-self:flex-start;max-width:92%;background:#16233f;border:1px solid #263657;color:#dbe4f3;border-radius:calc(1 * var(--u)) calc(1 * var(--u)) calc(1 * var(--u)) calc(.25 * var(--u));padding:calc(.7 * var(--u)) calc(.95 * var(--u));font-size:calc(1.05 * var(--u));line-height:1.5}
+.aq-sys{align-self:center;max-width:92%;text-align:center;font-size:calc(.9 * var(--u));line-height:1.5;color:#f2c38b;background:#2a2010;border:1px solid #5a4420;border-radius:calc(.7 * var(--u));padding:calc(.6 * var(--u)) calc(.9 * var(--u))}
+.aq-chips{display:flex;flex-wrap:wrap;gap:calc(.4 * var(--u));margin-top:calc(.55 * var(--u))}
+.aq-chip{font-size:calc(.75 * var(--u));color:#9cc0ff;border:1px solid #2f4677;border-radius:calc(2 * var(--u));padding:calc(.2 * var(--u)) calc(.7 * var(--u));background:#0f1a31}
+.aq-in{display:flex;align-items:center;gap:calc(.7 * var(--u));padding:calc(.9 * var(--u)) calc(1.2 * var(--u));border-top:1px solid #1f2c4a}
+.aq-mic{width:calc(3.2 * var(--u));height:calc(3.2 * var(--u));border-radius:50%;background:#3b82f6;display:flex;align-items:center;justify-content:center;flex:none;position:relative}
+.aq-mic svg{width:calc(1.5 * var(--u));height:calc(1.5 * var(--u));fill:#fff;pointer-events:none}
+button.aq-mic{border:0;padding:0;margin:0;cursor:pointer;touch-action:none;-webkit-user-select:none;user-select:none;font:inherit}
+button.aq-mic:focus-visible{outline:calc(.2 * var(--u)) solid #9cc0ff;outline-offset:calc(.3 * var(--u))}
+.aq-mic.rec{background:#e5484d}
+.aq-mic.rec::before{content:"";position:absolute;inset:calc(-.45 * var(--u));border-radius:50%;border:calc(.2 * var(--u)) solid #e5484d;animation:aqpulse 1.1s ease-out infinite}
+@keyframes aqpulse{from{transform:scale(.85);opacity:.9}to{transform:scale(1.35);opacity:0}}
+.aq-mic.off{background:#2a3655;cursor:default}
+.aq-mic.off svg{fill:#7f8ea8}
+.aq-txt{flex:1;min-width:0;border:1px solid #2b3c62;background:#0c1528;border-radius:calc(.6 * var(--u));padding:calc(.7 * var(--u)) calc(.9 * var(--u));font-size:calc(.9 * var(--u));color:#7f8ea8}
+.aq-txt.rec{display:flex;align-items:center;gap:calc(.6 * var(--u));color:#ffc9cb;border-color:#7a2a2e;background:#1d1116}
+.aq-txt.hint{color:#c9d4e5}
+.aq-dot{width:calc(.7 * var(--u));height:calc(.7 * var(--u));border-radius:50%;background:#e5484d;flex:none}
+.aq-bars{display:flex;align-items:center;gap:calc(.2 * var(--u));height:calc(1.3 * var(--u));margin-left:auto}
+.aq-bars i{width:calc(.22 * var(--u));height:30%;background:#ff8f93;border-radius:calc(1 * var(--u));animation:aqbar .6s ease-in-out infinite alternate}
+.aq-bars i:nth-child(2){animation-delay:.12s}.aq-bars i:nth-child(3){animation-delay:.3s}.aq-bars i:nth-child(4){animation-delay:.05s}.aq-bars i:nth-child(5){animation-delay:.22s}
+@keyframes aqbar{from{height:20%}to{height:100%}}
+.aq-dots{display:inline-flex;gap:calc(.3 * var(--u));align-items:center;height:calc(1.2 * var(--u))}
+.aq-dots i{width:calc(.45 * var(--u));height:calc(.45 * var(--u));border-radius:50%;background:currentColor;opacity:.35;animation:aqdot 1s infinite}
+.aq-dots i:nth-child(2){animation-delay:.15s}.aq-dots i:nth-child(3){animation-delay:.3s}
+@keyframes aqdot{0%,60%,100%{opacity:.3}30%{opacity:1}}
+.aq-av{width:calc(3.2 * var(--u));height:calc(3.2 * var(--u));border-radius:50%;background:#000 url(/ask-instructor/greeting.jpg) center/cover;border:1px solid #2b3c62;flex:none;cursor:pointer}
+.aq-av.gone{display:none}
+button.aq-av{padding:0}
+.aq-pop{position:fixed;right:0;bottom:0;z-index:99998;border-width:0 0 0 1px}
+.aq-open{position:fixed;right:16px;bottom:12px;z-index:99998;background:#3b82f6;color:#fff;font:600 14px -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;padding:10px 16px;border:0;border-radius:999px;cursor:pointer}
+button.aq-x{background:none;border:0;padding:0;cursor:pointer;font-family:inherit;line-height:1}
+.aq-greet{transition:max-height .6s ease,padding .6s ease,opacity .5s ease,visibility 0s}
+.aq-greet.tucked{visibility:hidden;transition:max-height .6s ease,padding .6s ease,opacity .5s ease,visibility 0s .6s}
+.aq-vidwrap{position:relative;width:62%;margin:0 auto}
+.aq-vid{display:block;width:100%;object-fit:cover}
+.aq-playbtn{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:calc(3.2 * var(--u));height:calc(3.2 * var(--u));border-radius:50%;border:0;background:rgba(0,0,0,.6);color:#fff;font-size:calc(1.4 * var(--u));cursor:pointer;padding:0}
+.aq-say{padding:0}
+input.aq-txt{font-family:inherit;outline:none;color:#c9d4e5}
+input.aq-txt::placeholder{color:#7f8ea8}
+input.aq-txt:focus{border-color:#4a68a8}
+input.aq-txt:disabled{opacity:.6}
+button.aq-chip{font-family:inherit;cursor:pointer}
+.aq-thumbs{display:flex;gap:calc(.4 * var(--u));margin-top:calc(.55 * var(--u))}
+.aq-thumb{background:none;border:1px solid #2f4677;border-radius:calc(2 * var(--u));color:#9cc0ff;cursor:pointer;font-size:calc(.9 * var(--u));padding:calc(.15 * var(--u)) calc(.6 * var(--u))}
+.aq-thumb[aria-pressed="true"]{background:#2f6fe4;color:#fff}
+`
+
+const PANEL_HTML = `
+<button type="button" class="aq-open" data-ask="open"></button>
+<aside class="aq-pop" data-ask="panel" hidden>
+  <div class="aq-ph">
+    <button type="button" class="aq-av gone" data-ask="avatar" aria-label="Replay the greeting"></button>
+    <div><b data-ask="title"></b><span class="aq-tag" data-ask="sub"></span></div>
+    <button type="button" class="aq-x" data-ask="close" aria-label="Close">×</button>
+  </div>
+  <div class="aq-greet" data-ask="greeting">
+    <div class="aq-vidwrap">
+      <video class="aq-vid" data-ask="clip" src="/ask-instructor/greeting.mp4" poster="/ask-instructor/greeting.jpg" playsinline preload="auto"></video>
+      <button type="button" class="aq-playbtn" data-ask="greeting-play" aria-label="Play the greeting" hidden>▶</button>
+    </div>
+    <div class="aq-say" data-ask="greeting-text"></div>
+  </div>
+  <div class="aq-chat live" data-ask="chat"><div class="aq-empty" data-ask="intro"></div></div>
+  <div class="aq-in">
+    <button type="button" class="aq-mic" data-ask="mic" aria-label="Hold to talk"><svg viewBox="0 0 24 24"><path d="${MIC_PATH}"/></svg></button>
+    <input type="text" class="aq-txt" data-ask="text" maxlength="500" aria-label="Type your question">
+    <span class="aq-txt" data-ask="status" hidden></span>
+  </div>
+</aside>
+`
+
+export function mount(doc, win, boot) {
+  let me = boot.me
+  const api = createApi({ fetch: win.fetch.bind(win), invite: boot.invite, module: boot.module })
+  const chat = createChat()
+
+  const host = doc.createElement('div')
+  host.id = 'llm-ask-host'
+  doc.body.appendChild(host)
+  const root = host.attachShadow({ mode: 'open' })
+  root.innerHTML = '<style>' + PANEL_CSS + '</style>' + PANEL_HTML
+  const $ = (name) => root.querySelector('[data-ask="' + name + '"]')
+
+  const openBtn = $('open')
+  const panel = $('panel')
+  const avatar = $('avatar')
+  const closeBtn = $('close')
+  const greeting = $('greeting')
+  const clip = $('clip')
+  const clipWrap = clip.parentNode
+  const playBtn = $('greeting-play')
+  const chatEl = $('chat')
+  const mic = $('mic')
+  const input = $('text')
+  const status = $('status')
+
+  openBtn.textContent = TEXT.open
+  $('title').textContent = TEXT.title
+  $('sub').textContent = TEXT.sub(me.label)
+  $('greeting-text').textContent = '"' + TEXT.greeting + '"'
+  input.placeholder = TEXT.placeholder
+
+  let ready = me.ready === true
+  let busy = false
+  let micBlocked = false
+  let isOpen = false
+  let firstOpenDone = false
+  let prevMargin = ''
+  let clipFailed = false
+  let fallbackTimer = null
+  let recheckTimer = null
+  let hintTimer = null
+  let tickTimer = null
+  let statusKind = null
+  let listenSpan = null
+  let recStartedAt = 0
+  let session = null
+
+  // ---- layout, open, close ----
+
+  function layout() {
+    const w = panelWidth(win.innerWidth)
+    const bar = doc.getElementById('llm-flow-bar')
+    const top = bar ? Math.max(0, Math.round(bar.getBoundingClientRect().bottom)) : 0
+    panel.style.top = top + 'px'
+    panel.style.width = w + 'px'
+    panel.style.setProperty('--u', w / 28 + 'px')
+    doc.body.style.marginRight = w + 'px'
+  }
+
+  function stopTracks(stream) {
+    if (stream) for (const t of stream.getTracks()) t.stop()
+  }
+
+  // ---- intro, messages ----
+
+  function setIntro() {
+    const el = $('intro')
+    if (el) el.textContent = ready ? TEXT.intro(me.label) : TEXT.notReady
+  }
+  setIntro()
+
+  function scrollDown() {
+    chatEl.scrollTop = chatEl.scrollHeight
+  }
+
+  function dotsEl() {
+    const d = doc.createElement('span')
+    d.className = 'aq-dots'
+    for (let i = 0; i < 3; i++) d.appendChild(doc.createElement('i'))
+    return d
+  }
+
+  function addMsg(role) {
+    const intro = $('intro')
+    if (intro) intro.remove()
+    const el = doc.createElement('div')
+    el.className = role === 'learner' ? 'aq-me' : role === 'assistant' ? 'aq-ai' : 'aq-sys'
+    el.setAttribute('data-ask', 'msg')
+    el.setAttribute('data-role', role)
+    chatEl.appendChild(el)
+    scrollDown()
+    return el
+  }
+
+  function fillLearner(el, text, tag) {
+    el.replaceChildren()
+    const small = doc.createElement('small')
+    small.setAttribute('data-ask', 'tag')
+    small.textContent = tag
+    el.appendChild(small)
+    el.appendChild(doc.createTextNode(text))
+  }
+
+  function addAssistantText(text) {
+    addMsg('assistant').textContent = text
+    scrollDown()
+  }
+
+  // ---- status line ----
+
+  function setStatus(kind, text) {
+    win.clearTimeout(hintTimer)
+    statusKind = kind
+    if (!kind) {
+      status.hidden = true
+      input.hidden = false
+      return
+    }
+    status.className = 'aq-txt ' + (kind === 'rec' ? 'rec' : 'hint')
+    status.replaceChildren()
+    if (kind === 'rec') {
+      const dot = doc.createElement('span')
+      dot.className = 'aq-dot'
+      listenSpan = doc.createElement('span')
+      const bars = doc.createElement('span')
+      bars.className = 'aq-bars'
+      for (let i = 0; i < 5; i++) bars.appendChild(doc.createElement('i'))
+      status.append(dot, listenSpan, bars)
+      listenSpan.textContent = TEXT.listening(0)
+    } else {
+      status.textContent = text
+    }
+    status.hidden = false
+    input.hidden = true
+  }
+
+  function flash(text) {
+    setStatus('hint', text)
+    hintTimer = win.setTimeout(() => {
+      if (statusKind === 'hint') setStatus(null)
+    }, LIMITS.hintMs)
+  }
+
+  function startTicker() {
+    stopTicker()
+    recStartedAt = Date.now()
+    tickTimer = win.setInterval(() => {
+      if (listenSpan) listenSpan.textContent = TEXT.listening(Math.floor((Date.now() - recStartedAt) / 1000))
+    }, 200)
+  }
+
+  function stopTicker() {
+    if (tickTimer !== null) {
+      win.clearInterval(tickTimer)
+      tickTimer = null
+    }
+  }
+
+  // ---- greeting ----
+
+  function fold() {
+    win.clearTimeout(fallbackTimer)
+    greeting.classList.add('tucked')
+    avatar.classList.remove('gone')
+    playBtn.hidden = true
+  }
+
+  function foldGreeting() {
+    clip.pause()
+    fold()
+  }
+
+  function startFallback() {
+    win.clearTimeout(fallbackTimer)
+    fallbackTimer = win.setTimeout(fold, LIMITS.greetingFallbackMs)
+  }
+
+  function playClip() {
+    const p = clip.play()
+    if (p && typeof p.catch === 'function') {
+      p.catch((e) => {
+        if (e && e.name === 'NotAllowedError' && !clipFailed) playBtn.hidden = false
+      })
+    }
+  }
+
+  clip.addEventListener('ended', fold)
+  clip.addEventListener('playing', () => { playBtn.hidden = true })
+  clip.addEventListener('error', () => {
+    clipFailed = true
+    clipWrap.hidden = true
+    playBtn.hidden = true
+    if (firstOpenDone) startFallback()
+  })
+  playBtn.addEventListener('click', () => {
+    playBtn.hidden = true
+    playClip()
+  })
+  avatar.addEventListener('click', () => {
+    greeting.classList.remove('tucked')
+    avatar.classList.add('gone')
+    if (clipFailed) {
+      startFallback()
+      return
+    }
+    clip.currentTime = 0
+    playClip()
+  })
+
+  // ---- microphone ----
+
+  function applyMicRefused() {
+    if (micBlocked) return
+    micBlocked = true
+    win.clearTimeout(hintTimer)
+    if (statusKind === 'hint') setStatus(null)
+    addMsg('note').textContent = TEXT.micBlocked
+    input.placeholder = TEXT.typeOnly
+    syncControls()
+  }
+
+  function probeMic() {
+    let p
+    try {
+      p = win.navigator.mediaDevices.getUserMedia({ audio: true })
+    } catch {
+      applyMicRefused()
+      return
+    }
+    Promise.resolve(p).then(stopTracks, applyMicRefused)
+  }
+
+  function recStart() {
+    const s = { stream: null, recorder: null, chunks: [], failed: false }
+    session = s
+    s.pending = (async () => {
+      const stream = await win.navigator.mediaDevices.getUserMedia({ audio: true })
+      s.stream = stream
+      try {
+        const mimeType = pickMime((t) => win.MediaRecorder.isTypeSupported(t))
+        const opts = { audioBitsPerSecond: 64000 }
+        if (mimeType) opts.mimeType = mimeType
+        const rec = new win.MediaRecorder(stream, opts)
+        rec.ondataavailable = (e) => {
+          if (e.data && e.data.size) s.chunks.push(e.data)
+        }
+        s.recorder = rec
+        rec.start()
+      } catch (err) {
+        stopTracks(stream)
+        throw err
+      }
+    })()
+    s.pending.catch(() => {
+      s.failed = true
+      if (session === s) hold.cancel()
+      applyMicRefused()
+    })
+  }
+
+  async function recFinish(s, send) {
+    try {
+      await s.pending
+    } catch {
+      if (send) setBusy(false)
+      return
+    }
+    const rec = s.recorder
+    const stopped = new Promise((resolve) => {
+      rec.onstop = resolve
+    })
+    const active = rec.state !== 'inactive'
+    if (active) rec.stop()
+    stopTracks(s.stream)
+    if (!send) return
+    if (active) await stopped
+    askSpoken(new Blob(s.chunks, { type: rec.mimeType }))
+  }
+
+  const hold = createHold({
+    start: recStart,
+    stop: () => {
+      const s = session
+      session = null
+      setBusy(true)
+      recFinish(s, true)
+    },
+    cancel: () => {
+      const s = session
+      session = null
+      if (s) recFinish(s, false)
+    },
+    onState: (state) => {
+      if (state === 'recording') {
+        foldGreeting()
+        mic.classList.add('rec')
+        setStatus('rec')
+        startTicker()
+      } else if (state === 'short') {
+        flash(TEXT.shortPress)
+      } else if (state === 'discarded') {
+        flash(TEXT.discarded)
+      } else {
+        // 'idle' or 'disabled'
+        mic.classList.remove('rec')
+        stopTicker()
+        if (statusKind === 'rec') setStatus(null)
+      }
+    },
+  })
+
+  // ---- controls ----
+
+  function syncControls() {
+    const canTalk = ready && !busy && !micBlocked
+    mic.disabled = !canTalk
+    mic.classList.toggle('off', !canTalk)
+    input.disabled = !(ready && !busy)
+    hold.setEnabled(canTalk)
+  }
+
+  function setBusy(on) {
+    busy = on
+    if (on) setStatus('answering', TEXT.answering)
+    else if (statusKind === 'answering') setStatus(null)
+    syncControls()
+  }
+  syncControls()
+
+  mic.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return
+    e.preventDefault()
+    try {
+      mic.setPointerCapture(e.pointerId)
+    } catch {
+      // capture is optional
+    }
+    mic.focus()
+    hold.press()
+  })
+  mic.addEventListener('pointerup', () => hold.release())
+  mic.addEventListener('pointercancel', () => hold.cancel())
+  mic.addEventListener('lostpointercapture', () => hold.release())
+  mic.addEventListener('blur', () => hold.cancel())
+  win.addEventListener('blur', () => hold.cancel())
+  doc.addEventListener('visibilitychange', () => {
+    if (doc.visibilityState === 'hidden') hold.cancel()
+  })
+  mic.addEventListener('contextmenu', (e) => e.preventDefault())
+  mic.addEventListener('keydown', (e) => {
+    if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
+      e.preventDefault()
+      hold.press()
+    }
+  })
+  mic.addEventListener('keyup', (e) => {
+    if (e.key === ' ' || e.key === 'Enter') {
+      e.preventDefault()
+      hold.release()
+    }
+  })
+
+  // ---- questions ----
+
+  function readLearner() {
+    try {
+      return win.localStorage.getItem('llm_user_id') || ''
+    } catch {
+      return ''
+    }
+  }
+
+  async function askSpoken(blob) {
+    const bubble = addMsg('learner')
+    bubble.appendChild(dotsEl())
+    let r = await api.transcribe(blob)
+    if (r.ok && !(typeof r.data?.text === 'string' && r.data.text)) r = { ok: false, error: 'failed' }
+    if (!r.ok) {
+      bubble.remove()
+      addAssistantText(errorMessage(r.error))
+      setBusy(false)
+      return
+    }
+    fillLearner(bubble, r.data.text, 'spoken')
+    scrollDown()
+    ask(r.data.text, 'spoken', r.data.tid)
+  }
+
+  function askTyped(question) {
+    foldGreeting()
+    setBusy(true)
+    fillLearner(addMsg('learner'), question, 'typed')
+    ask(question, 'typed')
+  }
+
+  async function ask(question, source, tid) {
+    foldGreeting()
+    setBusy(true)
+    const ai = addMsg('assistant')
+    ai.appendChild(dotsEl())
+    let r = await api.answer({
+      question,
+      source,
+      slide_id: win.__LLM_SLIDE__?.id,
+      stage: readStage(doc),
+      learner: readLearner(),
+      history: chat.history(),
+      tid,
+    })
+    if (r.ok && typeof r.data?.answer !== 'string') r = { ok: false, error: 'failed' }
+    if (!r.ok) {
+      ai.textContent = errorMessage(r.error)
+      scrollDown()
+      setBusy(false)
+      return
+    }
+    const answer = r.data.answer
+    const words = answer.split(' ')
+    let n = 0
+    ai.textContent = ''
+    const reveal = win.setInterval(() => {
+      n += 1
+      ai.textContent = words.slice(0, n).join(' ')
+      scrollDown()
+      if (n < words.length) return
+      win.clearInterval(reveal)
+      if (r.data.in_scope !== false) addChips(ai, r.data.citations)
+      addThumbs(ai, r.data.id)
+      chat.add({ question, answer })
+      scrollDown()
+      setBusy(false)
+    }, LIMITS.wordDelayMs)
+  }
+
+  function addChips(ai, citations) {
+    if (!Array.isArray(citations) || citations.length === 0) return
+    const box = doc.createElement('div')
+    box.className = 'aq-chips'
+    const noAsk = Array.isArray(me.no_ask) ? me.no_ask : []
+    for (const c of citations) {
+      const blocked = noAsk.includes(c.slide_id)
+      const chip = doc.createElement(blocked ? 'span' : 'button')
+      if (!blocked) chip.type = 'button'
+      chip.className = 'aq-chip'
+      chip.setAttribute('data-ask', 'chip')
+      chip.setAttribute('data-slide', c.slide_id)
+      chip.textContent = TEXT.chip(c)
+      if (!blocked) {
+        chip.addEventListener('click', () => {
+          win.dispatchEvent(new win.CustomEvent('llm:goto-slide', { detail: { id: c.slide_id } }))
+        })
+      }
+      box.appendChild(chip)
+    }
+    ai.appendChild(box)
+  }
+
+  function addThumbs(ai, id) {
+    const box = doc.createElement('div')
+    box.className = 'aq-thumbs'
+    const up = doc.createElement('button')
+    const down = doc.createElement('button')
+    for (const [el, name, label, glyph, rating] of [
+      [up, 'up', 'Good answer', '👍', 'up'],
+      [down, 'down', 'Bad answer', '👎', 'down'],
+    ]) {
+      el.type = 'button'
+      el.className = 'aq-thumb'
+      el.setAttribute('data-ask', name)
+      el.setAttribute('aria-label', label)
+      el.setAttribute('aria-pressed', 'false')
+      el.textContent = glyph
+      el.addEventListener('click', () => {
+        api.feedback(id, rating)
+        up.setAttribute('aria-pressed', rating === 'up' ? 'true' : 'false')
+        down.setAttribute('aria-pressed', rating === 'down' ? 'true' : 'false')
+      })
+      box.appendChild(el)
+    }
+    ai.appendChild(box)
+  }
+
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return
+    const q = input.value.trim()
+    if (q.length < 1 || q.length > LIMITS.maxChars) return
+    e.preventDefault()
+    input.value = ''
+    askTyped(q)
+  })
+
+  // ---- not-ready recheck ----
+
+  function stopRecheck() {
+    if (recheckTimer !== null) {
+      win.clearInterval(recheckTimer)
+      recheckTimer = null
+    }
+  }
+
+  function startRecheck() {
+    stopRecheck()
+    if (ready) return
+    recheckTimer = win.setInterval(async () => {
+      const r = await api.me()
+      if (r.ok && r.data && r.data.ready === true) {
+        ready = true
+        stopRecheck()
+        setIntro()
+        syncControls()
+      }
+    }, LIMITS.recheckMs)
+  }
+
+  // ---- open / close ----
+
+  function open() {
+    if (isOpen) return
+    isOpen = true
+    prevMargin = doc.body.style.marginRight
+    panel.hidden = false
+    layout()
+    openBtn.hidden = true
+    if (!firstOpenDone) {
+      firstOpenDone = true
+      playClip()
+      probeMic()
+      if (clipFailed) startFallback()
+    }
+    mic.focus()
+    startRecheck()
+  }
+
+  function close(focusOpen) {
+    if (!isOpen) return
+    hold.cancel()
+    foldGreeting()
+    isOpen = false
+    stopRecheck()
+    doc.body.style.marginRight = prevMargin
+    panel.hidden = true
+    openBtn.hidden = false
+    if (focusOpen) openBtn.focus()
+  }
+
+  openBtn.addEventListener('click', open)
+  closeBtn.addEventListener('click', () => close(true))
+  win.addEventListener('resize', () => {
+    if (isOpen) layout()
+  })
+  doc.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !isOpen) return
+    if (hold.state === 'recording') hold.cancel()
+    else close(true)
+  })
+
+  // ---- slides where questions are off ----
+
+  function onSlide(id) {
+    const blocked = Array.isArray(me.no_ask) && me.no_ask.includes(id)
+    if (blocked) {
+      close(false)
+      openBtn.hidden = true
+    } else if (!isOpen) {
+      openBtn.hidden = false
+    }
+  }
+
+  win.addEventListener('llm:slide-change', (e) => onSlide(e.detail && e.detail.id))
+  if (win.__LLM_SLIDE__) onSlide(win.__LLM_SLIDE__.id)
+}
+
+if (typeof window !== 'undefined' && window.__LLM_ASK__ && !window.__LLM_ASK_MOUNTED__) { window.__LLM_ASK_MOUNTED__ = true; mount(document, window, window.__LLM_ASK__) }

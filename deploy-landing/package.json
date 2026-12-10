@@ -5,7 +5,8 @@
   "scripts": {
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:part4": "playwright test --config tests/part4/playwright.part4.config.js"
   },
   "devDependencies": {
     "@playwright/test": "^1.48.0",

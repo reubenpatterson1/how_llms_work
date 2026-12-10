@@ -17,3 +17,7 @@ architect/workspaces/
 # Architect runtime analytics + test results
 architect/analytics.db
 architect/test_results.json
+
+# Ask the instructor: private media, placed here only to be shipped
+deploy-landing/ask-instructor/greeting.mp4
+deploy-landing/ask-instructor/greeting.jpg

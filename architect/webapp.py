@@ -60,6 +60,8 @@ def inject_url_prefix():
     return {"pfx": URL_PREFIX}
 app.secret_key = os.environ.get("FLASK_SECRET", "arch-agent-dev-key-change-in-prod")
 socketio = SocketIO(app, cors_allowed_origins="*")
+from .ask_relay import bp as _ask_relay_bp
+app.register_blueprint(_ask_relay_bp)
 
 # ── Config persistence ──
 _CONFIG_PATH = os.path.join(os.path.dirname(__file__), ".provider_config.json")

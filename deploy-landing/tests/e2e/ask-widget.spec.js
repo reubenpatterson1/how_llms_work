@@ -1,0 +1,718 @@
+import { test, expect } from '@playwright/test'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { panelWidth } from '../../ask-instructor/widget.js'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const FIX = path.join(HERE, 'ask-fixtures')
+const WEBM = fs.readFileSync(path.join(FIX, 'greeting-test.webm'))
+const JPG = fs.readFileSync(path.join(FIX, 'greeting-test.jpg'))
+const URL = 'http://localhost:8765/tests/e2e/ask-fixtures/deck.html'
+
+const ME = { allowed: true, ready: true, widget: '/ask-instructor/widget.js?v=1', label: 'Module 4', no_ask: ['s18'] }
+const TRANSCRIBE = { text: 'Why two waves?', audio_seconds: 2, tid: 't1' }
+const ANSWER = {
+  id: 'a1',
+  in_scope: true,
+  answer: 'Because of dependencies.',
+  citations: [{ slide_id: 's2', number: 2, title: 'Two' }],
+}
+const GENERIC_ERROR = 'Something went wrong on my side. Please ask again.'
+
+test.use({
+  launchOptions: { args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream'] },
+  permissions: ['microphone'],
+})
+
+function json(body, status = 200) {
+  return { status, contentType: 'application/json', body: JSON.stringify(body) }
+}
+
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// Routes the API and the greeting files; every request to the relay is recorded.
+async function mockApi(page, o = {}) {
+  const rec = { me: [], transcribe: [], answer: [], feedback: [], api: [] }
+  page.on('request', (r) => {
+    if (r.url().includes('/api/ask')) rec.api.push(r.url())
+  })
+  await page.route('**/api/ask/me**', async (route) => {
+    rec.me.push(route.request())
+    if (o.me === 'hang') return
+    await route.fulfill(typeof o.me === 'function' ? o.me(rec.me.length) : json(o.me || ME))
+  })
+  await page.route('**/api/ask/transcribe**', async (route) => {
+    rec.transcribe.push(route.request())
+    await route.fulfill(typeof o.transcribe === 'function' ? o.transcribe(rec.transcribe.length) : json(o.transcribe || TRANSCRIBE))
+  })
+  await page.route('**/api/ask/answer', async (route) => {
+    rec.answer.push(route.request())
+    const n = rec.answer.length
+    if (o.answerDelay) await wait(o.answerDelay)
+    await route.fulfill(typeof o.answer === 'function' ? o.answer(n) : json(o.answer || ANSWER))
+  })
+  await page.route('**/api/ask/feedback', async (route) => {
+    rec.feedback.push(route.request())
+    await route.fulfill({ status: 204 })
+  })
+  await page.route('**/ask-instructor/greeting.mp4', (route) =>
+    o.noGreeting ? route.fulfill({ status: 404, body: '' }) : route.fulfill({ status: 200, contentType: 'video/webm', body: WEBM }))
+  await page.route('**/ask-instructor/greeting.jpg', (route) =>
+    o.noGreeting ? route.fulfill({ status: 404, body: '' }) : route.fulfill({ status: 200, contentType: 'image/jpeg', body: JPG }))
+  return rec
+}
+
+// Stores the invite and records every stream the page opens.
+async function invite(page) {
+  await page.addInitScript(() => {
+    localStorage.llm_ask_invite = 'CODE'
+    window.__streams = []
+    const md = navigator.mediaDevices
+    const orig = md.getUserMedia.bind(md)
+    md.getUserMedia = async (c) => {
+      const s = await orig(c)
+      window.__streams.push(s)
+      return s
+    }
+  })
+}
+
+function errors(page) {
+  const list = []
+  page.on('pageerror', (e) => list.push('pageerror: ' + e.message))
+  page.on('console', (m) => {
+    if (m.type() === 'error') list.push('console: ' + m.text())
+  })
+  return list
+}
+
+const host = (page) => page.locator('#llm-ask-host')
+const ask = (page, name) => host(page).locator(`[data-ask="${name}"]`)
+
+async function openPanel(page) {
+  await ask(page, 'open').click()
+  await expect(ask(page, 'panel')).toBeVisible()
+}
+
+async function start(page, o) {
+  await invite(page)
+  const rec = await mockApi(page, o)
+  await page.goto(URL)
+  await expect(ask(page, 'open')).toBeVisible()
+  return rec
+}
+
+async function pressMic(page) {
+  const b = await ask(page, 'mic').boundingBox()
+  await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
+  await page.mouse.down()
+}
+
+async function holdMic(page, ms) {
+  await pressMic(page)
+  await page.waitForTimeout(ms)
+  await page.mouse.up()
+}
+
+async function typeQuestion(page, q) {
+  await ask(page, 'text').fill(q)
+  await ask(page, 'text').press('Enter')
+}
+
+// An answer has finished appearing once its thumbs are there.
+async function waitAnswered(page, count = 1) {
+  await expect(ask(page, 'up')).toHaveCount(count)
+  await expect(ask(page, 'text')).toBeEnabled()
+}
+
+const allStreamsEnded = (page) =>
+  page.evaluate(() => window.__streams.length > 0 && window.__streams.every((s) => s.getTracks().every((t) => t.readyState === 'ended')))
+
+test('no invite: no request to /api/ask, no host element, nothing in errors', async ({ page }) => {
+  const errs = errors(page)
+  const rec = await mockApi(page)
+  await page.goto(URL)
+  await page.waitForTimeout(500)
+  expect(rec.api).toEqual([])
+  await expect(host(page)).toHaveCount(0)
+  expect(errs).toEqual([])
+})
+
+test('removed invite or box down (me answers allowed:false): no host element, nothing in errors', async ({ page }) => {
+  const errs = errors(page)
+  await invite(page)
+  const rec = await mockApi(page)
+  await page.goto(URL + '?ask=off')
+  await page.waitForTimeout(500)
+  expect(rec.api).toEqual([])
+  await expect(host(page)).toHaveCount(0)
+
+  await page.unrouteAll({ behavior: 'ignoreErrors' })
+  const rec2 = await mockApi(page, { me: { allowed: false } })
+  await page.goto(URL)
+  await expect.poll(() => rec2.me.length).toBe(1)
+  await page.waitForTimeout(500)
+  await expect(host(page)).toHaveCount(0)
+  expect(errs).toEqual([])
+})
+
+test('me answers 500, or never answers: no host element, no pageerror, Next still changes the title', async ({ page }) => {
+  const errs = errors(page)
+  await invite(page)
+  await mockApi(page, { me: () => json({}, 500) })
+  await page.goto(URL)
+  await page.waitForTimeout(500)
+  await expect(host(page)).toHaveCount(0)
+  await page.click('#next')
+  await expect(page.locator('#t')).toHaveText('Two')
+
+  await page.unrouteAll({ behavior: 'ignoreErrors' })
+  await mockApi(page, { me: 'hang' })
+  await page.goto(URL)
+  await page.waitForTimeout(3500)
+  await expect(host(page)).toHaveCount(0)
+  await page.click('#next')
+  await expect(page.locator('#t')).toHaveText('Two')
+  expect(errs.filter((e) => e.startsWith('pageerror'))).toEqual([])
+})
+
+test('invite: button appears; opening narrows the deck and closing restores it', async ({ page }) => {
+  await start(page)
+  const w = panelWidth(page.viewportSize().width)
+  await ask(page, 'open').click()
+  await expect(ask(page, 'panel')).toBeVisible()
+  await expect(ask(page, 'open')).toBeHidden()
+  expect(await page.evaluate(() => document.body.style.marginRight)).toBe(w + 'px')
+  expect((await ask(page, 'panel').boundingBox()).width).toBe(w)
+  await ask(page, 'close').click()
+  await expect(ask(page, 'panel')).toBeHidden()
+  await expect(ask(page, 'open')).toBeVisible()
+  expect(await page.evaluate(() => document.body.style.marginRight)).toBe('')
+})
+
+test('header, intro and placeholder texts are exact', async ({ page }) => {
+  await start(page)
+  await openPanel(page)
+  await expect(ask(page, 'title')).toHaveText('Ask the instructor')
+  await expect(ask(page, 'sub')).toHaveText('AI assistant · answers come from the Module 4 slides')
+  await expect(ask(page, 'intro')).toHaveText('Ask about anything in Module 4. Questions and answers are saved for the instructor to review. Recordings are not kept.')
+  await expect(ask(page, 'text')).toHaveAttribute('placeholder', 'Hold the mic and speak, or type here')
+})
+
+test('greeting plays on first open, folds into the header when it ends, and is skipped on reopen', async ({ page }) => {
+  await start(page)
+  await ask(page, 'open').click()
+  await expect(ask(page, 'clip')).toBeVisible()
+  await expect(ask(page, 'greeting')).toBeHidden({ timeout: 6000 })
+  await expect(ask(page, 'avatar')).toBeVisible()
+  await ask(page, 'close').click()
+  await ask(page, 'open').click()
+  await expect(ask(page, 'panel')).toBeVisible()
+  await expect(ask(page, 'greeting')).toBeHidden()
+  await expect(ask(page, 'avatar')).toBeVisible()
+})
+
+test('avatar replays the greeting', async ({ page }) => {
+  await start(page)
+  await openPanel(page)
+  await expect(ask(page, 'avatar')).toBeVisible({ timeout: 6000 })
+  await ask(page, 'avatar').click()
+  await expect(ask(page, 'greeting')).toBeVisible()
+  await expect.poll(() => ask(page, 'clip').evaluate((v) => v.paused)).toBe(false)
+})
+
+test('autoplay refused: play button over the still; clicking it plays', async ({ page }) => {
+  await page.addInitScript(() => {
+    const orig = HTMLMediaElement.prototype.play
+    let refused = false
+    HTMLMediaElement.prototype.play = function (...args) {
+      if (!refused) {
+        refused = true
+        return Promise.reject(new DOMException('blocked', 'NotAllowedError'))
+      }
+      return orig.apply(this, args)
+    }
+  })
+  await start(page)
+  await openPanel(page)
+  await expect(ask(page, 'greeting-play')).toBeVisible()
+  await ask(page, 'greeting-play').click()
+  await expect(ask(page, 'greeting-play')).toBeHidden()
+  await expect.poll(() => ask(page, 'clip').evaluate((v) => !v.paused)).toBe(true)
+})
+
+test('missing greeting clip: sentence shown, then avatar; no pageerror', async ({ page }) => {
+  const errs = errors(page)
+  await start(page, { noGreeting: true })
+  await openPanel(page)
+  await expect(ask(page, 'greeting-text')).toBeVisible()
+  await expect(ask(page, 'avatar')).toBeVisible({ timeout: 9000 })
+  expect(errs.filter((e) => e.startsWith('pageerror'))).toEqual([])
+})
+
+test('typed question: learner bubble tagged typed, answer, chip, thumbs', async ({ page }) => {
+  const rec = await start(page)
+  await openPanel(page)
+  await typeQuestion(page, 'How many waves?')
+  const bubble = host(page).locator('[data-ask="msg"][data-role="learner"]')
+  await expect(bubble).toContainText('How many waves?')
+  await expect(bubble.locator('[data-ask="tag"]')).toHaveText('typed')
+  await expect(host(page).locator('[data-ask="msg"][data-role="assistant"]')).toContainText('Because of dependencies.')
+  await expect(ask(page, 'chip')).toHaveText('Slide 2 · Two')
+  await expect(ask(page, 'up')).toBeVisible()
+  await expect(ask(page, 'down')).toBeVisible()
+  expect(rec.answer[0].postDataJSON()).toEqual({
+    module: 'part4',
+    question: 'How many waves?',
+    source: 'typed',
+    slide_id: 's1',
+    stage: 2,
+    learner: 'u_test',
+    history: [],
+  })
+})
+
+test('chip moves the deck and keeps the panel open', async ({ page }) => {
+  await start(page)
+  await openPanel(page)
+  await typeQuestion(page, 'Where?')
+  await waitAnswered(page)
+  await ask(page, 'chip').click()
+  await expect(page.locator('#t')).toHaveText('Two')
+  await expect(ask(page, 'panel')).toBeVisible()
+})
+
+test('a chip for a slide in no_ask is a label and does nothing', async ({ page }) => {
+  await start(page, { answer: { ...ANSWER, citations: [{ slide_id: 's18', number: 3, title: 'Assessment' }] } })
+  await openPanel(page)
+  await typeQuestion(page, 'Where?')
+  await waitAnswered(page)
+  expect(await ask(page, 'chip').evaluate((el) => el.tagName)).toBe('SPAN')
+  await ask(page, 'chip').click()
+  await page.waitForTimeout(300)
+  await expect(page.locator('#t')).toHaveText('One')
+})
+
+test('thumb sends feedback and stays pressed', async ({ page }) => {
+  const rec = await start(page)
+  await openPanel(page)
+  await typeQuestion(page, 'Why?')
+  await waitAnswered(page)
+  await ask(page, 'up').click()
+  await expect.poll(() => rec.feedback.length).toBe(1)
+  expect(rec.feedback[0].postDataJSON()).toEqual({ id: 'a1', rating: 'up' })
+  await expect(ask(page, 'up')).toHaveAttribute('aria-pressed', 'true')
+  await ask(page, 'down').click()
+  await expect.poll(() => rec.feedback.length).toBe(2)
+  expect(rec.feedback[1].postDataJSON()).toEqual({ id: 'a1', rating: 'down' })
+  await expect(ask(page, 'down')).toHaveAttribute('aria-pressed', 'true')
+  await expect(ask(page, 'up')).toHaveAttribute('aria-pressed', 'false')
+})
+
+test('hold 700 ms: Listening shows, transcribe then answer are called, bubble tagged spoken', async ({ page }) => {
+  const rec = await start(page)
+  await openPanel(page)
+  await pressMic(page)
+  await expect(ask(page, 'status')).toContainText('Listening')
+  await page.waitForTimeout(700)
+  await page.mouse.up()
+  await expect.poll(() => rec.transcribe.length).toBe(1)
+  expect(rec.transcribe[0].headers()['content-type']).toMatch(/^audio\/webm/)
+  expect(rec.transcribe[0].postDataBuffer().length).toBeGreaterThan(0)
+  await expect.poll(() => rec.answer.length).toBe(1)
+  const body = rec.answer[0].postDataJSON()
+  expect(body.source).toBe('spoken')
+  expect(body.tid).toBe('t1')
+  expect(body.question).toBe('Why two waves?')
+  const bubble = host(page).locator('[data-ask="msg"][data-role="learner"]')
+  await expect(bubble).toContainText('Why two waves?')
+  await expect(bubble.locator('[data-ask="tag"]')).toHaveText('spoken')
+})
+
+test('tap under 400 ms: status shows the short-press text and nothing is sent', async ({ page }) => {
+  const rec = await start(page)
+  await openPanel(page)
+  await holdMic(page, 100)
+  await expect(ask(page, 'status')).toHaveText('Keep the button down while you speak.')
+  await page.waitForTimeout(500)
+  expect(rec.transcribe.length).toBe(0)
+  expect(rec.answer.length).toBe(0)
+})
+
+test('Esc while holding discards; nothing is sent; panel stays open; status shows the discard text', async ({ page }) => {
+  const rec = await start(page)
+  await openPanel(page)
+  await pressMic(page)
+  await expect(ask(page, 'status')).toContainText('Listening')
+  await page.waitForTimeout(600)
+  await page.keyboard.press('Escape')
+  await expect(ask(page, 'status')).toHaveText('Thrown away. Nothing was sent.')
+  await expect(ask(page, 'panel')).toBeVisible()
+  await page.mouse.up()
+  await page.waitForTimeout(500)
+  expect(rec.transcribe.length).toBe(0)
+  expect(rec.answer.length).toBe(0)
+  await expect(ask(page, 'panel')).toBeVisible()
+})
+
+test('leaving the page while holding discards the recording', async ({ page }) => {
+  const rec = await start(page)
+  await openPanel(page)
+  await ask(page, 'mic').focus()
+  await page.keyboard.down('Space')
+  await expect(ask(page, 'status')).toContainText('Listening')
+  await page.waitForTimeout(600)
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+  await page.keyboard.up('Space')
+  await expect(ask(page, 'status')).toHaveText('Thrown away. Nothing was sent.')
+  await page.waitForTimeout(500)
+  expect(rec.transcribe.length).toBe(0)
+  expect(await allStreamsEnded(page)).toBe(true)
+})
+
+test('Esc when not recording closes the panel', async ({ page }) => {
+  await start(page)
+  await openPanel(page)
+  await page.keyboard.press('Escape')
+  await expect(ask(page, 'panel')).toBeHidden()
+  await expect(ask(page, 'open')).toBeVisible()
+})
+
+test('holding Space on the focused mic records and sends', async ({ page }) => {
+  const rec = await start(page)
+  await openPanel(page)
+  await ask(page, 'mic').focus()
+  await page.keyboard.down('Space')
+  await expect(ask(page, 'status')).toContainText('Listening')
+  await page.waitForTimeout(700)
+  await page.keyboard.up('Space')
+  await expect.poll(() => rec.transcribe.length).toBe(1)
+  expect(rec.transcribe[0].postDataBuffer().length).toBeGreaterThan(0)
+  await expect.poll(() => rec.answer.length).toBe(1)
+  expect(rec.answer[0].postDataJSON().source).toBe('spoken')
+})
+
+test('pressing the mic stops and folds the greeting', async ({ page }) => {
+  await start(page)
+  await openPanel(page)
+  await expect(ask(page, 'greeting')).toBeVisible()
+  await pressMic(page)
+  await expect(ask(page, 'greeting')).toBeHidden()
+  await expect(ask(page, 'avatar')).toBeVisible()
+  expect(await ask(page, 'clip').evaluate((v) => v.paused)).toBe(true)
+  await page.mouse.up()
+})
+
+test('controls are disabled, with the Answering text, until the answer has finished appearing', async ({ page }) => {
+  const words = Array.from({ length: 40 }, (_, i) => 'word' + i).join(' ')
+  await start(page, { answer: { ...ANSWER, answer: words }, answerDelay: 300 })
+  await openPanel(page)
+  await typeQuestion(page, 'Long one?')
+  await expect(ask(page, 'mic')).toBeDisabled()
+  await expect(ask(page, 'text')).toBeDisabled()
+  await expect(ask(page, 'status')).toHaveText('Answering…')
+  await expect(host(page).locator('[data-ask="msg"][data-role="assistant"]')).toContainText('word0')
+  await expect(ask(page, 'up')).toHaveCount(0)
+  await expect(ask(page, 'mic')).toBeDisabled()
+  await expect(ask(page, 'text')).toBeDisabled()
+  await expect(ask(page, 'status')).toHaveText('Answering…')
+  await expect(ask(page, 'up')).toBeVisible({ timeout: 8000 })
+  await expect(ask(page, 'mic')).toBeEnabled()
+  await expect(ask(page, 'text')).toBeEnabled()
+  await expect(ask(page, 'status')).toBeHidden()
+})
+
+test('follow-up carries the previous turn in history', async ({ page }) => {
+  const rec = await start(page)
+  await openPanel(page)
+  await typeQuestion(page, 'first')
+  await waitAnswered(page, 1)
+  await typeQuestion(page, 'second')
+  await waitAnswered(page, 2)
+  expect(rec.answer[1].postDataJSON().history).toEqual([{ question: 'first', answer: 'Because of dependencies.' }])
+})
+
+test('each error code shows its message and re-enables the controls', async ({ page }) => {
+  const codes = ['rate', 'failed', 'busy']
+  const messages = { rate: "You've reached the limit for now. Try again later.", failed: GENERIC_ERROR, busy: GENERIC_ERROR }
+  await start(page, {
+    transcribe: () => json({ error: 'no_speech' }, 422),
+    answer: (n) => json({ error: codes[n - 1] }, 500),
+  })
+  await openPanel(page)
+  const assistant = host(page).locator('[data-ask="msg"][data-role="assistant"]')
+
+  await holdMic(page, 700)
+  await expect(assistant).toHaveText("I didn't catch that. Hold the button and try again.")
+  await expect(host(page).locator('[data-ask="msg"][data-role="learner"]')).toHaveCount(0)
+  await expect(ask(page, 'mic')).toBeEnabled()
+  await expect(ask(page, 'text')).toBeEnabled()
+
+  for (let i = 0; i < codes.length; i++) {
+    await typeQuestion(page, 'q' + i)
+    await expect(assistant).toHaveCount(i + 2)
+    await expect(assistant.last()).toHaveText(messages[codes[i]])
+    await expect(ask(page, 'mic')).toBeEnabled()
+    await expect(ask(page, 'text')).toBeEnabled()
+  }
+})
+
+test('a malformed answer shows the failure text and re-enables the controls', async ({ page }) => {
+  await start(page, { answer: () => json({ id: 'a1', in_scope: true }) })
+  await openPanel(page)
+  await typeQuestion(page, 'q')
+  const assistant = host(page).locator('[data-ask="msg"][data-role="assistant"]')
+  await expect(assistant.last()).toHaveText(GENERIC_ERROR)
+  await expect(ask(page, 'text')).toBeEnabled()
+})
+
+test('not ready: starting-up text, controls disabled; enabled when a later me says ready', async ({ page }) => {
+  await page.clock.install()
+  await start(page, { me: (n) => json({ ...ME, ready: n > 1 }) })
+  await openPanel(page)
+  await expect(ask(page, 'intro')).toHaveText('The assistant is starting up. Try again in a few minutes.')
+  await expect(ask(page, 'mic')).toBeDisabled()
+  await expect(ask(page, 'text')).toBeDisabled()
+  await page.clock.fastForward(30000)
+  await expect(ask(page, 'mic')).toBeEnabled()
+  await expect(ask(page, 'text')).toBeEnabled()
+  await expect(ask(page, 'intro')).toHaveText('Ask about anything in Module 4. Questions and answers are saved for the instructor to review. Recordings are not kept.')
+})
+
+test('microphone refused: mic disabled, note shown, placeholder is the type-only text, typing works', async ({ page }) => {
+  await page.addInitScript(() => {
+    navigator.mediaDevices.getUserMedia = () => Promise.reject(new DOMException('denied', 'NotAllowedError'))
+  })
+  await start(page)
+  await openPanel(page)
+  await expect(ask(page, 'mic')).toBeDisabled()
+  await expect(host(page).locator('[data-ask="msg"][data-role="note"]')).toHaveText('The microphone is blocked for this site. You can still type your question.')
+  await expect(ask(page, 'text')).toHaveAttribute('placeholder', 'Type your question')
+  await typeQuestion(page, 'Typing works?')
+  await expect(host(page).locator('[data-ask="msg"][data-role="assistant"]')).toContainText('Because of dependencies.')
+})
+
+test('assessment slide: button hidden; an open panel closes; chat is kept on return', async ({ page }) => {
+  await start(page)
+  await openPanel(page)
+  await typeQuestion(page, 'Keep me')
+  await waitAnswered(page)
+  await page.click('#next')
+  await expect(page.locator('#t')).toHaveText('Two')
+  await page.click('#next')
+  await expect(page.locator('#t')).toHaveText('Assessment')
+  await expect(ask(page, 'panel')).toBeHidden()
+  await expect(ask(page, 'open')).toBeHidden()
+  await page.click('#prev')
+  await expect(page.locator('#t')).toHaveText('Two')
+  await expect(ask(page, 'open')).toBeVisible()
+  await ask(page, 'open').click()
+  await expect(host(page).locator('[data-ask="msg"]')).toHaveCount(2)
+  await expect(host(page).locator('[data-ask="msg"][data-role="learner"]')).toContainText('Keep me')
+})
+
+test('closing while recording releases the mic', async ({ page }) => {
+  const rec = await start(page)
+  await openPanel(page)
+  await pressMic(page)
+  await expect(ask(page, 'status')).toContainText('Listening')
+  await page.waitForTimeout(500)
+  await ask(page, 'close').dispatchEvent('click')
+  await expect(ask(page, 'panel')).toBeHidden()
+  await expect.poll(() => allStreamsEnded(page)).toBe(true)
+  await page.mouse.up()
+  await page.waitForTimeout(300)
+  expect(rec.transcribe.length).toBe(0)
+})
+
+test('quick tap leaves no microphone on', async ({ page }) => {
+  await start(page)
+  await openPanel(page)
+  await holdMic(page, 100)
+  await page.waitForTimeout(500)
+  await expect.poll(() => allStreamsEnded(page)).toBe(true)
+})
+
+test('answer arrives after the slide changed: it still lands in the chat', async ({ page }) => {
+  await start(page, { answerDelay: 1000 })
+  await openPanel(page)
+  await typeQuestion(page, 'Slow one')
+  await page.click('#next')
+  await expect(page.locator('#t')).toHaveText('Two')
+  await expect(host(page).locator('[data-ask="msg"][data-role="assistant"]')).toContainText('Because of dependencies.')
+})
+
+test('out-of-scope answer shows no chips', async ({ page }) => {
+  await start(page, { answer: { id: 'a2', in_scope: false, answer: 'That is outside this module.', citations: [{ slide_id: 's2', number: 2, title: 'Two' }] } })
+  await openPanel(page)
+  await typeQuestion(page, 'Weather?')
+  await expect(host(page).locator('[data-ask="msg"][data-role="assistant"]')).toContainText('That is outside this module.')
+  await waitAnswered(page)
+  await expect(ask(page, 'chip')).toHaveCount(0)
+})
+
+test('panel text is invisible to the page', async ({ page }) => {
+  await start(page)
+  await openPanel(page)
+  await typeQuestion(page, 'Secret question text')
+  await waitAnswered(page)
+  const text = await page.evaluate(() => document.body.innerText)
+  expect(text).not.toContain('Secret question text')
+  expect(text).not.toContain('Because of dependencies.')
+})
+
+test('nothing is added to the page outside the host', async ({ page }) => {
+  await invite(page)
+  await mockApi(page)
+  const snapshot = () =>
+    page.evaluate(() => ({
+      head: document.head.childElementCount,
+      styles: document.querySelectorAll('style, link').length,
+      body: [...document.body.children].filter((el) => el.tagName !== 'SCRIPT').map((el) => el.tagName + '#' + el.id),
+    }))
+  await page.goto(URL + '?ask=off')
+  await expect(page.locator('#t')).toHaveText('One')
+  const before = await snapshot()
+  await page.goto(URL)
+  await expect(ask(page, 'open')).toBeVisible()
+  await openPanel(page)
+  const after = await snapshot()
+  expect(after.head).toBe(before.head)
+  expect(after.styles).toBe(before.styles)
+  expect(after.body).toEqual([...before.body, 'DIV#llm-ask-host'])
+})
+
+test('microphone fails after release: controls come back and typing works', async ({ page }) => {
+  await page.addInitScript(() => {
+    const md = navigator.mediaDevices
+    const prev = md.getUserMedia
+    let calls = 0
+    md.getUserMedia = (c) => {
+      calls += 1
+      if (calls === 1) return prev.call(md, c)
+      return new Promise((_, reject) => setTimeout(() => reject(new DOMException('denied', 'NotAllowedError')), 900))
+    }
+  })
+  const rec = await start(page)
+  await openPanel(page)
+  await holdMic(page, 600)
+  await expect(host(page).locator('[data-ask="msg"][data-role="note"]')).toHaveText('The microphone is blocked for this site. You can still type your question.')
+  await expect(ask(page, 'status')).toBeHidden()
+  await expect(ask(page, 'text')).toBeEnabled()
+  await expect(ask(page, 'text')).toHaveAttribute('placeholder', 'Type your question')
+  await expect(ask(page, 'mic')).toBeDisabled()
+  await typeQuestion(page, 'Still works?')
+  await expect(host(page).locator('[data-ask="msg"][data-role="assistant"]')).toContainText('Because of dependencies.')
+  expect(rec.transcribe.length).toBe(0)
+})
+
+test('closing the panel stops the greeting', async ({ page }) => {
+  await start(page)
+  await openPanel(page)
+  await expect.poll(() => ask(page, 'clip').evaluate((v) => !v.paused)).toBe(true)
+  await ask(page, 'close').click()
+  await expect(ask(page, 'panel')).toBeHidden()
+  expect(await ask(page, 'clip').evaluate((v) => v.paused)).toBe(true)
+})
+
+const LOG_URL = 'http://localhost:8765/ask-instructor/log.html'
+const LOG_ROWS = [
+  {
+    id: 'r2', ts: '2026-12-10T10:05:00Z', invite_name: 'Ana', module: 'part4', slide_id: 's5', stage: 2,
+    source: 'typed', question: 'Second question?', answer: 'Second answer.', in_scope: true,
+    citations: ['s13', 's2'],
+    rating: 'up', error: null, ms_total: 1234,
+    learner: 'learner-ana', leaked: true, retried: 1,
+  },
+  {
+    id: 'r1', ts: '2026-12-10T10:00:00Z', invite_name: 'Ben', module: 'part3', slide_id: null, stage: null,
+    source: 'spoken', question: 'First question?', answer: null, in_scope: null,
+    citations: null, rating: null, error: 'failed', ms_total: null,
+    learner: null, leaked: false, retried: 0,
+  },
+]
+
+async function logInvite(page) {
+  await page.addInitScript(() => {
+    localStorage.llm_ask_invite = 'CODE'
+  })
+}
+
+test('log page: owner sees rows in the order received', async ({ page }) => {
+  await logInvite(page)
+  const seen = []
+  await page.route('**/api/ask/log**', async (route) => {
+    seen.push(route.request().headers()['x-ask-invite'])
+    await route.fulfill(json({ rows: LOG_ROWS }))
+  })
+  await page.goto(LOG_URL)
+  const rows = page.locator('#rows tr')
+  await expect(rows).toHaveCount(2)
+  const first = await rows.nth(0).locator('td').allTextContents()
+  expect(first[1]).toBe('Ana')
+  expect(first[2]).toBe('part4')
+  expect(first[3]).toBe('s5 · 2')
+  expect(first[4]).toBe('typed')
+  expect(first[5]).toBe('Second question?')
+  expect(first[6]).toBe('Second answer.')
+  expect(first[7]).toBe('yes')
+  expect(first[8]).toBe('s13, s2')
+  expect(first[9]).toBe('up')
+  expect(first[11]).toBe('1.2')
+  expect(first.slice(12)).toEqual(['learner-ana', 'yes', 'yes'])
+  const second = await rows.nth(1).locator('td').allTextContents()
+  expect(second[1]).toBe('Ben')
+  expect(second[3]).toBe('—')
+  expect(second[10]).toBe('failed')
+  expect(second.slice(12)).toEqual(['', '', ''])
+  expect(seen).toEqual(['CODE'])
+})
+
+test('log page: 403 shows the cannot-open text', async ({ page }) => {
+  await logInvite(page)
+  await page.route('**/api/ask/log**', (route) => route.fulfill(json({ error: 'forbidden' }, 403)))
+  await page.goto(LOG_URL)
+  await expect(page.locator('#msg')).toHaveText('This invite cannot open the log.')
+  await expect(page.locator('#rows tr')).toHaveCount(0)
+})
+
+test('log page: no invite shows the no-invite text and makes no request', async ({ page }) => {
+  const urls = []
+  page.on('request', (r) => {
+    if (r.url().includes('/api/')) urls.push(r.url())
+  })
+  await page.route('**/api/ask/log**', (route) => route.fulfill(json({ rows: [] })))
+  await page.goto(LOG_URL)
+  await expect(page.locator('#msg')).toHaveText('No invite in this browser.')
+  await page.waitForTimeout(300)
+  expect(urls).toEqual([])
+})
+
+test('log page: a question containing <script> is shown as text', async ({ page }) => {
+  await logInvite(page)
+  const evil = '<script>window.__pwned = 1</script>'
+  await page.route('**/api/ask/log**', (route) =>
+    route.fulfill(json({ rows: [{ ...LOG_ROWS[0], question: evil }] })))
+  await page.goto(LOG_URL)
+  await expect(page.locator('#rows tr')).toHaveCount(1)
+  expect(await page.locator('#rows tr td').nth(5).textContent()).toBe(evil)
+  await expect(page.locator('#rows script')).toHaveCount(0)
+  expect(await page.evaluate(() => window.__pwned)).toBeUndefined()
+})
+
+test('log page: filters are sent as name and module', async ({ page }) => {
+  await logInvite(page)
+  const urls = []
+  await page.route('**/api/ask/log**', async (route) => {
+    urls.push(route.request().url())
+    await route.fulfill(json({ rows: [] }))
+  })
+  await page.goto(LOG_URL)
+  await expect.poll(() => urls.length).toBe(1)
+  await page.locator('#f-name').fill('Ana')
+  await page.locator('#f-module').fill('part4')
+  await page.locator('#f-apply').click()
+  await expect.poll(() => urls.length).toBe(2)
+  expect(urls[1].endsWith('?name=Ana&module=part4')).toBe(true)
+})
