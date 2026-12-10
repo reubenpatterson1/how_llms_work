@@ -1,0 +1,92 @@
+"""Build a knowledge pack (pack.json, images, term candidates) from slide captures."""
+import argparse
+import json
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Sequence
+
+from PIL import Image
+
+STAGE_MARKER = re.compile(r"^--- stage (\d+) ---[ \t]*$", re.MULTILINE)
+TOKEN = re.compile(
+    r"[A-Za-z][A-Za-z0-9]*(?:[_.\-/][A-Za-z0-9]+)+"
+    r"|[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+"
+    r"|[A-Z]{2,}[A-Z0-9_]*"
+)
+
+
+def split_stages(text: str, stages: int) -> list[str]:
+    parts = STAGE_MARKER.split(text)
+    if len(parts) == 1:
+        found = [text.strip()]
+    else:
+        found = [p.strip() for p in parts[2::2]]
+    if len(found) != stages:
+        raise ValueError(f"expected {stages} stage(s), found {len(found)}")
+    return found
+
+
+def term_candidates(titles: list[str], texts: list[str], limit: int = 150) -> list[str]:
+    out = []
+    seen = set()
+    for title in titles:
+        if title not in seen:
+            seen.add(title)
+            out.append(title)
+    counts = Counter()
+    for text in texts:
+        counts.update(TOKEN.findall(text))
+    # Counter preserves first-appearance order; sorted() is stable on ties.
+    for token, _ in sorted(counts.items(), key=lambda kv: -kv[1]):
+        if token not in seen:
+            seen.add(token)
+            out.append(token)
+    return out[:limit]
+
+
+def build_pack(captures: Path, out: Path, module: str, label: str,
+               no_ask: Sequence[str] = (), width: int = 1440) -> dict:
+    captures = Path(captures)
+    out = Path(out)
+    cap = json.loads((captures / "capture.json").read_text())
+    (out / "img").mkdir(parents=True, exist_ok=True)
+    slides = []
+    titles = []
+    texts = []
+    for number, sid in enumerate(cap["slides"], start=1):
+        folder = captures / sid
+        meta = json.loads((folder / "meta.json").read_text())
+        stage_texts = split_stages((folder / "text.txt").read_text(), meta["stages"])
+        stages = []
+        for n, text in enumerate(stage_texts, start=1):
+            im = Image.open(folder / f"stage{n}.png").convert("RGB")
+            height = round(im.height * width / im.width)
+            im.resize((width, height), Image.LANCZOS).save(
+                out / "img" / f"{sid}-{n}.jpg", "JPEG", quality=90)
+            stages.append({"n": n, "text": text, "image": f"img/{sid}-{n}.jpg"})
+            texts.append(text)
+        titles.append(meta["title"])
+        slides.append({"id": sid, "number": number, "title": meta["title"],
+                       "ask": sid not in no_ask, "stages": stages})
+    pack = {"module": module, "label": label, "commit": cap["commit"], "slides": slides}
+    (out / "pack.json").write_text(json.dumps(pack, indent=2, ensure_ascii=False) + "\n")
+    (out / "terms.candidates.txt").write_text(
+        "\n".join(term_candidates(titles, texts)) + "\n")
+    return pack
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--captures", type=Path, required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--module", required=True)
+    ap.add_argument("--label", required=True)
+    ap.add_argument("--no-ask", nargs="*", default=[])
+    ap.add_argument("--width", type=int, default=1440)
+    a = ap.parse_args()
+    build_pack(a.captures, a.out, a.module, a.label, a.no_ask, a.width)
+
+
+if __name__ == "__main__":
+    main()

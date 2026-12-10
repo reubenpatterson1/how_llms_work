@@ -1,0 +1,48 @@
+import json
+
+import pytest
+from PIL import Image
+
+from build_pack import build_pack
+from ask_service.packs import load_pack
+
+SLIDES = [
+    ("s0a", "The Deployment Stack", 1, "Stack text"),
+    ("s5", "The Build Agent's Pipeline", 2,
+     "--- stage 1 ---\nParse text\n--- stage 2 ---\nWrap Prompt text\n"),
+    ("s18", "Assessment", 1, "Pass threshold: 11/15.\n"),
+]
+
+
+@pytest.fixture
+def captures_dir(tmp_path):
+    root = tmp_path / "captures"
+    root.mkdir()
+    (root / "capture.json").write_text(json.dumps({
+        "commit": "abc123",
+        "captured_at": "2026-01-01T00:00:00Z",
+        "slides": [s[0] for s in SLIDES],
+    }))
+    for i, (sid, title, stages, text) in enumerate(SLIDES):
+        d = root / sid
+        d.mkdir()
+        (d / "meta.json").write_text(json.dumps({
+            "slide_id": sid, "index": i, "title": title, "stages": stages,
+            "scale": 2, "width": 1920, "heights": [1080] * stages,
+        }))
+        (d / "text.txt").write_text(text)
+        for n in range(1, stages + 1):
+            Image.new("RGB", (1920, 1080), (10, 20, 30)).save(d / f"stage{n}.png")
+    return root
+
+
+@pytest.fixture
+def built_pack(captures_dir, tmp_path):
+    out = tmp_path / "packs" / "part4"
+    build_pack(captures_dir, out, "part4", "Module 4", no_ask=["s18"])
+    return out
+
+
+@pytest.fixture
+def P(built_pack):
+    return load_pack(built_pack)
