@@ -636,6 +636,12 @@ export function mount(doc, win, boot) {
   })
   mic.addEventListener('pointerup', () => hold.release())
   mic.addEventListener('pointercancel', () => hold.cancel())
+  mic.addEventListener('lostpointercapture', () => hold.release())
+  mic.addEventListener('blur', () => hold.cancel())
+  win.addEventListener('blur', () => hold.cancel())
+  doc.addEventListener('visibilitychange', () => {
+    if (doc.visibilityState === 'hidden') hold.cancel()
+  })
   mic.addEventListener('contextmenu', (e) => e.preventDefault())
   mic.addEventListener('keydown', (e) => {
     if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
@@ -663,7 +669,8 @@ export function mount(doc, win, boot) {
   async function askSpoken(blob) {
     const bubble = addMsg('learner')
     bubble.appendChild(dotsEl())
-    const r = await api.transcribe(blob)
+    let r = await api.transcribe(blob)
+    if (r.ok && !(typeof r.data?.text === 'string' && r.data.text)) r = { ok: false, error: 'failed' }
     if (!r.ok) {
       bubble.remove()
       addAssistantText(errorMessage(r.error))
@@ -687,7 +694,7 @@ export function mount(doc, win, boot) {
     setBusy(true)
     const ai = addMsg('assistant')
     ai.appendChild(dotsEl())
-    const r = await api.answer({
+    let r = await api.answer({
       question,
       source,
       slide_id: win.__LLM_SLIDE__?.id,
@@ -696,6 +703,7 @@ export function mount(doc, win, boot) {
       history: chat.history(),
       tid,
     })
+    if (r.ok && typeof r.data?.answer !== 'string') r = { ok: false, error: 'failed' }
     if (!r.ok) {
       ai.textContent = errorMessage(r.error)
       scrollDown()

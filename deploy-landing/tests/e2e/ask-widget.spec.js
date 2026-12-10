@@ -356,6 +356,21 @@ test('Esc while holding discards; nothing is sent; panel stays open; status show
   await expect(ask(page, 'panel')).toBeVisible()
 })
 
+test('leaving the page while holding discards the recording', async ({ page }) => {
+  const rec = await start(page)
+  await openPanel(page)
+  await ask(page, 'mic').focus()
+  await page.keyboard.down('Space')
+  await expect(ask(page, 'status')).toContainText('Listening')
+  await page.waitForTimeout(600)
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+  await page.keyboard.up('Space')
+  await expect(ask(page, 'status')).toHaveText('Thrown away. Nothing was sent.')
+  await page.waitForTimeout(500)
+  expect(rec.transcribe.length).toBe(0)
+  expect(await allStreamsEnded(page)).toBe(true)
+})
+
 test('Esc when not recording closes the panel', async ({ page }) => {
   await start(page)
   await openPanel(page)
@@ -441,6 +456,15 @@ test('each error code shows its message and re-enables the controls', async ({ p
     await expect(ask(page, 'mic')).toBeEnabled()
     await expect(ask(page, 'text')).toBeEnabled()
   }
+})
+
+test('a malformed answer shows the failure text and re-enables the controls', async ({ page }) => {
+  await start(page, { answer: () => json({ id: 'a1', in_scope: true }) })
+  await openPanel(page)
+  await typeQuestion(page, 'q')
+  const assistant = host(page).locator('[data-ask="msg"][data-role="assistant"]')
+  await expect(assistant.last()).toHaveText(GENERIC_ERROR)
+  await expect(ask(page, 'text')).toBeEnabled()
 })
 
 test('not ready: starting-up text, controls disabled; enabled when a later me says ready', async ({ page }) => {
