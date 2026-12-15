@@ -1076,7 +1076,8 @@ def test_readme_content():
     assert len(t.splitlines()) <= 40
     for s in ["[skip ci]", "only one pending run", "60 days", "Never put keys in files",
               "Run workflow", "CODEOWNERS", "required status check `check`",
-              "TRAINING_DEPLOY_ROLE_ARN", "ghcr-pull", "bypass", "OWNER"]:
+              "TRAINING_DEPLOY_ROLE_ARN", "ghcr-pull", "bypass", "OWNER",
+              "hard gate", "not a control"]:
         assert s in t, s
 
 
@@ -1095,3 +1096,37 @@ def test_staged_tree_is_exactly_the_parent_repo_files():
         ".github/scripts/training/requirements.txt",
         ".github/scripts/training/training_apps.py",
         ".github/scripts/training/deploy_app.sh"])
+
+
+# ---- guard gating ----
+GUARD_IF = "steps.guard.outputs.skip != 'true'"
+
+
+def _guard_problems(steps):
+    names = [s.get("name") for s in steps]
+    ids = [s.get("id") for s in steps]
+    g = ids.index("guard")
+    problems = []
+    for n in ("Configure AWS credentials", "Deploy the app"):
+        if names.index(n) < g:
+            problems.append(f"{n} runs before guard")
+    for s in steps[g + 1:]:
+        if s.get("if") != GUARD_IF:
+            problems.append(f"{s.get('name')} is not gated by guard")
+    return problems
+
+
+def test_guard_gates_later_deploy_steps():
+    import copy
+    steps = deploy["jobs"]["deploy"]["steps"]
+    assert _guard_problems(steps) == []
+    # mutation 1: drop the if from "Deploy the app"
+    m1 = copy.deepcopy(steps)
+    del next(s for s in m1 if s["name"] == "Deploy the app")["if"]
+    assert _guard_problems(m1) == ["Deploy the app is not gated by guard"]
+    # mutation 2: move the guard step after the deploy step
+    m2 = copy.deepcopy(steps)
+    g = next(s for s in m2 if s.get("id") == "guard")
+    m2.remove(g)
+    m2.append(g)
+    assert _guard_problems(m2)
