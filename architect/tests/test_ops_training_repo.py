@@ -1,16 +1,19 @@
 """Tests for ops-training-repo/.github/scripts/training/training_apps.py."""
 
+import base64
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 
 import pytest
 import yaml
 
 from architect.tests.ops_training_helpers import (
     APP, DIGEST, IMAGE, SHA40, app_yaml_text, commit_all, expected_application,
-    git, init_repo, make_app, run_tool,
+    ROOT, SENTINEL, git, init_repo, make_app, run_tool,
 )
 
 BAD_PATH = "changed path is not inside a valid apps/app-xxxxxx/ folder"
@@ -458,3 +461,188 @@ def test_validate_deeply_nested_yaml_no_traceback(tmp_path):
     r = _validate(tmp_path)
     assert r.returncode == 1
     assert "ERROR: apps/app-3f9a1c: " in r.stderr and "Traceback" not in r.stderr
+
+
+# ---- deploy_app.sh ----
+DEPLOY_SH = str(ROOT / "ops-training-repo" / ".github" / "scripts" / "training" / "deploy_app.sh")
+DNS_NOTE = ("The app is running. DNS for a new address can take a few minutes to appear. If the link "
+            "does not open yet, wait 2 to 3 minutes and try again; opening it too early can make "
+            "your computer remember the failure.")
+GHCR = "ghcr.io/fubotv/ops_training_repo/app-3f9a1c@"
+
+MOCK_KUBECTL = f"""#!{sys.executable}
+import base64, json, os, sys
+
+argv = sys.argv[1:]
+stdin = None
+if ("-f" in argv and argv[argv.index("-f") + 1:argv.index("-f") + 2] == ["-"]) or any(
+        a.endswith("=/dev/stdin") for a in argv):
+    stdin = sys.stdin.read()
+with open(os.environ["MOCK_LOG"], "a") as f:
+    f.write(json.dumps({{"argv": argv, "stdin": stdin, "env_has_key": "OPENWEATHER_API_KEY" in os.environ}}) + "\\n")
+sc = json.load(open(os.environ["MOCK_SCENARIO"]))
+a = argv[4:]
+if a[:3] == ["create", "secret", "generic"]:
+    b = base64.b64encode((stdin or "").encode()).decode()
+    print("apiVersion: v1\\nkind: Secret\\nmetadata:\\n  name: " + a[3] + "\\ndata:\\n  OPENWEATHER_API_KEY: " + b)
+elif a[:2] == ["apply", "--server-side"]:
+    name = [l.split(": ", 1)[1] for l in (stdin or "").splitlines() if l.startswith("  name: ")][0]
+    print("secret/" + name + " serverside-applied")
+elif a == ["apply", "-f", "-"]:
+    open(os.path.join(os.environ["MOCK_DIR"], "applied.json"), "w").write(stdin)
+    print("configured")
+elif a[:2] == ["get", "deployment"] and a[3:4] == ["-o"] and a[4].startswith("jsonpath="):
+    print(sc["images"])
+elif a[:2] == ["rollout", "status"]:
+    sys.exit(sc["rollout_rc"])
+elif a[:2] == ["get", "deployment"] and a[3:] == ["-o", "json"]:
+    print(json.dumps({{"spec": {{"selector": {{"matchLabels": sc["labels"]}}}}}}))
+elif a[:3] == ["get", "pods", "-l"] and a[-2:] == ["-o", "json"]:
+    print(json.dumps({{"items": sc["pods"]}}))
+elif a[:1] == ["get"] and a[1].startswith("application/") and a[-2:] == ["-o", "wide"]:
+    print("NAME READY")
+else:
+    sys.stderr.write("mock: unexpected\\n")
+    sys.exit(3)
+"""
+
+
+def _pod(ready=True, phase="Running", image_ids=None, waiting=None):
+    statuses = [{"imageID": i} for i in (image_ids or [GHCR + DIGEST])]
+    if waiting:
+        statuses[0]["state"] = {"waiting": {"reason": waiting}}
+    return {"metadata": {"name": "app-3f9a1c-abc"}, "status": {
+        "phase": phase, "conditions": [{"type": "Ready", "status": "True" if ready else "False"}],
+        "containerStatuses": statuses}}
+
+
+def _scenario(**kw):
+    sc = {"images": GHCR + DIGEST, "rollout_rc": 0, "labels": {"app": APP}, "pods": [_pod()]}
+    sc.update(kw)
+    return sc
+
+
+OK = _scenario()
+
+
+def run_deploy(tmp_path, scenario, key=SENTINEL, secret=True, **env):
+    tmp_path = tmp_path.resolve()
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "mock").mkdir()
+    kubectl = tmp_path / "bin" / "kubectl"
+    kubectl.write_text(MOCK_KUBECTL)
+    kubectl.chmod(0o755)
+    (tmp_path / "scenario.json").write_text(json.dumps(scenario))
+    folder = make_app(tmp_path / "apps", secret=secret)
+    e = dict(os.environ)
+    e.pop("OPENWEATHER_API_KEY", None)
+    e.update({
+        "APP": APP, "IMAGE": IMAGE, "APP_DIR": str(folder), "KUBECTL": str(kubectl),
+        "PATH": f"{tmp_path / 'bin'}:{os.path.dirname(sys.executable)}:{os.environ['PATH']}",
+        "MOCK_LOG": str(tmp_path / "mock.log"), "MOCK_SCENARIO": str(tmp_path / "scenario.json"),
+        "MOCK_DIR": str(tmp_path / "mock"), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+        "OPERATOR_TIMEOUT_S": "2", "ROLLOUT_TIMEOUT_S": "5", "READY_TIMEOUT_S": "2", "POLL_S": "0",
+    })
+    if key is not None:
+        e["OPENWEATHER_API_KEY"] = key
+    e.update(env)
+    proc = subprocess.run(["bash", DEPLOY_SH], env=e, stdin=subprocess.DEVNULL, text=True,
+                          capture_output=True, timeout=60)
+    log = tmp_path / "mock.log"
+    records = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    summary = tmp_path / "summary.md"
+    return proc, records, summary.read_text() if summary.exists() else ""
+
+
+def test_deploy_sh_happy_path(tmp_path):
+    p, recs, summary = run_deploy(tmp_path, OK)
+    assert p.returncode == 0, p.stderr
+    assert all(r["argv"][:4] == ["--context", "vat-dev", "-n", "training"] for r in recs)
+    creates = [r for r in recs if r["argv"][4:7] == ["create", "secret", "generic"]]
+    assert len(creates) == 1 and creates[0]["stdin"] == SENTINEL
+    b64 = base64.b64encode(SENTINEL.encode()).decode()
+    for r in recs:
+        assert SENTINEL not in " ".join(r["argv"]) and b64 not in " ".join(r["argv"])
+        if r is not creates[0]:
+            assert SENTINEL not in (r["stdin"] or "")
+        assert r["env_has_key"] is False
+    assert SENTINEL not in p.stdout + p.stderr + summary
+    assert json.loads((tmp_path / "mock" / "applied.json").read_text()) == expected_application(APP, 3000, "/healthz", True, IMAGE)
+    assert not any("logs" in r["argv"] for r in recs)
+    assert "- Owner: octo-cat" in summary and f"- Image: {IMAGE}" in summary
+    assert "- URL: https://app-3f9a1c-training.tools.fubotv.net/" in summary
+    assert re.search(r"- Seconds: secret \d+, apply \d+, operator \d+, rollout \d+, ready \d+, total \d+", summary)
+    assert DNS_NOTE in summary
+
+
+def test_deploy_sh_key_trimmed(tmp_path):
+    p, recs, _ = run_deploy(tmp_path, OK, key="  " + SENTINEL + "\r\n")
+    assert p.returncode == 0, p.stderr
+    creates = [r for r in recs if r["argv"][4:7] == ["create", "secret", "generic"]]
+    assert creates[0]["stdin"] == SENTINEL
+
+
+@pytest.mark.parametrize("key", [None, "", "  \r\n"])
+def test_deploy_sh_empty_key_fails_before_any_kubectl(tmp_path, key):
+    p, recs, _ = run_deploy(tmp_path, OK, key=key)
+    assert p.returncode == 1 and recs == []
+    assert "OPENWEATHER_API_KEY is not set for environment training-dev; ask an admin" in p.stderr
+
+
+def test_deploy_sh_no_secret_skips_secret_even_without_key(tmp_path):
+    p, recs, summary = run_deploy(tmp_path, OK, key=None, secret=False)
+    assert p.returncode == 0, p.stderr
+    assert not any(r["argv"][4] == "create" or "--server-side" in r["argv"] for r in recs)
+    applied = (tmp_path / "mock" / "applied.json").read_text()
+    assert "env" not in json.loads(applied)["spec"] and "- Seconds: secret 0," in summary
+
+
+def test_deploy_sh_operator_timeout(tmp_path):
+    p, recs, _ = run_deploy(tmp_path, _scenario(images="ghcr.io/fubotv/ops_training_repo/app-3f9a1c@sha256:" + "c" * 64))
+    assert p.returncode == 1
+    assert "did not update deployment/app-3f9a1c to the new image within 2s" in p.stderr
+    assert any(r["argv"][4:] == ["get", "application/app-3f9a1c", "deployment/app-3f9a1c", "-o", "wide"] for r in recs)
+    assert not any(r["argv"][4] == "rollout" for r in recs) and not any("logs" in r["argv"] for r in recs)
+
+
+def test_deploy_sh_rollout_failure(tmp_path):
+    p, _, _ = run_deploy(tmp_path, _scenario(rollout_rc=1))
+    assert p.returncode == 1 and "rollout did not complete" in p.stderr
+
+
+def test_deploy_sh_not_ready_pod(tmp_path):
+    p, _, _ = run_deploy(tmp_path, _scenario(pods=[_pod(ready=False)]))
+    assert p.returncode == 1 and "no ready pod runs the new image within 2s" in p.stderr
+
+
+def test_deploy_sh_err_image_pull_in_diagnostics(tmp_path):
+    p, _, _ = run_deploy(tmp_path, _scenario(pods=[_pod(ready=False, phase="Pending", waiting="ErrImagePull")]))
+    assert p.returncode == 1
+    assert "pod app-3f9a1c-abc phase=Pending waiting=ErrImagePull" in p.stdout
+
+
+def test_deploy_sh_digest_on_second_container_counts(tmp_path):
+    sc = _scenario(images="sidecar:1 " + GHCR + DIGEST,
+                   pods=[_pod(image_ids=["docker.io/sidecar@sha256:" + "d" * 64, GHCR + DIGEST])])
+    p, _, _ = run_deploy(tmp_path, sc)
+    assert p.returncode == 0, p.stderr
+
+
+def test_deploy_sh_app_dir_mismatch(tmp_path):
+    p, recs, _ = run_deploy(tmp_path, OK, APP="app-000000")
+    assert p.returncode == 1 and recs == []
+
+
+def test_deploy_sh_text_rules():
+    text = open(DEPLOY_SH).read()
+    stmts = [l for l in text.splitlines()[1:] if l.strip() and not l.lstrip().startswith("#")]
+    assert text.splitlines()[0] == "#!/usr/bin/env bash"
+    assert stmts[0] == "set -euo pipefail"
+    assert stmts[1] == 'key="${OPENWEATHER_API_KEY-}"; unset OPENWEATHER_API_KEY'
+    assert "set -x" not in text and not re.search(r"\b(logs|curl|wget|nslookup|dig|getent)\b", text)
+    assert os.access(DEPLOY_SH, os.X_OK)
+
+
+@pytest.mark.skipif(shutil.which("shellcheck") is None, reason="shellcheck not installed")
+def test_deploy_sh_shellcheck():
+    assert subprocess.run(["shellcheck", DEPLOY_SH]).returncode == 0
