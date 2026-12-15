@@ -1,0 +1,268 @@
+name: training-app-deploy
+
+on:
+  push:
+    branches: [main]
+    paths: ['apps/**']
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "App folder name, for example app-3f9a1c"
+        required: true
+        type: string
+  schedule:
+    - cron: '17 13 * * 1-5'
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  detect:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    outputs:
+      apps: ${{ steps.apps.outputs.apps }}
+    steps:
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install requirements
+        run: |
+          set -euo pipefail
+          pip install --require-hashes -r .github/scripts/training/requirements.txt
+      - name: Work out which apps to deploy
+        id: apps
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          INPUT_APP: ${{ inputs.app }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            if ! [[ "$INPUT_APP" =~ ^app-[0-9a-f]{6}$ ]] || [ ! -d "apps/$INPUT_APP" ]; then
+              echo "Input app must look like app-xxxxxx and apps/<app> must exist on main." >&2
+              exit 1
+            fi
+            apps=$(printf '["%s"]' "$INPUT_APP")
+          else
+            if [ -z "$BEFORE" ] || [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}"; then
+              echo 'Cannot work out which apps changed. Re-run per app with "Run workflow" on main.' >&2
+              exit 1
+            fi
+            apps=$(python3 .github/scripts/training/training_apps.py changed --range "$BEFORE..$GITHUB_SHA")
+          fi
+          echo "apps=$apps" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.apps != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.detect.outputs.apps) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    timeout-minutes: 20
+    env:
+      APP: ${{ matrix.app }}
+    steps:
+      - name: Check out the merged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install requirements
+        run: |
+          set -euo pipefail
+          pip install --require-hashes -r .github/scripts/training/requirements.txt
+      - name: Validate the app folder
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "push" ]; then
+            python3 .github/scripts/training/training_apps.py validate "apps/$APP" --base-ref "$BEFORE"
+          else
+            python3 .github/scripts/training/training_apps.py validate "apps/$APP"
+          fi
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push the image
+        id: digest
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/fubotv/ops_training_repo/$APP:$GITHUB_SHA"
+          docker buildx build --platform linux/amd64 --push --label org.opencontainers.image.source=https://github.com/fubotv/Ops_Training_Repo --metadata-file "$RUNNER_TEMP/meta.json" -t "$IMAGE" "apps/$APP"
+          digest=$(python3 -c 'import json, os; print(json.load(open(os.environ["RUNNER_TEMP"] + "/meta.json"))["containerimage.digest"])') || digest=""
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "No image digest in buildx metadata." >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/image-ref" && printf '%s@%s\n' "$IMAGE" "$digest" > "$RUNNER_TEMP/image-ref/image.txt"
+      - name: Upload the image reference
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.app }}
+          path: ${{ runner.temp }}/image-ref/image.txt
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy:
+    needs: [detect, build]
+    if: ${{ !cancelled() && needs.detect.result == 'success' && needs.detect.outputs.apps != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.detect.outputs.apps) }}
+    runs-on: ubuntu-24.04
+    environment: training-dev
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: training-deploy-${{ matrix.app }}
+      cancel-in-progress: false
+    timeout-minutes: 15
+    env:
+      APP: ${{ matrix.app }}
+    steps:
+      - name: Download the image reference
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: image-${{ matrix.app }}
+          path: ${{ runner.temp }}/image-ref
+      - name: Read the image reference
+        id: image
+        run: |
+          set -euo pipefail
+          if [ ! -s "$RUNNER_TEMP/image-ref/image.txt" ]; then
+            echo "Build failed for $APP; nothing to deploy." >&2
+            exit 1
+          fi
+          IMAGE=$(<"$RUNNER_TEMP/image-ref/image.txt")
+          re='^ghcr\.io/fubotv/ops_training_repo/app-[0-9a-f]{6}:[0-9a-f]{40}@sha256:[0-9a-f]{64}$'
+          if ! [[ "$IMAGE" =~ $re ]]; then
+            echo "Build failed for $APP; nothing to deploy." >&2
+            exit 1
+          fi
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+      - name: Check out the merged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Skip if a newer commit changes this app
+        id: guard
+        run: |
+          set -euo pipefail
+          git fetch origin +refs/heads/main:refs/remotes/origin/main
+          if [ -n "$(git rev-list "$GITHUB_SHA..origin/main" -- "apps/$APP")" ]; then
+            echo "Skipped: a newer commit changes apps/$APP and will deploy it." >> "$GITHUB_STEP_SUMMARY"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Python
+        if: steps.guard.outputs.skip != 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install requirements
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          pip install --require-hashes -r .github/scripts/training/requirements.txt
+      - name: Validate the app folder
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/training/training_apps.py validate "apps/$APP"
+      - name: Configure AWS credentials
+        if: steps.guard.outputs.skip != 'true'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.TRAINING_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Configure kubeconfig
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          aws eks update-kubeconfig --name vat-development-blue --region us-east-1 --alias vat-dev --kubeconfig "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+      - name: Deploy the app
+        if: steps.guard.outputs.skip != 'true'
+        env:
+          APP_DIR: apps/${{ matrix.app }}
+          OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/training/deploy_app.sh
+
+  pull-check:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    environment: training-dev
+    permissions:
+      id-token: write
+    timeout-minutes: 10
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.TRAINING_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Configure kubeconfig
+        run: |
+          set -euo pipefail
+          aws eks update-kubeconfig --name vat-development-blue --region us-east-1 --alias vat-dev --kubeconfig "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+      - name: List training pods
+        id: pods
+        run: |
+          set -euo pipefail
+          kubectl --context vat-dev -n training get pods -o json > "$RUNNER_TEMP/pods.json"
+      - name: Scan for image pull failures
+        id: pull-scan
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/pods.json" <<'PY'
+          import json
+          import sys
+
+          PREFIX = "ghcr.io/fubotv/ops_training_repo/"
+          found = []
+          for pod in json.load(open(sys.argv[1])).get("items", []):
+              name = pod["metadata"]["name"]
+              for c in pod.get("status", {}).get("containerStatuses") or []:
+                  reason = (c.get("state", {}).get("waiting") or {}).get("reason")
+                  if c.get("image", "").startswith(PREFIX) and reason in ("ErrImagePull", "ImagePullBackOff"):
+                      found.append(f"{name}: {reason}")
+          if found:
+              print("Image pull failures for ghcr.io/fubotv/ops_training_repo images:")
+              print("\n".join(found))
+              sys.exit(1)
+          print("No image pull failures.")
+          PY

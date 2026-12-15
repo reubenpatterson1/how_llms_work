@@ -353,3 +353,71 @@ function showApplyHandoff(body) {
     st.textContent = "timeout — check ingress / DNS";
   };
 }
+
+// ---- Publish to GitHub ----
+document.getElementById("legacy-deploy").addEventListener("toggle", () => { window.EDITOR && window.EDITOR.layout(); });
+
+function publishCommands(app, email) {
+  return [
+    "git clone https://github.com/fubotv/Ops_Training_Repo.git",
+    "cd Ops_Training_Repo",
+    `git config user.email "${email}"`,
+    'git config user.name "Your Name"',
+    `git switch -c add-${app}`,
+    `unzip ~/Downloads/publish-${app}.zip -d .`,
+    `git add apps/${app}`,
+    `git commit -m "Add ${app}"`,
+    `git push -u origin add-${app}`,
+  ].join("\n");
+}
+
+(() => {
+  const loginEl = document.getElementById("publish-login");
+  const emailEl = document.getElementById("publish-email");
+  const downloadBtn = document.getElementById("publish-download");
+  const errorEl = document.getElementById("publish-error");
+  const stepsEl = document.getElementById("publish-steps");
+  const commandsEl = document.getElementById("publish-commands");
+  const copyBtn = document.getElementById("publish-copy");
+
+  downloadBtn.addEventListener("click", async () => {
+    const github_login = loginEl.value.trim().toLowerCase();
+    const email = emailEl.value.trim().toLowerCase();
+    errorEl.textContent = "";
+    downloadBtn.disabled = true;
+    try {
+      const r = await fetch(`${window.PFX || ""}/deploy/publish`, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({run_id: window.RUN_ID, github_login, email}),
+      });
+      if (!r.ok) {
+        let body = {};
+        try { body = await r.json(); } catch (e) { body = {}; }
+        errorEl.textContent = body.error || `HTTP ${r.status}`;
+        return;
+      }
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `publish-${window.PUBLISH_NAME}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      commandsEl.value = publishCommands(window.PUBLISH_NAME, email);
+      stepsEl.hidden = false;
+    } catch (e) {
+      errorEl.textContent = "could not reach the server";
+    } finally {
+      downloadBtn.disabled = false;
+    }
+  });
+
+  copyBtn.addEventListener("click", async () => {
+    await navigator.clipboard.writeText(commandsEl.value);
+    copyBtn.textContent = "Copied";
+    setTimeout(() => { copyBtn.textContent = "Copy"; }, 1500);
+  });
+})();

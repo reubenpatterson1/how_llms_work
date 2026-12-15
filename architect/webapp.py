@@ -37,6 +37,7 @@ from . import builder as _builder
 from . import deployer as _deployer
 from . import build_deploy_config as _bdcfg
 from . import deploy_kit as _deploy_kit
+from . import publish_kit as _publish_kit
 
 # Quality weight per phase: higher = more forgiving of unfilled sub-dimensions
 # PoC: mostly quality-based (don't penalize missing subs)
@@ -361,7 +362,12 @@ def deploy_page():
         healthcheck_path=healthcheck_path,
         secret_env=secret_env,
     )
-    return render_template("deploy.html", run_id=run_id, rendered_yaml=rendered, host=host, image=image)
+    publish_name = _publish_kit.app_name_for_run(run_id)
+    return render_template(
+        "deploy.html", run_id=run_id, rendered_yaml=rendered, host=host, image=image,
+        publish_name=publish_name, publish_host=f"{publish_name}{_publish_kit.HOST_SUFFIX}",
+        repo_url=_publish_kit.REPO_URL,
+    )
 
 
 def _resolve_deploy_fields(run_id: str):
@@ -642,6 +648,61 @@ def deploy_kit_download():
         return jsonify({"error": f"Cannot build deploy kit: {e}"}), 400
     return Response(data, mimetype="application/zip", headers={
         "Content-Disposition": f'attachment; filename="deploy-kit-{run_id}.zip"',
+        "Cache-Control": "no-store",
+    })
+
+
+def _build_succeeded(workspace: str) -> bool:
+    status_path = os.path.join(workspace, "_status.json")
+    try:
+        if not os.path.isfile(status_path):
+            return False
+        with open(status_path) as f:
+            status = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(status, dict):
+        return False
+    events = status.get("events")
+    return (
+        status.get("complete") is True
+        and not status.get("fatal")
+        and not any(isinstance(ev, dict) and ev.get("event") == "build:component:error" for ev in (events or []))
+    )
+
+
+@app.post("/deploy/publish")
+def deploy_publish():
+    """Publish zip (apps/<app>/) for a PR to Ops_Training_Repo. The email is validated and
+    discarded here: it is never bound, logged, stored or echoed."""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"error": "Expected a JSON object with run_id, github_login and email"}), 400
+    run_id = body.get("run_id")
+    if not isinstance(run_id, str) or not _deploy_kit.RUN_ID_RE.fullmatch(run_id):
+        return jsonify({"error": "Invalid run id: expected 12 lowercase hex characters"}), 400
+    try:
+        login = _publish_kit.normalize_login(body.get("github_login"))
+        _publish_kit.normalize_email(body.get("email"))
+    except _publish_kit.PublishError as e:
+        return jsonify({"error": str(e)}), 400
+    fields, err = _resolve_deploy_fields(run_id)
+    if err:
+        return jsonify({"error": err}), 404
+    workspace = _workspace_path(run_id)
+    if not os.path.isfile(os.path.join(workspace, "Dockerfile")):
+        return jsonify({"error": f"Workspace {run_id} has no Dockerfile — the build has not finished successfully; re-run build"}), 404
+    if not _build_succeeded(workspace):
+        return jsonify({"error": "The build did not finish successfully; fix it and re-run the build before publishing"}), 409
+    try:
+        data = _publish_kit.build_publish_zip(
+            run_id, workspace, login, fields["port"], fields["healthcheck_path"], fields["secret_env"])
+    except _publish_kit.PublishTooLarge as e:
+        return jsonify({"error": str(e)}), 413
+    except _publish_kit.PublishError as e:
+        return jsonify({"error": str(e)}), 400
+    return Response(data, mimetype="application/zip", headers={
+        "Content-Disposition": f'attachment; filename="publish-{_publish_kit.app_name_for_run(run_id)}.zip"',
         "Cache-Control": "no-store",
     })
 

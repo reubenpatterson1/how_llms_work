@@ -14,7 +14,7 @@
         Deploy Agent
       </h1>
       <p style="color: var(--text-dim); font-size: 14px;">
-        Renders a customizable deploy YAML, builds and pushes the image to ECR, and applies the manifest to the cluster. Run: <code>{{ run_id }}</code>
+        Publish this app to GitHub. A merge to main builds and deploys it automatically. Run: <code>{{ run_id }}</code>
       </p>
     </div>
     <div id="target-url-card" style="flex-shrink: 0; padding: 14px 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; min-width: 280px;">
@@ -22,9 +22,9 @@
         <span id="target-url-label">Will deploy to</span>
       </div>
       <div style="display: flex; align-items: center; gap: 8px;">
-        <a id="target-url-link" href="https://{{ host }}/" target="_blank" rel="noopener"
+        <a id="target-url-link" href="https://{{ publish_host }}/" target="_blank" rel="noopener"
            style="font-family: 'IBM Plex Mono', monospace; font-size: 13px; color: var(--accent); font-weight: 600; text-decoration: none; word-break: break-all;">
-          https://{{ host }}/
+          https://{{ publish_host }}/
         </a>
         <button id="target-url-copy" type="button"
                 style="background: transparent; border: 1px solid var(--border); color: var(--text-dim); padding: 3px 8px; border-radius: 4px; font-size: 11px; cursor: pointer;">
@@ -34,6 +34,32 @@
     </div>
   </div>
 
+  <div id="publish-panel" style="margin-bottom: 24px; padding: 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px;">
+    <label for="publish-login" style="display: block; font-size: 13px; margin-bottom: 4px;">Your GitHub username (you must open the PR from this account)</label>
+    <input id="publish-login" type="text" autocomplete="off" style="width: 100%; max-width: 420px; margin-bottom: 12px; padding: 6px 10px; background: var(--surface); color: inherit; border: 1px solid var(--border); border-radius: 6px;">
+    <label for="publish-email" style="display: block; font-size: 13px; margin-bottom: 4px;">Your fubo email (used only as your git commit email on your laptop; not stored or uploaded to GitHub by this page)</label>
+    <input id="publish-email" type="email" autocomplete="off" style="width: 100%; max-width: 420px; margin-bottom: 12px; padding: 6px 10px; background: var(--surface); color: inherit; border: 1px solid var(--border); border-radius: 6px;">
+    <div>
+      <button id="publish-download" class="btn btn-primary">Download publish zip</button>
+      <p id="publish-error" style="color: #f87171; font-size: 13px; margin-top: 8px;"></p>
+    </div>
+    <section id="publish-steps" hidden>
+      <textarea id="publish-commands" readonly rows="10" style="width: 100%; font-family: 'IBM Plex Mono', monospace; font-size: 12px; background: var(--surface); color: inherit; border: 1px solid var(--border); border-radius: 6px; padding: 8px;"></textarea>
+      <button id="publish-copy" class="btn btn-ghost">Copy</button>
+      <p style="color: var(--text-dim); font-size: 13px;">Replace "Your Name" first.</p>
+      <p style="color: var(--text-dim); font-size: 13px;">Without --global, git config only affects this clone.</p>
+      <p style="color: var(--text-dim); font-size: 13px;">The commit email is attribution only; signing in to GitHub is what authorises the push.</p>
+      <p>
+        <a id="publish-pr-link" href="{{ repo_url }}/compare/main...add-{{ publish_name }}?expand=1" target="_blank" rel="noopener">Open the pull request</a>
+        &middot;
+        <a id="publish-actions-link" href="{{ repo_url }}/actions/workflows/training-app-deploy.yml" target="_blank" rel="noopener">Watch the deploy</a>
+      </p>
+      <p style="color: var(--text-dim); font-size: 13px;">Your app will be at https://{{ publish_host }}/ and keeps this address. To change it, edit files in apps/{{ publish_name }}/ on a new branch and open another PR.</p>
+    </section>
+  </div>
+
+  <details id="legacy-deploy">
+  <summary>Older deploy method (being retired)</summary>
   <div id="deploy-kit-note" style="margin-bottom: 24px; padding: 14px 18px; background: #1e293b; border: 1px solid #fbbf24; border-radius: 10px;">
     <a id="deploy-kit-link" href="{{ pfx }}/deploy/kit?run={{ run_id | urlencode }}"
        style="color: #fbbf24; font-weight: 700; font-size: 15px; text-decoration: none;">Download laptop deploy kit</a>
@@ -74,6 +100,7 @@
       </div>
     </div>
   </div>
+  </details>
 </div>
 
 <script>
@@ -81,6 +108,7 @@
   window.HOST = {{ host | tojson }};
   window.IMAGE_TAG = {{ image | tojson }};
   window.PFX = {{ pfx | tojson }};
+  window.PUBLISH_NAME = {{ publish_name | tojson }};
   window.DEFAULT_RENDERED_YAML = {{ rendered_yaml | tojson }};
 </script>
 <script src="https://cdn.jsdelivr.net/npm/monaco-editor@0.46.0/min/vs/loader.js"></script>
@@ -95,5 +123,5 @@
     });
   });
 </script>
-<script src="{{ pfx }}/static/deploy.js?v=20261208e"></script>
+<script src="{{ pfx }}/static/deploy.js?v=20261215b"></script>
 {% endblock %}
