@@ -2,6 +2,7 @@
 import inspect
 import io
 import os
+import shutil
 import zipfile
 
 import pytest
@@ -185,3 +186,169 @@ def test_zip_rejects_bad_run_id(pub_dir, run_id):
     with pytest.raises(publish_kit.PublishError) as e:
         publish_kit.build_publish_zip(run_id, str(pub_dir), "octo-cat", 3000, "/healthz", [])
     assert str(e.value) == "Cannot publish: invalid run id."
+
+
+# ---- route ----
+
+from flask import template_rendered  # noqa: E402
+
+from architect import webapp as _webapp  # noqa: E402
+from architect.build_deploy_config import BuildDeployConfig  # noqa: E402
+
+PKG = (
+    "metadata:\n  name: svc\n  total_components: 0\n  total_waves: 0\n  max_parallelism: 1\n"
+    "spec:\n  tech_stack:\n    - \"Language: JavaScript (ES2022)\"\n"
+    "    - \"Secret env var: OPENWEATHER_API_KEY (read it)\"\ndag: {}\n"
+)
+GOOD = {"run_id": RUN, "github_login": "Octo-Sentinel", "email": "Alice.Sentinel@Fubo.TV"}
+RUN_ID_MSG = "Invalid run id: expected 12 lowercase hex characters"
+NOT_OBJ_MSG = "Expected a JSON object with run_id, github_login and email"
+NO_BUILD_MSG = "The build did not finish successfully; fix it and re-run the build before publishing"
+
+
+@pytest.fixture
+def pub_ws(tmp_path, monkeypatch):
+    root = tmp_path / "architect"
+    ws = root / "workspaces" / RUN
+    (ws / "src").mkdir(parents=True)
+    (root / "templates").mkdir()
+    shutil.copy(TEMPLATE, root / "templates" / "deploy_template.yaml")
+    (ws / "src" / "app-server.js").write_text("app.get('/healthz', h);\napp.listen(3000);\n")
+    (ws / "Dockerfile").write_text("FROM node:20-alpine\n")
+    (ws / "package.json").write_text("{}\n")
+    (ws / "_status.json").write_text('{"events": [], "complete": true}')
+    (ws / "_package.yaml").write_text(PKG)
+    real_dirname = os.path.dirname
+    monkeypatch.setattr(
+        "architect.webapp.os.path.dirname",
+        lambda p: str(root) if p == _webapp.__file__ else real_dirname(p),
+    )
+    monkeypatch.setattr("architect.webapp._bdcfg.load", lambda *a, **kw: BuildDeployConfig())
+    _webapp.app.config["TESTING"] = True
+    return ws
+
+
+def _post(body, raw=None):
+    with _webapp.app.test_client() as c:
+        if raw is not None:
+            return c.post("/deploy/publish", data=raw, content_type="application/json")
+        return c.post("/deploy/publish", json=body)
+
+
+def test_publish_route_returns_zip(pub_ws):
+    r = _post(GOOD)
+    assert r.status_code == 200 and r.mimetype == "application/zip"
+    assert r.headers["Content-Disposition"] == 'attachment; filename="publish-app-abc123.zip"'
+    assert r.headers["Cache-Control"] == "no-store"
+    assert all(n.startswith("apps/app-abc123/") for n in zipfile.ZipFile(io.BytesIO(r.data)).namelist())
+
+
+def test_publish_route_email_absent_and_nothing_logged(pub_ws, capsys, caplog, monkeypatch):
+    calls = []
+    monkeypatch.setattr("architect.webapp.record_event", lambda *a, **k: calls.append(a))
+    r = _post(GOOD)
+    z = zipfile.ZipFile(io.BytesIO(r.data))
+    for n in z.namelist():
+        assert b"alice.sentinel" not in z.read(n).lower()
+    out = capsys.readouterr()
+    logs = out.out + out.err + caplog.text
+    assert "sentinel" not in logs.lower() and calls == []
+
+
+@pytest.mark.parametrize("raw", ["[]", '"x"', "null", "not json"])
+def test_publish_route_400_not_object(pub_ws, raw):
+    r = _post(None, raw=raw)
+    assert r.status_code == 400 and r.get_json() == {"error": NOT_OBJ_MSG}
+
+
+@pytest.mark.parametrize("rid", [None, "", "ABC123DEF456", "../../etc/pa", 123, "abc123def4567"])
+def test_publish_route_400_bad_run_id(pub_ws, rid):
+    r = _post({**GOOD, "run_id": rid})
+    assert r.status_code == 400 and r.get_json() == {"error": RUN_ID_MSG}
+
+
+def test_publish_route_400_bad_login_not_echoed(pub_ws):
+    r = _post({**GOOD, "github_login": "Bad--Login<x>"})
+    assert r.status_code == 400 and r.get_json() == {"error": LOGIN_MSG}
+    assert "Bad--Login" not in r.get_data(as_text=True)
+
+
+def test_publish_route_400_bad_email_not_echoed(pub_ws):
+    r = _post({**GOOD, "email": "mallory@gmail.com"})
+    assert r.status_code == 400 and r.get_json() == {"error": EMAIL_MSG}
+    assert "mallory" not in r.get_data(as_text=True)
+
+
+def test_publish_route_check_order(pub_ws):
+    r = _post({"run_id": "bad", "github_login": "Bad--Login", "email": "x"})
+    assert r.get_json() == {"error": RUN_ID_MSG}
+    r = _post({**GOOD, "github_login": "Bad--Login", "email": "x"})
+    assert r.get_json() == {"error": LOGIN_MSG}
+
+
+def test_publish_route_404s(pub_ws):
+    r = _post({**GOOD, "run_id": "0123456789ab"})
+    assert r.status_code == 404 and r.get_json() == {"error": "Workspace not found: 0123456789ab"}
+    (pub_ws / "Dockerfile").unlink()
+    r = _post(GOOD)
+    assert r.status_code == 404 and "has no Dockerfile" in r.get_json()["error"]
+    (pub_ws / "_package.yaml").unlink()
+    r = _post(GOOD)
+    assert r.status_code == 404 and "missing _package.yaml" in r.get_json()["error"]
+
+
+def test_publish_route_409_missing_status(pub_ws):
+    (pub_ws / "_status.json").unlink()
+    r = _post(GOOD)
+    assert r.status_code == 409 and r.get_json() == {"error": NO_BUILD_MSG}
+
+
+@pytest.mark.parametrize("status", [
+    '{"events": [], "complete": false}',
+    '{"events": [], "complete": true, "fatal": "boom"}',
+    '{"events": [{"event": "build:component:error"}], "complete": true}',
+    "not json",
+])
+def test_publish_route_409_bad_status(pub_ws, status):
+    (pub_ws / "_status.json").write_text(status)
+    r = _post(GOOD)
+    assert r.status_code == 409 and r.get_json() == {"error": NO_BUILD_MSG}
+
+
+def test_publish_route_413(pub_ws):
+    (pub_ws / "big.txt").write_bytes(b"\n" * (5 * 1024 * 1024 + 1))
+    r = _post(GOOD)
+    assert r.status_code == 413, r.get_json()
+    assert r.get_json() == {"error": "Cannot publish: the app is larger than 5 MiB."}
+
+
+def test_publish_route_400_secret_not_allowed(pub_ws):
+    (pub_ws / "_package.yaml").write_text(PKG.replace("OPENWEATHER_API_KEY", "MY_SERVICE_KEY"))
+    r = _post(GOOD)
+    assert r.status_code == 400
+    assert r.get_json()["error"].startswith("This app needs the secret MY_SERVICE_KEY")
+
+
+def test_publish_route_400_junk_health(pub_ws):
+    (pub_ws / "src" / "app-server.js").unlink()
+    (pub_ws / "src" / "x.py").write_text("x = os.environ.get('PORT')\n")
+    r = _post(GOOD)
+    assert r.status_code == 400
+    assert r.get_json() == {"error": "Cannot publish: could not find a usable health check route."}
+
+
+def test_deploy_page_passes_publish_context(pub_ws):
+    seen = []
+
+    def rec(sender, template, context, **kw):
+        seen.append(context)
+
+    template_rendered.connect(rec, _webapp.app)
+    try:
+        with _webapp.app.test_client() as c:
+            assert c.get(f"/deploy?run={RUN}").status_code == 200
+    finally:
+        template_rendered.disconnect(rec, _webapp.app)
+    ctx = seen[0]
+    assert (ctx["publish_name"], ctx["publish_host"], ctx["repo_url"]) == (
+        "app-abc123", "app-abc123-training.tools.fubotv.net", "https://github.com/fubotv/Ops_Training_Repo")
