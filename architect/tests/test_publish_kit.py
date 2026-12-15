@@ -1,8 +1,10 @@
 """Publish kit: apps/<app>/ publish zip, input normalizers, app.yaml rendering."""
+import hashlib
 import inspect
 import io
 import os
 import shutil
+import subprocess
 import zipfile
 
 import pytest
@@ -352,3 +354,77 @@ def test_deploy_page_passes_publish_context(pub_ws):
     ctx = seen[0]
     assert (ctx["publish_name"], ctx["publish_host"], ctx["repo_url"]) == (
         "app-abc123", "app-abc123-training.tools.fubotv.net", "https://github.com/fubotv/Ops_Training_Repo")
+
+
+# ---- page ----
+
+ARCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MARK = "// ---- Publish to GitHub ----"
+ORIGINAL_DEPLOY_JS_SHA256 = "da02fc7e04c9927857331f487003cc599af8e90c90d8faae60fb3cdd2d12663a"
+
+
+def _read(rel):
+    with open(os.path.join(ARCH, rel), encoding="utf-8") as f:
+        return f.read()
+
+
+def _get(url):
+    with _webapp.app.test_client() as c:
+        return c.get(url)
+
+
+def test_deploy_html_publish_panel():
+    html = _read("templates/deploy.html")
+    for s in ['id="publish-panel"', 'id="publish-login"', 'id="publish-email"', 'id="publish-download"', 'id="publish-error"',
+              'id="publish-commands"', 'id="publish-copy"',
+              "Publish this app to GitHub. A merge to main builds and deploys it automatically.",
+              "Your GitHub username (you must open the PR from this account)",
+              "Your fubo email (used only as your git commit email on your laptop; not stored or uploaded to GitHub by this page)",
+              ">Download publish zip</button>", 'Replace "Your Name" first.',
+              "Without --global, git config only affects this clone.",
+              "The commit email is attribution only; signing in to GitHub is what authorises the push.",
+              'href="{{ repo_url }}/compare/main...add-{{ publish_name }}?expand=1"', ">Open the pull request</a>",
+              'href="{{ repo_url }}/actions/workflows/training-app-deploy.yml"', ">Watch the deploy</a>",
+              "Your app will be at https://{{ publish_host }}/ and keeps this address. To change it, edit files in apps/{{ publish_name }}/ on a new branch and open another PR.",
+              '<section id="publish-steps" hidden>', "<summary>Older deploy method (being retired)</summary>",
+              "window.PUBLISH_NAME = {{ publish_name | tojson }};", "deploy.js?v=20261215b"]:
+        assert s in html, s
+    assert "20261208e" not in html and 'href="https://{{ publish_host }}/"' in html
+
+
+def test_legacy_controls_inside_details_unchanged():
+    html = _read("templates/deploy.html")
+    a = html.index('<details id="legacy-deploy">')
+    b = html.index("</details>")
+    for i in ['id="deploy-kit-note"', 'id="editor"', 'id="image-build"', 'id="image-push"', 'id="apply"', 'id="log"',
+              'id="live-link"', 'id="template-file"', 'id="reset-template"']:
+        assert a < html.index(i) < b, i
+    assert html.index('id="publish-panel"') < a
+
+
+def test_deploy_page_renders_publish_values(pub_ws):
+    html = _get(f"/deploy?run={RUN}").get_data(as_text=True)
+    assert 'href="https://app-abc123-training.tools.fubotv.net/"' in html
+    assert "https://github.com/fubotv/Ops_Training_Repo/compare/main...add-app-abc123?expand=1" in html
+    assert "https://github.com/fubotv/Ops_Training_Repo/actions/workflows/training-app-deploy.yml" in html
+
+
+def test_deploy_js_existing_code_unchanged():
+    js = _read("static/deploy.js")
+    assert hashlib.sha256(js[:js.index(MARK)].rstrip("\n").encode()).hexdigest() == ORIGINAL_DEPLOY_JS_SHA256
+
+
+def test_deploy_js_publish_block():
+    block = _read("static/deploy.js").split(MARK, 1)[1]
+    for s in ['getElementById("legacy-deploy").addEventListener("toggle"', "window.EDITOR && window.EDITOR.layout()",
+              "/deploy/publish", ".value.trim().toLowerCase()", "{run_id: window.RUN_ID, github_login, email}",
+              "body.error", "publish-${window.PUBLISH_NAME}.zip", ".hidden = false", "git clone https://github.com/fubotv/Ops_Training_Repo.git",
+              "cd Ops_Training_Repo", 'git config user.email "${email}"', 'git config user.name "Your Name"', "git switch -c add-${app}",
+              "unzip ~/Downloads/publish-${app}.zip -d .", "git add apps/${app}", 'git commit -m "Add ${app}"', "git push -u origin add-${app}"]:
+        assert s in block, s
+    assert block.count(".value.trim().toLowerCase()") == 2 and "innerHTML" not in block and ".textContent = " in block
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node not installed")
+def test_deploy_js_node_check():
+    assert subprocess.run(["node", "--check", os.path.join(ARCH, "static", "deploy.js")]).returncode == 0
