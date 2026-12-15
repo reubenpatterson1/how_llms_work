@@ -177,3 +177,11 @@ def test_publish_zip_passes_validator(tmp_path, pub_dir, secret):
     assert (r.returncode, r.stdout) == (0, "OK apps/app-abc123 owner=octo-cat\n")
     assert run_tool("field", "apps/app-abc123", "needs_secret", cwd=repo).stdout == (
         "yes\n" if secret else "no\n")
+
+
+@pytest.mark.parametrize("run_id", ["../../etc/xx", "ABC123DEF456", "abc123def456\n", 123,
+                                    "abc123def4567", "", None])
+def test_zip_rejects_bad_run_id(pub_dir, run_id):
+    with pytest.raises(publish_kit.PublishError) as e:
+        publish_kit.build_publish_zip(run_id, str(pub_dir), "octo-cat", 3000, "/healthz", [])
+    assert str(e.value) == "Cannot publish: invalid run id."
