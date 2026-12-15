@@ -51,8 +51,8 @@ jobs:
           names = set()
           ok = bool(paths)
           for p in paths:
-              m = re.fullmatch(r"^apps/([^/]+)/.+$", p)
-              if m is None:
+              m = None if ("\n" in p or "\r" in p) else re.fullmatch(r"^apps/([^/]+)/.+$", p)
+              if m is None or re.fullmatch(r"app-[0-9a-f]{6}", m.group(1)) is None:
                   ok = False
                   break
               names.add(m.group(1))

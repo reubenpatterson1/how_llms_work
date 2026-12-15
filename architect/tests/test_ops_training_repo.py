@@ -757,6 +757,8 @@ def test_workflow_forbidden_triggers():
 
 
 def test_workflow_triggers():
+    assert set(on(check)) == {"pull_request"}
+    assert set(on(deploy)) == {"push", "workflow_dispatch", "schedule"}
     assert on(check) == {"pull_request": {"branches": ["main"]}}
     assert on(deploy)["push"] == {"branches": ["main"], "paths": ["apps/**"]}
     assert on(deploy)["schedule"] == [{"cron": "17 13 * * 1-5"}]
@@ -894,6 +896,11 @@ def _scope_repo(tmp_path, case):
         _write(repo / "apps/README.md", "y\n")
     elif case == "no_apps_paths":
         _write(repo / "README.md", "y\n")
+    elif case in ("newline_folder", "cr_folder"):
+        sep = "\n" if case == "newline_folder" else "\r"
+        _write(repo / f"apps/zzz{sep}app=app-aaaaaa/f", "y\n")
+    elif case == "bad_folder_name":
+        _write(repo / "apps/My-App/f", "y\n")
     elif case == "rename":
         (repo / "apps/app-bbbbbb").mkdir(parents=True, exist_ok=True)
         git(repo, "mv", "apps/app-aaaaaa/src/a.js", "apps/app-bbbbbb/a.js")
@@ -913,7 +920,8 @@ def test_scope_step_accepts_one_folder(tmp_path):
     assert outputs(gh_out) == {"app": "app-aaaaaa"}
 
 
-@pytest.mark.parametrize("case", ["two_folders", "github_file", "codeowners", "root_apps_file", "no_apps_paths"])
+@pytest.mark.parametrize("case", ["two_folders", "github_file", "codeowners", "root_apps_file", "no_apps_paths",
+                                  "newline_folder", "cr_folder", "bad_folder_name"])
 def test_scope_step_rejects(tmp_path, case):
     p, _ = _scope(tmp_path, case)
     assert p.returncode == 1 and SCOPE_MSG in p.stderr
