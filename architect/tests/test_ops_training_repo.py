@@ -433,3 +433,28 @@ def test_parity_kubectl_reads_yaml_like_python(tmp_path_factory):
             assert kubectl_view == yaml.safe_load(text)
     finally:
         subprocess.run(["kind", "delete", "cluster", "--name", "ops-training-parity"], timeout=300)
+
+
+# ---- fix round 1 ----
+def test_validate_symlinked_app_folder_rejected(tmp_path):
+    make_app(tmp_path / "real", name="app-aaaaaa")
+    (tmp_path / "apps").mkdir()
+    os.symlink("../real/app-aaaaaa", tmp_path / "apps" / APP)
+    r = _validate(tmp_path)
+    assert r.returncode == 1
+    assert r.stderr == "ERROR: apps/app-3f9a1c: symlinks are not allowed: .\n"
+
+
+def test_validate_symlinked_parent_rejected(tmp_path):
+    make_app(tmp_path / "elsewhere")
+    os.symlink("elsewhere", tmp_path / "apps")
+    r = _validate(tmp_path)
+    assert r.returncode == 1
+    assert r.stderr == "ERROR: apps/app-3f9a1c: symlinks are not allowed: apps\n"
+
+
+def test_validate_deeply_nested_yaml_no_traceback(tmp_path):
+    make_app(tmp_path / "apps", yaml_text=app_yaml_text() + "x: " + "[" * 3000 + "]" * 3000 + "\n")
+    r = _validate(tmp_path)
+    assert r.returncode == 1
+    assert "ERROR: apps/app-3f9a1c: " in r.stderr and "Traceback" not in r.stderr

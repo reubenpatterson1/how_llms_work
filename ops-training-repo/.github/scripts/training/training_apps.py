@@ -113,7 +113,7 @@ def yaml_safety_errors(text):
                 stack.append(["seq"])
             elif isinstance(ev, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
                 stack.pop()
-    except yaml.YAMLError as e:
+    except (yaml.YAMLError, RecursionError, MemoryError) as e:
         mark = getattr(e, "problem_mark", None)
         line = mark.line + 1 if mark is not None else 1
         add(f"app.yaml is not valid YAML (line {line})")
@@ -201,11 +201,11 @@ def _check_owner_rules(path, owner, base_ref, pr_author, errors):
         if not re.fullmatch(SHA40_RE, base_ref):
             errors.append("--base-ref must be a 40-character commit SHA")
             return
-        top = _git(["rev-parse", "--show-toplevel"], cwd=path)
-        if top.returncode != 0 or _git(["cat-file", "-e", f"{base_ref}^{{commit}}"], cwd=path).returncode != 0:
+        prefix = _git(["rev-parse", "--show-prefix"], cwd=path)
+        if prefix.returncode != 0 or _git(["cat-file", "-e", f"{base_ref}^{{commit}}"], cwd=path).returncode != 0:
             errors.append(BASE_UNAVAILABLE)
             return
-        rel = os.path.relpath(os.path.realpath(path), os.path.realpath(top.stdout.strip())).replace(os.sep, "/")
+        rel = prefix.stdout.strip().rstrip("/")
         spec = f"{base_ref}:{rel}/OWNER"
         if _git(["cat-file", "-e", spec], cwd=path).returncode == 0:
             shown = _git(["show", spec], cwd=path, text=False)
@@ -230,6 +230,22 @@ def _check_owner_rules(path, owner, base_ref, pr_author, errors):
 def validate_dir(path, base_ref=None, pr_author=None):
     app = os.path.basename(os.path.normpath(path))
     errors = []
+
+    # A symlinked folder (or a symlinked parent in a relative path) is never followed.
+    # Absolute paths are checked on the folder itself only, since their prefix may legitimately
+    # contain links (for example a temp directory).
+    norm = os.path.normpath(path)
+    if os.path.isabs(norm):
+        link = "." if os.path.islink(norm) else None
+    else:
+        link = None
+        parts = norm.split(os.sep)
+        for i in range(len(parts)):
+            if os.path.islink(os.sep.join(parts[: i + 1])):
+                link = "." if i == len(parts) - 1 else os.sep.join(parts[: i + 1]).replace(os.sep, "/")
+                break
+    if link is not None:
+        return [f"symlinks are not allowed: {link}"], None
 
     # 1
     if not re.fullmatch(APP_RE, app):
@@ -303,7 +319,7 @@ def validate_dir(path, base_ref=None, pr_author=None):
                 try:
                     doc = yaml.safe_load(text)
                     yaml_ok = True
-                except (yaml.YAMLError, ValueError) as e:
+                except (yaml.YAMLError, ValueError, RecursionError, MemoryError) as e:
                     mark = getattr(e, "problem_mark", None)
                     line = mark.line + 1 if mark is not None else 1
                     errors.append(f"app.yaml is not valid YAML (line {line})")
