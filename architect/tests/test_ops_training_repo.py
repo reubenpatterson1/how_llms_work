@@ -1056,3 +1056,42 @@ def test_pull_scan_step(tmp_path, pods, rc):
 @pytest.mark.skipif(shutil.which("actionlint") is None, reason="actionlint not installed")
 def test_actionlint():
     assert subprocess.run(["actionlint", CHECK_WF, DEPLOY_WF]).returncode == 0
+
+
+# ---- admin files ----
+PARENT_DIR = os.path.join(str(ROOT), "ops-training-repo")
+CODEOWNERS = os.path.join(PARENT_DIR, ".github", "CODEOWNERS")
+README = os.path.join(PARENT_DIR, "README.md")
+
+
+def test_codeowners_exact():
+    assert open(CODEOWNERS).read() == (
+        "*          @fubotv/ops-training-instructors\n"
+        "/apps/     @fubotv/ops-training-instructors\n"
+        "/.github/  @fubotv/ops-training-instructors\n")
+
+
+def test_readme_content():
+    t = open(README).read()
+    assert len(t.splitlines()) <= 40
+    for s in ["[skip ci]", "only one pending run", "60 days", "Never put keys in files",
+              "Run workflow", "CODEOWNERS", "required status check `check`",
+              "TRAINING_DEPLOY_ROLE_ARN", "ghcr-pull", "bypass", "OWNER"]:
+        assert s in t, s
+
+
+def test_staged_tree_is_exactly_the_parent_repo_files():
+    found = []
+    for dirpath, dirnames, filenames in os.walk(PARENT_DIR):
+        dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+        for fn in filenames:
+            if fn.endswith(".pyc"):
+                continue
+            found.append(os.path.relpath(os.path.join(dirpath, fn), PARENT_DIR))
+    assert sorted(found) == sorted([
+        "README.md", ".github/CODEOWNERS",
+        ".github/workflows/training-app-check.yml",
+        ".github/workflows/training-app-deploy.yml",
+        ".github/scripts/training/requirements.txt",
+        ".github/scripts/training/training_apps.py",
+        ".github/scripts/training/deploy_app.sh"])
