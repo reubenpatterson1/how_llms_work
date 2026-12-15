@@ -1,0 +1,76 @@
+name: training-app-check
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+      HEAD: ${{ github.event.pull_request.head.sha }}
+      PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+    steps:
+      - name: Check out the PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Load trusted tools from the base commit
+        run: |
+          set -euo pipefail
+          git show "$BASE:.github/scripts/training/training_apps.py" > "$RUNNER_TEMP/training_apps.py"
+          git show "$BASE:.github/scripts/training/requirements.txt" > "$RUNNER_TEMP/requirements.txt"
+          pip install --require-hashes -r "$RUNNER_TEMP/requirements.txt"
+      - name: Check the change is one app folder
+        id: scope
+        run: |
+          set -euo pipefail
+          git diff --name-only -z --no-renames "$BASE...$HEAD" > "$RUNNER_TEMP/changed.z"
+          python3 - "$RUNNER_TEMP/changed.z" <<'PY'
+          import os
+          import re
+          import sys
+
+          raw = open(sys.argv[1], "rb").read().decode("utf-8", "surrogateescape")
+          paths = [p for p in raw.split("\0") if p]
+          names = set()
+          ok = bool(paths)
+          for p in paths:
+              m = re.fullmatch(r"^apps/([^/]+)/.+$", p)
+              if m is None:
+                  ok = False
+                  break
+              names.add(m.group(1))
+          if not ok or len(names) != 1:
+              print("Learner PRs may change files in exactly one apps/<app>/ folder and nothing else.", file=sys.stderr)
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("app=" + names.pop() + "\n")
+          PY
+      - name: Validate the app folder
+        env:
+          APP: ${{ steps.scope.outputs.app }}
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/training_apps.py" validate "apps/$APP" --base-ref "$BASE" --pr-author "$PR_AUTHOR"
+      - name: Build the image without pushing
+        env:
+          APP: ${{ steps.scope.outputs.app }}
+        run: |
+          set -euo pipefail
+          docker build --platform linux/amd64 "apps/$APP"

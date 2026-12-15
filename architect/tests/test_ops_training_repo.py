@@ -675,3 +675,376 @@ def test_deploy_sh_text_rules():
 @pytest.mark.skipif(shutil.which("shellcheck") is None, reason="shellcheck not installed")
 def test_deploy_sh_shellcheck():
     assert subprocess.run(["shellcheck", DEPLOY_SH]).returncode == 0
+
+
+# ---- workflows ----
+WF_DIR = os.path.join(ROOT, "ops-training-repo", ".github", "workflows")
+CHECK_WF = os.path.join(WF_DIR, "training-app-check.yml")
+DEPLOY_WF = os.path.join(WF_DIR, "training-app-deploy.yml")
+REQS = os.path.join(ROOT, "ops-training-repo", ".github", "scripts", "training", "requirements.txt")
+CHECK_TEXT = open(CHECK_WF).read()
+DEPLOY_TEXT = open(DEPLOY_WF).read()
+SCOPE_MSG = "Learner PRs may change files in exactly one apps/<app>/ folder and nothing else."
+
+
+def load_wf(name):
+    with open(os.path.join(WF_DIR, name)) as f:
+        return yaml.safe_load(f)
+
+
+check = load_wf("training-app-check.yml")
+deploy = load_wf("training-app-deploy.yml")
+
+
+def on(wf):
+    return wf.get("on", wf.get(True))
+
+
+def step(wf, job, step_id):
+    for s in wf["jobs"][job]["steps"]:
+        if s.get("id") == step_id:
+            return s
+    raise KeyError(step_id)
+
+
+def _steps(wf):
+    return [s for job in wf["jobs"].values() for s in job["steps"]]
+
+
+def run_step(script, env, cwd):
+    tmp = os.path.join(str(cwd), "_step_tmp")
+    os.makedirs(tmp, exist_ok=True)
+    path = os.path.join(tmp, "step.sh")
+    with open(path, "w") as f:
+        f.write(script)
+    full = {
+        "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ["PATH"],
+        "HOME": os.environ.get("HOME", tmp),
+        "GITHUB_OUTPUT": os.path.join(tmp, "gh_out"),
+        "GITHUB_STEP_SUMMARY": os.path.join(tmp, "summary"),
+        "RUNNER_TEMP": tmp,
+    }
+    full.update(env)
+    for k in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"):
+        open(full[k], "a").close()
+    return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", path],
+                          cwd=str(cwd), env=full, text=True, capture_output=True, timeout=60)
+
+
+def outputs(path):
+    out = {}
+    for line in open(path).read().splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k] = v
+    return out
+
+
+def _gh(tmp_path, name):
+    return str(tmp_path / "_step_tmp" / name)
+
+
+def test_workflow_names_and_jobs():
+    assert check["name"] == "training-app-check" and set(check["jobs"]) == {"check"}
+    assert deploy["name"] == "training-app-deploy"
+    assert set(deploy["jobs"]) == {"detect", "build", "deploy", "pull-check"}
+
+
+def test_workflow_forbidden_triggers():
+    for t in (CHECK_TEXT, DEPLOY_TEXT):
+        for s in ("pull_request_target", "workflow_call", "workflow_run"):
+            assert s not in t
+
+
+def test_workflow_triggers():
+    assert on(check) == {"pull_request": {"branches": ["main"]}}
+    assert on(deploy)["push"] == {"branches": ["main"], "paths": ["apps/**"]}
+    assert on(deploy)["schedule"] == [{"cron": "17 13 * * 1-5"}]
+    assert on(deploy)["workflow_dispatch"]["inputs"]["app"]["required"] is True
+
+
+def test_workflow_permissions():
+    assert check["permissions"] == {} and deploy["permissions"] == {}
+    assert check["jobs"]["check"]["permissions"] == {"contents": "read"}
+    j = deploy["jobs"]
+    assert j["detect"]["permissions"] == {"contents": "read"}
+    assert j["build"]["permissions"] == {"contents": "read", "packages": "write"}
+    assert j["deploy"]["permissions"] == {"contents": "read", "id-token": "write"}
+    assert j["pull-check"]["permissions"] == {"id-token": "write"}
+
+
+def test_workflow_default_shell_bash():
+    for wf in (check, deploy):
+        assert wf["defaults"] == {"run": {"shell": "bash"}}
+
+
+def test_environment_only_on_deploy_and_pull_check():
+    assert "environment" not in check["jobs"]["check"]
+    assert {k for k, v in deploy["jobs"].items() if "environment" in v} == {"deploy", "pull-check"}
+    assert all(deploy["jobs"][k]["environment"] == "training-dev" for k in ("deploy", "pull-check"))
+
+
+def test_check_workflow_has_no_secret_login_or_push():
+    for s in ("secrets.", "environment", "docker login", "--push", "packages:"):
+        assert s not in CHECK_TEXT
+
+
+def test_check_workflow_loads_tools_from_base():
+    assert 'git show "$BASE:.github/scripts/training/training_apps.py" > "$RUNNER_TEMP/training_apps.py"' in CHECK_TEXT
+    assert 'git show "$BASE:.github/scripts/training/requirements.txt" > "$RUNNER_TEMP/requirements.txt"' in CHECK_TEXT
+    assert 'python3 "$RUNNER_TEMP/training_apps.py" validate "apps/$APP" --base-ref "$BASE" --pr-author "$PR_AUTHOR"' in CHECK_TEXT
+    assert ".github/scripts/training/training_apps.py validate" not in CHECK_TEXT.replace("$BASE:.github", "")
+
+
+def test_runs_use_env_not_interpolation():
+    for wf in (check, deploy):
+        for job in wf["jobs"].values():
+            for s in job["steps"]:
+                if "run" in s:
+                    assert "${{" not in s["run"] and s["run"].lstrip().startswith("set -euo pipefail")
+    assert check["jobs"]["check"]["env"] == {
+        "BASE": "${{ github.event.pull_request.base.sha }}",
+        "HEAD": "${{ github.event.pull_request.head.sha }}",
+        "PR_AUTHOR": "${{ github.event.pull_request.user.login }}"}
+
+
+def test_job_conditions_and_concurrency():
+    j = deploy["jobs"]
+    assert j["detect"]["if"] == "github.event_name != 'schedule'"
+    assert j["build"]["if"] == "needs.detect.outputs.apps != '[]'"
+    assert "needs.detect.result == 'success'" in j["deploy"]["if"] and "!cancelled()" in j["deploy"]["if"]
+    assert j["deploy"]["needs"] == ["detect", "build"]
+    assert j["deploy"]["concurrency"] == {"group": "training-deploy-${{ matrix.app }}", "cancel-in-progress": False}
+    assert j["build"]["strategy"]["fail-fast"] is False and j["pull-check"]["if"] == "github.event_name == 'schedule'"
+
+
+def test_runners_and_timeouts():
+    assert all(job["runs-on"] == "ubuntu-24.04" for wf in (check, deploy) for job in wf["jobs"].values())
+    assert (check["jobs"]["check"]["timeout-minutes"], deploy["jobs"]["build"]["timeout-minutes"],
+            deploy["jobs"]["deploy"]["timeout-minutes"]) == (15, 20, 15)
+    assert deploy["jobs"]["detect"]["timeout-minutes"] == 10 and deploy["jobs"]["pull-check"]["timeout-minutes"] == 10
+
+
+def test_actions_sha_pinned():
+    uses = re.findall(r"^\s*(?:-\s*)?uses:\s*(.+)$", CHECK_TEXT + DEPLOY_TEXT, re.M)
+    assert uses and all(re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40} # v\S+", u.strip()) for u in uses)
+    assert {u.split("@")[0] for u in uses} == {
+        "actions/checkout", "actions/setup-python", "actions/upload-artifact",
+        "actions/download-artifact", "aws-actions/configure-aws-credentials"}
+
+
+def test_python_setup_and_hash_pins():
+    for wf in (check, deploy):
+        for s in _steps(wf):
+            if s.get("uses", "").startswith("actions/setup-python@"):
+                assert s["with"]["python-version"] == "3.12"
+            if "run" in s and "pip install" in s["run"]:
+                assert "--require-hashes" in s["run"]
+    lines = open(REQS).read().splitlines()
+    assert len(lines) == 3 and lines[0] == "pyyaml==6.0.2 \\"
+    assert re.fullmatch(r"    --hash=sha256:[0-9a-f]{64} \\", lines[1])
+    assert re.fullmatch(r"    --hash=sha256:[0-9a-f]{64}", lines[2])
+
+
+def test_secrets_scoped_to_single_steps():
+    assert DEPLOY_TEXT.count("secrets.OPENWEATHER_API_KEY") == 1 and DEPLOY_TEXT.count("secrets.GITHUB_TOKEN") == 1
+    holders = [s for s in _steps(deploy) if "secrets.OPENWEATHER_API_KEY" in str(s.get("env", {}))]
+    assert len(holders) == 1 and "bash .github/scripts/training/deploy_app.sh" in holders[0]["run"]
+    holders = [s for s in _steps(deploy) if "secrets.GITHUB_TOKEN" in str(s.get("env", {}))]
+    assert len(holders) == 1 and "docker login" in holders[0]["run"]
+
+
+def test_build_and_deploy_commands_pinned():
+    for s in ['printf \'%s\' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin',
+              'docker buildx build --platform linux/amd64 --push --label org.opencontainers.image.source=https://github.com/fubotv/Ops_Training_Repo --metadata-file "$RUNNER_TEMP/meta.json" -t "$IMAGE" "apps/$APP"',
+              'aws eks update-kubeconfig --name vat-development-blue --region us-east-1 --alias vat-dev --kubeconfig "$RUNNER_TEMP/kubeconfig"',
+              'validate "apps/$APP" --base-ref "$BEFORE"', "Build failed for $APP; nothing to deploy."]:
+        assert s in DEPLOY_TEXT
+    for s in _steps(deploy):
+        if s.get("uses", "").startswith("actions/upload-artifact@"):
+            assert s["with"]["retention-days"] == 1
+        if s.get("uses", "").startswith("aws-actions/configure-aws-credentials@"):
+            assert s["with"]["role-to-assume"] == "${{ vars.TRAINING_DEPLOY_ROLE_ARN }}"
+            assert s["with"]["aws-region"] == "us-east-1"
+
+
+# step scripts executed for real against temp git repos
+def _scope_repo(tmp_path, case):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.email", "t@example.com")
+    git(repo, "config", "user.name", "t")
+    for rel in ("apps/app-aaaaaa/src/a.js", "apps/app-aaaaaa/b.txt", "apps/app-bbbbbb/c.txt", "README.md"):
+        _write(repo / rel, "x\n")
+    base = commit_all(repo, "base")
+    if case == "ok":
+        _write(repo / "apps/app-aaaaaa/b.txt", "y\n")
+        _write(repo / "apps/app-aaaaaa/new.txt", "y\n")
+    elif case == "two_folders":
+        _write(repo / "apps/app-aaaaaa/b.txt", "y\n")
+        _write(repo / "apps/app-bbbbbb/c.txt", "y\n")
+    elif case == "github_file":
+        _write(repo / "apps/app-aaaaaa/b.txt", "y\n")
+        _write(repo / ".github/workflows/x.yml", "y\n")
+    elif case == "codeowners":
+        _write(repo / "apps/app-aaaaaa/b.txt", "y\n")
+        _write(repo / ".github/CODEOWNERS", "y\n")
+    elif case == "root_apps_file":
+        _write(repo / "apps/README.md", "y\n")
+    elif case == "no_apps_paths":
+        _write(repo / "README.md", "y\n")
+    elif case == "rename":
+        (repo / "apps/app-bbbbbb").mkdir(parents=True, exist_ok=True)
+        git(repo, "mv", "apps/app-aaaaaa/src/a.js", "apps/app-bbbbbb/a.js")
+    head = commit_all(repo, "head")
+    return repo, base, head
+
+
+def _scope(tmp_path, case):
+    repo, base, head = _scope_repo(tmp_path, case)
+    p = run_step(step(check, "check", "scope")["run"], {"BASE": base, "HEAD": head}, repo)
+    return p, _gh(repo, "gh_out")
+
+
+def test_scope_step_accepts_one_folder(tmp_path):
+    p, gh_out = _scope(tmp_path, "ok")
+    assert p.returncode == 0, p.stderr
+    assert outputs(gh_out) == {"app": "app-aaaaaa"}
+
+
+@pytest.mark.parametrize("case", ["two_folders", "github_file", "codeowners", "root_apps_file", "no_apps_paths"])
+def test_scope_step_rejects(tmp_path, case):
+    p, _ = _scope(tmp_path, case)
+    assert p.returncode == 1 and SCOPE_MSG in p.stderr
+
+
+def test_scope_step_rejects_cross_folder_rename(tmp_path):
+    p, _ = _scope(tmp_path, "rename")
+    assert p.returncode == 1 and SCOPE_MSG in p.stderr
+
+
+def _detect_repo(tmp_path):
+    repo = tmp_path / "d"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "config", "user.email", "t@example.com")
+    git(repo, "config", "user.name", "t")
+    dest = repo / ".github" / "scripts" / "training"
+    dest.mkdir(parents=True)
+    shutil.copy(os.path.join(ROOT, "ops-training-repo", ".github", "scripts", "training", "training_apps.py"), dest)
+    _write(repo / "apps/app-aaaaaa/a.txt", "x\n")
+    _write(repo / "apps/app-bbbbbb/b.txt", "x\n")
+    before = commit_all(repo, "base")
+    _write(repo / "apps/app-aaaaaa/a.txt", "y\n")
+    head = commit_all(repo, "head")
+    return repo, before, head
+
+
+def test_detect_step_push_lists_changed(tmp_path):
+    repo, before, head = _detect_repo(tmp_path)
+    p = run_step(step(deploy, "detect", "apps")["run"],
+                 {"EVENT": "push", "BEFORE": before, "INPUT_APP": "", "GITHUB_SHA": head}, repo)
+    assert p.returncode == 0, p.stderr
+    assert outputs(_gh(repo, "gh_out")) == {"apps": '["app-aaaaaa"]'}
+
+
+def test_detect_step_rejects_zero_before(tmp_path):
+    repo, _, head = _detect_repo(tmp_path)
+    p = run_step(step(deploy, "detect", "apps")["run"],
+                 {"EVENT": "push", "BEFORE": "0" * 40, "INPUT_APP": "", "GITHUB_SHA": head}, repo)
+    assert p.returncode == 1
+    assert 'Cannot work out which apps changed. Re-run per app with "Run workflow" on main.' in p.stderr
+
+
+@pytest.mark.parametrize("inp,ok", [("app-aaaaaa", True), ("app-ffffff", False), ("../x", False), ("app-AAAAAA", False)])
+def test_detect_step_dispatch(tmp_path, inp, ok):
+    repo = tmp_path / "d"
+    _write(repo / "apps/app-aaaaaa/a.txt", "x\n")
+    p = run_step(step(deploy, "detect", "apps")["run"],
+                 {"EVENT": "workflow_dispatch", "BEFORE": "", "INPUT_APP": inp, "GITHUB_SHA": "a" * 40}, repo)
+    assert (p.returncode == 0) is ok, p.stderr
+    if ok:
+        assert outputs(_gh(repo, "gh_out")) == {"apps": '["app-aaaaaa"]'}
+    else:
+        assert "Input app must look like app-xxxxxx and apps/<app> must exist on main." in p.stderr
+
+
+def _guard_repo(tmp_path, y_touches):
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    git(work, "config", "user.email", "t@example.com")
+    git(work, "config", "user.name", "t")
+    git(work, "remote", "add", "origin", str(origin))
+    _write(work / "apps/app-aaaaaa/a.txt", "0\n")
+    _write(work / "apps/app-bbbbbb/b.txt", "0\n")
+    commit_all(work, "init")
+    _write(work / "apps/app-aaaaaa/a.txt", "1\n")
+    x = commit_all(work, "X")
+    _write(work / f"apps/{y_touches}/z.txt", "1\n")
+    y = commit_all(work, "Y")
+    git(work, "push", "-q", "origin", "main")
+    return work, x, y
+
+
+def _guard(tmp_path, y_touches, use_y=False):
+    work, x, y = _guard_repo(tmp_path, y_touches)
+    sha = y if use_y else x
+    git(work, "checkout", "-q", sha)
+    p = run_step(step(deploy, "deploy", "guard")["run"], {"APP": "app-aaaaaa", "GITHUB_SHA": sha}, work)
+    assert p.returncode == 0, p.stderr
+    return outputs(_gh(work, "gh_out")), open(_gh(work, "summary")).read()
+
+
+def test_guard_step_skips_when_newer_commit_touches_app(tmp_path):
+    out, summary = _guard(tmp_path, "app-aaaaaa")
+    assert out == {"skip": "true"}
+    assert "Skipped: a newer commit changes apps/app-aaaaaa and will deploy it." in summary
+
+
+def test_guard_step_deploys_when_newer_commit_touches_other_app(tmp_path):
+    out, _ = _guard(tmp_path, "app-bbbbbb")
+    assert out == {"skip": "false"}
+
+
+def test_guard_step_deploys_newest(tmp_path):
+    out, _ = _guard(tmp_path, "app-aaaaaa", use_y=True)
+    assert out == {"skip": "false"}
+
+
+def _pods(kind):
+    def pod(image, waiting=None):
+        state = {"waiting": {"reason": waiting}} if waiting else {"running": {}}
+        return {"metadata": {"name": "app-aaaaaa-x"},
+                "status": {"containerStatuses": [{"image": image, "state": state}]}}
+    ghcr = "ghcr.io/fubotv/ops_training_repo/app-aaaaaa:" + "a" * 40
+    items = {
+        "ghcr_errimagepull": [pod(ghcr, "ErrImagePull")],
+        "ghcr_backoff": [pod(ghcr, "ImagePullBackOff")],
+        "other_registry_backoff": [pod("docker.io/library/nginx:1", "ImagePullBackOff")],
+        "healthy": [pod(ghcr)],
+    }[kind]
+    return {"items": items}
+
+
+@pytest.mark.parametrize("pods,rc", [("ghcr_errimagepull", 1), ("ghcr_backoff", 1),
+                                     ("other_registry_backoff", 0), ("healthy", 0)])
+def test_pull_scan_step(tmp_path, pods, rc):
+    tmp = tmp_path / "_step_tmp"
+    tmp.mkdir()
+    (tmp / "pods.json").write_text(json.dumps(_pods(pods)))
+    p = run_step(step(deploy, "pull-check", "pull-scan")["run"], {}, tmp_path)
+    assert p.returncode == rc, p.stderr
+    if rc:
+        assert "Image pull failures for ghcr.io/fubotv/ops_training_repo images:" in p.stdout
+        assert "app-aaaaaa-x: ErrImagePull" in p.stdout or "app-aaaaaa-x: ImagePullBackOff" in p.stdout
+    else:
+        assert "No image pull failures." in p.stdout
+
+
+@pytest.mark.skipif(shutil.which("actionlint") is None, reason="actionlint not installed")
+def test_actionlint():
+    assert subprocess.run(["actionlint", CHECK_WF, DEPLOY_WF]).returncode == 0
