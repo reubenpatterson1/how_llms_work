@@ -98,14 +98,14 @@ fi
 t_rollout=$((SECONDS - mark))
 
 mark=$SECONDS
-selector="$(k get deployment "$APP" -o json | python3 -c '
+deadline=$((SECONDS + READY_TIMEOUT_S))
+while true; do
+  selector="$(k get deployment "$APP" -o json 2>/dev/null | python3 -c '
 import json, sys
 m = json.load(sys.stdin)["spec"]["selector"]["matchLabels"]
 print(",".join(f"{k}={m[k]}" for k in sorted(m)))
-')"
-deadline=$((SECONDS + READY_TIMEOUT_S))
-while true; do
-  if k get pods -l "$selector" -o json | python3 -c '
+' 2>/dev/null)" || selector=""
+  if [[ -n "$selector" ]] && k get pods -l "$selector" -o json 2>/dev/null | python3 -c '
 import json, sys
 digest = sys.argv[1]
 for p in json.load(sys.stdin)["items"]:
@@ -115,7 +115,7 @@ for p in json.load(sys.stdin)["items"]:
     if ready and new:
         sys.exit(0)
 sys.exit(1)
-' "$DIGEST"; then
+' "$DIGEST" 2>/dev/null; then
     break
   fi
   if (( SECONDS >= deadline )); then

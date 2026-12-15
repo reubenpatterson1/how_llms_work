@@ -464,7 +464,8 @@ def test_validate_deeply_nested_yaml_no_traceback(tmp_path):
 
 
 # ---- deploy_app.sh ----
-DEPLOY_SH = str(ROOT / "ops-training-repo" / ".github" / "scripts" / "training" / "deploy_app.sh")
+DEPLOY_SH = os.environ.get("DEPLOY_SH_UNDER_TEST") or str(
+    ROOT / "ops-training-repo" / ".github" / "scripts" / "training" / "deploy_app.sh")
 DNS_NOTE = ("The app is running. DNS for a new address can take a few minutes to appear. If the link "
             "does not open yet, wait 2 to 3 minutes and try again; opening it too early can make "
             "your computer remember the failure.")
@@ -496,6 +497,9 @@ elif a[:2] == ["get", "deployment"] and a[3:4] == ["-o"] and a[4].startswith("js
 elif a[:2] == ["rollout", "status"]:
     sys.exit(sc["rollout_rc"])
 elif a[:2] == ["get", "deployment"] and a[3:] == ["-o", "json"]:
+    if sc.get("deployment_json_rc"):
+        sys.stderr.write("Unable to connect\\n")
+        sys.exit(sc["deployment_json_rc"])
     print(json.dumps({{"spec": {{"selector": {{"matchLabels": sc["labels"]}}}}}}))
 elif a[:3] == ["get", "pods", "-l"] and a[-2:] == ["-o", "json"]:
     print(json.dumps({{"items": sc["pods"]}}))
@@ -558,6 +562,16 @@ def test_deploy_sh_happy_path(tmp_path):
     p, recs, summary = run_deploy(tmp_path, OK)
     assert p.returncode == 0, p.stderr
     assert all(r["argv"][:4] == ["--context", "vat-dev", "-n", "training"] for r in recs)
+    assert [r["argv"][4:] for r in recs] == [
+        ["create", "secret", "generic", "app-3f9a1c-openweather", "--from-file=OPENWEATHER_API_KEY=/dev/stdin",
+         "--dry-run=client", "-o", "yaml"],
+        ["apply", "--server-side", "--force-conflicts", "--field-manager=ops-training-deploy", "-f", "-"],
+        ["apply", "-f", "-"],
+        ["get", "deployment", "app-3f9a1c", "-o", "jsonpath={.spec.template.spec.containers[*].image}"],
+        ["rollout", "status", "deployment/app-3f9a1c", "--timeout=5s"],
+        ["get", "deployment", "app-3f9a1c", "-o", "json"],
+        ["get", "pods", "-l", "app=app-3f9a1c", "-o", "json"],
+    ]
     creates = [r for r in recs if r["argv"][4:7] == ["create", "secret", "generic"]]
     assert len(creates) == 1 and creates[0]["stdin"] == SENTINEL
     b64 = base64.b64encode(SENTINEL.encode()).decode()
@@ -613,6 +627,21 @@ def test_deploy_sh_rollout_failure(tmp_path):
 def test_deploy_sh_not_ready_pod(tmp_path):
     p, _, _ = run_deploy(tmp_path, _scenario(pods=[_pod(ready=False)]))
     assert p.returncode == 1 and "no ready pod runs the new image within 2s" in p.stderr
+
+
+def test_deploy_sh_ready_pod_with_old_digest(tmp_path):
+    p, _, _ = run_deploy(tmp_path, _scenario(pods=[_pod(image_ids=[GHCR + "sha256:" + "c" * 64])]))
+    assert p.returncode == 1 and "no ready pod runs the new image" in p.stderr
+
+
+def test_deploy_sh_selector_fetch_failure_reports_and_diagnoses(tmp_path):
+    p, recs, _ = run_deploy(tmp_path, _scenario(deployment_json_rc=1))
+    assert p.returncode == 1
+    assert "ERROR: app-3f9a1c: no ready pod runs the new image within 2s" in p.stderr
+    assert "Traceback" not in p.stderr
+    assert "no pods selected: deployment/app-3f9a1c not found" in p.stdout
+    assert any(r["argv"][4:] == ["get", "application/app-3f9a1c", "deployment/app-3f9a1c", "-o", "wide"] for r in recs)
+    assert not any(r["argv"][4:6] == ["get", "pods"] for r in recs)
 
 
 def test_deploy_sh_err_image_pull_in_diagnostics(tmp_path):
