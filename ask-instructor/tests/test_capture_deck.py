@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
@@ -10,8 +11,10 @@ from pathlib import Path
 import pytest
 
 from build_pack import build_pack
+import capture_deck
 from capture_deck import (CaptureError, capture, check_clean, choose_title, diff_text, humanise,
                           load_recipe, main, make_server, normalise_text, stage_text_file)
+from capture_deck import _allowed
 
 HERE = Path(__file__).resolve().parent
 FIX = HERE / "fixtures" / "capture_deck"
@@ -27,6 +30,27 @@ def test_load_recipe_defaults_and_errors(tmp_path):
         p = tmp_path / "r.json"; p.write_text(json.dumps({**json.loads((RECIPES / "part4.json").read_text()), **bad}))
         with pytest.raises(CaptureError) as e: load_recipe(p)
         assert e.value.code == 2
+
+
+@pytest.mark.parametrize("base", ["part4/", "/part4", "part4", ""])
+def test_load_recipe_rejects_bad_base(tmp_path, base):
+    p = tmp_path / "r.json"; p.write_text(json.dumps({**json.loads((RECIPES / "part4.json").read_text()), "base": base}))
+    with pytest.raises(CaptureError) as e: load_recipe(p)
+    assert e.value.code == 2
+
+
+def test_network_filter_is_own_port_only():
+    assert _allowed("http://127.0.0.1:5000/part4/", 5000)
+    assert not _allowed("http://127.0.0.1:5001/x", 5000)
+    assert _allowed("https://fonts.gstatic.com/s/x.woff2", 5000)
+    assert not _allowed("https://example.invalid/", 5000)
+
+
+def test_missing_playwright_is_a_precondition_error(tmp_path, monkeypatch):
+    repo = _repo_with_fixture(tmp_path)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", None)
+    with pytest.raises(CaptureError) as e: capture(repo / "recipe.json", tmp_path / "out", repo)
+    assert e.value.code == 2 and "playwright" in str(e.value)
 
 
 def test_recipes_are_the_spec_values():
@@ -112,3 +136,13 @@ def test_capture_part4_acceptance(tmp_path):
     assert len(cap["slides"]) == 26 and cap["slides"][0] == "s0a" and cap["slides"][-1] == "s18"
     assert {k: v for k, v in stages.items() if v != 1} == {"s0b": 8, "s2": 6, "s5": 5, "s7": 5}
     assert json.loads((tmp_path / "p4/s0a/meta.json").read_text())["title"] == "The Deployment Stack: What You Are Actually Doing"
+
+
+@pytest.mark.capture
+@capture_only
+def test_paused_animation_does_not_hang_capture(tmp_path):
+    repo = _repo_with_fixture(tmp_path); result = {}
+    t = threading.Thread(target=lambda: result.setdefault("cap", capture(repo / "recipe.json", tmp_path / "out", repo)), daemon=True)
+    t.start(); t.join(90)
+    assert not t.is_alive(), "capture hung on a paused animation"
+    assert result["cap"]["slides"] == ["intro", "staged", "recipe"]

@@ -112,6 +112,8 @@ def load_recipe(path: Path) -> dict:
     for k in ("module", "deck_dir", "base", "label"):
         if not r[k]:
             _bad(f"{k} must not be empty")
+    if not (r["base"].startswith("/") and r["base"].endswith("/")):
+        _bad("base must start and end with '/'")
     if not _is_str_list(r["no_ask"]):
         _bad("no_ask must be a list of strings")
     if not _is_str_list(r["aliases"]):
@@ -214,6 +216,13 @@ def make_server(dist: Path, base: str) -> ThreadingHTTPServer:
     return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 
 
+def _allowed(url: str, port: int) -> bool:
+    parts = urlsplit(url)
+    if parts.hostname == "127.0.0.1":
+        return parts.port == port
+    return parts.hostname in ALLOWED_HOSTS
+
+
 def _build(deck: Path) -> None:
     steps = []
     if not (deck / "node_modules").exists():
@@ -248,9 +257,9 @@ def _capture_stage(page, recipe: dict, wait_ms: int) -> tuple[str, bytes, int, b
     finally:
         page.evaluate("(el) => el.remove()", handle)
         # Transitions restart once the style is gone; let them finish so nav controls are visible again.
-        page.evaluate("Promise.all(document.getAnimations()"
-                      ".filter((a) => a.effect && a.effect.getComputedTiming().endTime !== Infinity)"
-                      ".map((a) => a.finished.catch(() => null))).then(() => true)")
+        page.evaluate("Promise.race([Promise.all(document.getAnimations()"
+                      ".filter((a) => a.playState === 'running' && a.effect && a.effect.getComputedTiming().endTime !== Infinity)"
+                      ".map((a) => a.finished.catch(() => null))), new Promise((r) => setTimeout(r, 5000))]).then(() => true)")
     im = Image.open(io.BytesIO(shot))
     cropped = im.height > MAX_SHOT_HEIGHT
     if cropped:
@@ -311,7 +320,6 @@ def _capture_slide(page, recipe: dict, sid: str) -> list[tuple[str, str, bytes, 
 def capture(recipe_path: Path, out: Path, repo_root: Path) -> dict:
     recipe_path, out, repo_root = Path(recipe_path), Path(out), Path(repo_root)
     recipe = load_recipe(recipe_path)
-    AUTO_WAIT_MS = 600
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise CaptureError(f"{out} exists and is not empty", 2)
     commit = check_clean(repo_root, recipe["deck_dir"])
@@ -327,16 +335,19 @@ def capture(recipe_path: Path, out: Path, repo_root: Path) -> dict:
     page_errors: list[str] = []
     slides: list[dict] = []
     try:
-        from playwright.sync_api import sync_playwright
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as e:
+            raise CaptureError(f"playwright is not installed (pip install -r requirements-capture.txt): {e}", 2)
         with sync_playwright() as pw:
             browser = pw.chromium.launch(headless=True, args=CHROMIUM_ARGS)
             try:
                 context = browser.new_context(
                     viewport={"width": VIEWPORT["width"], "height": VIEWPORT["height"]},
                     device_scale_factor=VIEWPORT["scale"], reduced_motion="reduce",
-                    locale="en-US", timezone_id="UTC")
+                    locale="en-US", timezone_id="UTC", service_workers="block")
                 context.route("**/*", lambda route: route.continue_()
-                              if urlsplit(route.request.url).hostname in ALLOWED_HOSTS else route.abort())
+                              if _allowed(route.request.url, server.server_address[1]) else route.abort())
                 page = context.new_page()
                 page.on("pageerror", lambda e: (page_errors.append(str(e)), print(f"warning: pageerror: {e}", file=sys.stderr)))
                 page.goto(url)

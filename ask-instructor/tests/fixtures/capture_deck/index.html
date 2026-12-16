@@ -1,6 +1,8 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Capture fixture</title></head>
+<head><meta charset="utf-8"><title>Capture fixture</title>
+<style>@keyframes fade { from { opacity: 0.5; } to { opacity: 1; } }
+.paused { animation: fade 1s; animation-play-state: paused; }</style></head>
 <body>
 <main id="slide"></main>
 <nav><button id="prev">Previous</button> <button id="next">Next</button></nav>
@@ -14,7 +16,7 @@
   function render() {
     var id = IDS[idx];
     if (id === 'intro') {
-      main.innerHTML = '<h1>Intro</h1><p>This is the introduction slide of the capture fixture deck.</p>';
+      main.innerHTML = '<h1>Intro</h1><p class="paused">This is the introduction slide of the capture fixture deck.</p>';
     } else if (id === 'staged') {
       main.innerHTML = '<h1>Staged</h1><span class="pipeline-counter">' + stage + ' / 3</span> ' +
         '<button class="pipeline-btn pipeline-btn-secondary">Back</button> ' +
