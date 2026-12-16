@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Capture fixture</title></head>
+<body>
+<main id="slide"></main>
+<nav><button id="prev">Previous</button> <button id="next">Next</button></nav>
+<script>
+  var IDS = ['intro', 'staged', 'recipe'];
+  var idx = 0;
+  var stage = 1;
+  var revealed = 0;
+  var main = document.getElementById('slide');
+
+  function render() {
+    var id = IDS[idx];
+    if (id === 'intro') {
+      main.innerHTML = '<h1>Intro</h1><p>This is the introduction slide of the capture fixture deck.</p>';
+    } else if (id === 'staged') {
+      main.innerHTML = '<h1>Staged</h1><span class="pipeline-counter">' + stage + ' / 3</span> ' +
+        '<button class="pipeline-btn pipeline-btn-secondary">Back</button> ' +
+        '<button class="pipeline-btn pipeline-btn-primary">Forward</button>';
+      main.querySelector('.pipeline-btn-primary').onclick = function () { if (stage < 3) { stage++; render(); } };
+      main.querySelector('.pipeline-btn-secondary').onclick = function () { if (stage > 1) { stage--; render(); } };
+    } else {
+      main.innerHTML = '<h1>Recipe</h1><div id="lines"></div><button id="reveal">Reveal</button>';
+      var lines = document.getElementById('lines');
+      for (var j = 1; j <= revealed; j++) {
+        var p = document.createElement('p'); p.textContent = 'Line ' + j; lines.appendChild(p);
+      }
+      var btn = document.getElementById('reveal');
+      btn.disabled = revealed >= 2;
+      btn.onclick = function () { if (revealed < 2) { revealed++; render(); } };
+    }
+    var info = { id: id, index: idx, total: IDS.length };
+    window.__LLM_SLIDE__ = info;
+    window.dispatchEvent(new CustomEvent('llm:slide-change', { detail: info }));
+  }
+
+  document.getElementById('next').onclick = function () { if (idx < IDS.length - 1) { idx++; render(); } };
+  document.getElementById('prev').onclick = function () { if (idx > 0) { idx--; render(); } };
+  render();
+</script>
+</body>
+</html>
