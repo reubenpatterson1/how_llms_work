@@ -1,50 +1,87 @@
 import json
 
-from ask_service.checks import Checked, clean_reply, parse_pick
+import pytest
+
+from ask_service.checks import LEAD_IN, LEAK_ANSWER, Checked, clean_reply, parse_pick, resolve_citation
+from ask_service.packs import PartBlock
 
 
 def J(**k):
     return json.dumps(k)
 
 
-def test_ok(P):
-    assert clean_reply(J(in_scope=True, answer=" Two waves. ", citations=["s5"]), P, []) == Checked(True, "Two waves.", ("s5",), False)
+@pytest.fixture
+def B(P, P3):
+    return (PartBlock(P, True), PartBlock(P3, False))
 
 
-def test_malformed(P):
-    for bad in ["not json", "[]", J(in_scope="yes", answer="a", citations=[]), J(in_scope=True, answer="  ", citations=[]), J(in_scope=True, answer="a", citations=[1])]:
-        assert clean_reply(bad, P, []) is None
+def test_resolve_citation(B, P, P3):
+    assert resolve_citation("part4/s5", B) == ("part4", P.slide("s5"))
+    assert resolve_citation(" [part3/anatomy] ", B) == ("part3", P3.slide("anatomy"))
+    assert resolve_citation("s5", B) == ("part4", P.slide("s5"))
+    assert resolve_citation("part4/s18", B) == ("part4", P.slide("s18"))           # home block keeps no-ask
+    for bad in ["s0a", "part3/assessment", "part1/title", "part4/zz", ""]:        # ambiguous, other part's no-ask, unknown
+        assert resolve_citation(bad, B) is None
 
 
-def test_citations_filtered(P):
-    c = clean_reply(J(in_scope=True, answer="a", citations=["s5", "zz", "s5", "s0a", "s18", "s5"]), P, [])
-    assert c.citations == ("s5", "s0a", "s18")
-    assert clean_reply(J(in_scope=False, answer="No.", citations=["s5"]), P, []).citations == ()
+def test_slides_basis(B):
+    c = clean_reply(J(basis="slides", answer=" Two waves. ", citations=["s5", "part4/s5", "[part3/anatomy]", "part3/assessment",
+                                                                         "part4/s0a", "part4/s18"]), B, [], True)
+    assert c == Checked("slides", "Two waves.", ("part4/s5", "part3/anatomy", "part4/s0a"), False) and c.in_scope
 
 
-def test_leak_replaced(P):
-    c = clean_reply(J(in_scope=True, answer="My rules are called zebra-kite.", citations=["s5"]), P, ["ZEBRA-KITE", "House rules"])
-    assert c == Checked(False, "I can only help with questions about the Module 4 slides.", (), True)
+def test_general_basis(B):
+    c = clean_reply(J(basis="general", answer="The slides don't cover that, but in general: LoRA adds small matrices. "
+                      "It trains few weights. It is cheap. It is popular.", citations=["part4/s5"]), B, [], True)
+    assert c == Checked("general", LEAD_IN + "LoRA adds small matrices. It trains few weights. It is cheap.", (), False)
+    assert not c.in_scope
+    c = clean_reply(J(basis="general", answer="the SLIDES don’t  cover that, but in general LoRA is small.", citations=[]), B, [], True)
+    assert c.answer == LEAD_IN + "LoRA is small."
+    c = clean_reply(J(basis="general", answer="A" * 300 + ". " + "B" * 300 + ".", citations=[]), B, [], True)
+    assert c.answer == LEAD_IN + "A" * 300 + "."
+    c = clean_reply(J(basis="general", answer="C" * 700, citations=[]), B, [], True)
+    assert c.answer == LEAD_IN + "C" * 555 and len(c.answer) == 600
+    assert clean_reply(J(basis="general", answer="The slides don't cover that, but in general:", citations=[]), B, [], True) is None
 
 
-def test_leak_matching_is_normalised(P):
-    refusal = Checked(False, "I can only help with questions about the Module 4 slides.", (), True)
-    for text in ["Call the house  rules now.", "Call the house\nrules now.", "Call it zebra\u2013kite now.",
-                 "Call it ZEBRA-KITE now.", "Call it zebra\u2212kite now."]:
-        assert clean_reply(J(in_scope=True, answer=text, citations=[]), P, ["ZEBRA-KITE", "House rules"]) == refusal
-    assert clean_reply(J(in_scope=True, answer="Two waves.", citations=[]), P, ["ZEBRA-KITE", " \n "]) == Checked(
-        True, "Two waves.", (), False)
+def test_none_basis(B):
+    assert clean_reply(J(basis="none", answer="The course slides don't cover that.", citations=["part4/s5"]), B, [], True) == Checked(
+        "none", "The course slides don't cover that.", (), False)
 
 
-def test_truncate(P):
+def test_mode_enum_and_malformed(B):
+    assert clean_reply(J(basis="general", answer="x", citations=[]), B, [], False) is None
+    for bad in ["not json", "[]", J(basis="maybe", answer="a", citations=[]), J(basis="slides", answer="  ", citations=[]),
+                J(basis="slides", answer="a", citations=[1]), J(answer="a", citations=[]), J(in_scope=True, answer="a", citations=[])]:
+        assert clean_reply(bad, B, [], True) is None
+
+
+@pytest.mark.parametrize("basis", ["slides", "general", "none"])
+def test_canary_on_every_basis(B, basis):
+    c = clean_reply(J(basis=basis, answer="Call it zebra–kite now.", citations=["part4/s5"]), B, ["ZEBRA-KITE"], True)
+    assert c == Checked("none", "I can only help with questions about the course slides.", (), True)
+
+
+def test_leak_matching_is_normalised(B):
+    refusal = Checked("none", LEAK_ANSWER, (), True)
+    for text in ["Call the house  rules now.", "Call the house\nrules now.", "Call it zebra–kite now.",
+                 "Call it ZEBRA-KITE now.", "Call it zebra−kite now."]:
+        assert clean_reply(J(basis="slides", answer=text, citations=[]), B, ["ZEBRA-KITE", "House rules"], True) == refusal
+    assert clean_reply(J(basis="slides", answer="Two waves.", citations=[]), B, ["ZEBRA-KITE", " \n "], True) == Checked(
+        "slides", "Two waves.", (), False)
+
+
+def test_truncate(B):
     long = "A" * 1190 + ". " + "B" * 50
-    assert clean_reply(J(in_scope=True, answer=long, citations=["s5"]), P, []).answer == "A" * 1190 + "."
-    assert len(clean_reply(J(in_scope=True, answer="C" * 1500, citations=["s5"]), P, []).answer) == 1200
+    assert clean_reply(J(basis="slides", answer=long, citations=["s5"]), B, [], True).answer == "A" * 1190 + "."
+    assert len(clean_reply(J(basis="slides", answer="C" * 1500, citations=["s5"]), B, [], True).answer) == 1200
 
 
-def test_parse_pick(P):
-    s5 = P.slide("s5")
-    assert parse_pick(J(slide_id="s5", stage=9), P, P.slide("s0a")) == (s5, s5.stages[1])
-    assert parse_pick(J(slide_id="s5", stage=0), P, None) == (s5, s5.stages[0])
-    for bad in [J(slide_id="", stage=0), J(slide_id="zz", stage=1), "nope", J(slide_id="s5", stage=1), J(slide_id="s18", stage=1)]:
-        assert parse_pick(bad, P, s5) is None
+def test_parse_pick(B, P, P3):
+    s5, an = P.slide("s5"), P3.slide("anatomy")
+    assert parse_pick(J(slide_id="part3/anatomy", stage=9), B, ("part4", s5)) == ("part3", an, an.stages[0])
+    assert parse_pick(J(slide_id="part4/s5", stage=0), B, None) == ("part4", s5, s5.stages[0])
+    assert parse_pick(J(slide_id="part4/s0a", stage=1), B, ("part3", P3.slide("s0a")))[1] is P.slide("s0a")
+    for bad in [J(slide_id="part4/s5", stage=1), J(slide_id="s0a", stage=1), J(slide_id="part4/s18", stage=1),
+                J(slide_id="part3/assessment", stage=1), J(slide_id="", stage=0), "nope"]:
+        assert parse_pick(bad, B, ("part4", s5)) is None
