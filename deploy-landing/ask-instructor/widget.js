@@ -4,6 +4,7 @@ export const LIMITS = {
   maxChars: 500,
   historyTurns: 3,
   replyTimeoutMs: 45000,
+  answerTimeoutMs: 55000,
   wordDelayMs: 60,
   hintMs: 1800,
   recheckMs: 30000,
@@ -25,6 +26,20 @@ export const TEXT = {
   micBlocked: 'The microphone is blocked for this site. You can still type your question.',
   notReady: 'The assistant is starting up. Try again in a few minutes.',
   chip: (c) => `Slide ${c.number} · ${c.title}`,
+  subCross: 'AI assistant · answers come from the course slides',
+  introCross: (label) => `Ask about anything in ${label} or the rest of the course. Questions and answers are saved for the instructor to review. Recordings are not kept.`,
+  introPackless: "Ask about anything from the earlier parts of the course. Answers don't use this part's slides yet. Questions and answers are saved for the instructor to review. Recordings are not kept.",
+  chipPart: (c) => `${c.label} · Slide ${c.number} · ${c.title}`,
+  badge: 'General knowledge, not from the course',
+}
+
+export function subText(me) {
+  return me.cross_part ? TEXT.subCross : TEXT.sub(me.label)
+}
+
+export function introText(me) {
+  if (!me.cross_part) return TEXT.intro(me.label)
+  return me.has_pack === false ? TEXT.introPackless : TEXT.introCross(me.label)
 }
 
 export function errorMessage(code) {
@@ -54,10 +69,10 @@ export function pickMime(isSupported) {
   return ''
 }
 
-export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeoutMs }) {
-  async function call(url, init) {
+export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeoutMs, answerTimeoutMs = LIMITS.answerTimeoutMs }) {
+  async function call(url, init, ms = timeoutMs) {
     const ctl = new AbortController()
-    const timer = setTimeout(() => ctl.abort(), timeoutMs)
+    const timer = setTimeout(() => ctl.abort(), ms)
     try {
       const res = await fetch(url, { ...init, signal: ctl.signal })
       if (res.status === 204) return { ok: true, data: null }
@@ -110,7 +125,7 @@ export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeo
         method: 'POST',
         headers: postHeaders('application/json'),
         body: JSON.stringify({ ...payload, module }),
-      })
+      }, answerTimeoutMs)
     },
     feedback(id, rating) {
       return call('/api/ask/feedback', {
@@ -225,6 +240,7 @@ const PANEL_CSS = `
 .aq-ai{align-self:flex-start;max-width:92%;background:#16233f;border:1px solid #263657;color:#dbe4f3;border-radius:calc(1 * var(--u)) calc(1 * var(--u)) calc(1 * var(--u)) calc(.25 * var(--u));padding:calc(.7 * var(--u)) calc(.95 * var(--u));font-size:calc(1.05 * var(--u));line-height:1.5}
 .aq-sys{align-self:center;max-width:92%;text-align:center;font-size:calc(.9 * var(--u));line-height:1.5;color:#f2c38b;background:#2a2010;border:1px solid #5a4420;border-radius:calc(.7 * var(--u));padding:calc(.6 * var(--u)) calc(.9 * var(--u))}
 .aq-chips{display:flex;flex-wrap:wrap;gap:calc(.4 * var(--u));margin-top:calc(.55 * var(--u))}
+.aq-badge{display:inline-block;margin-top:calc(.55 * var(--u));font-size:calc(.7 * var(--u));color:#fbbf24;border:1px solid #92400e;border-radius:calc(2 * var(--u));padding:calc(.15 * var(--u)) calc(.6 * var(--u));background:#2a1a05}
 .aq-chip{font-size:calc(.75 * var(--u));color:#9cc0ff;border:1px solid #2f4677;border-radius:calc(2 * var(--u));padding:calc(.2 * var(--u)) calc(.7 * var(--u));background:#0f1a31}
 .aq-in{display:flex;align-items:center;gap:calc(.7 * var(--u));padding:calc(.9 * var(--u)) calc(1.2 * var(--u));border-top:1px solid #1f2c4a}
 .aq-mic{width:calc(3.2 * var(--u));height:calc(3.2 * var(--u));border-radius:50%;background:#3b82f6;display:flex;align-items:center;justify-content:center;flex:none;position:relative}
@@ -294,7 +310,49 @@ const PANEL_HTML = `
 </aside>
 `
 
+export function answerExtras(doc, win, data, module, noAsk) {
+  if (data.basis === 'general') {
+    const badge = doc.createElement('div')
+    badge.className = 'aq-badge'
+    badge.setAttribute('data-ask', 'badge')
+    badge.textContent = TEXT.badge
+    return badge
+  }
+  const citations = data.citations
+  if (data.in_scope === false || !Array.isArray(citations) || citations.length === 0) return null
+  const blockedIds = Array.isArray(noAsk) ? noAsk : []
+  const box = doc.createElement('div')
+  box.className = 'aq-chips'
+  for (const c of citations) {
+    if (!c.module || c.module === module) {
+      const blocked = blockedIds.includes(c.slide_id)
+      const chip = doc.createElement(blocked ? 'span' : 'button')
+      if (!blocked) chip.type = 'button'
+      chip.className = 'aq-chip'
+      chip.setAttribute('data-ask', 'chip')
+      chip.setAttribute('data-slide', c.slide_id)
+      chip.textContent = TEXT.chip(c)
+      if (!blocked) {
+        chip.addEventListener('click', () => {
+          win.dispatchEvent(new win.CustomEvent('llm:goto-slide', { detail: { id: c.slide_id } }))
+        })
+      }
+      box.appendChild(chip)
+    } else {
+      const chip = doc.createElement('span')
+      chip.className = 'aq-chip'
+      chip.setAttribute('data-ask', 'chip')
+      chip.setAttribute('data-slide', c.slide_id)
+      chip.setAttribute('data-module', c.module)
+      chip.textContent = TEXT.chipPart(c)
+      box.appendChild(chip)
+    }
+  }
+  return box
+}
+
 export function mount(doc, win, boot) {
+  if (!doc.getElementById('root')) return
   let me = boot.me
   const api = createApi({ fetch: win.fetch.bind(win), invite: boot.invite, module: boot.module })
   const chat = createChat()
@@ -321,7 +379,7 @@ export function mount(doc, win, boot) {
 
   openBtn.textContent = TEXT.open
   $('title').textContent = TEXT.title
-  $('sub').textContent = TEXT.sub(me.label)
+  $('sub').textContent = subText(me)
   $('greeting-text').textContent = '"' + TEXT.greeting + '"'
   input.placeholder = TEXT.placeholder
 
@@ -361,7 +419,7 @@ export function mount(doc, win, boot) {
 
   function setIntro() {
     const el = $('intro')
-    if (el) el.textContent = ready ? TEXT.intro(me.label) : TEXT.notReady
+    if (el) el.textContent = ready ? introText(me) : TEXT.notReady
   }
   setIntro()
 
@@ -720,35 +778,13 @@ export function mount(doc, win, boot) {
       scrollDown()
       if (n < words.length) return
       win.clearInterval(reveal)
-      if (r.data.in_scope !== false) addChips(ai, r.data.citations)
+      const extra = answerExtras(doc, win, r.data, boot.module, me.no_ask)
+      if (extra) ai.appendChild(extra)
       addThumbs(ai, r.data.id)
       chat.add({ question, answer })
       scrollDown()
       setBusy(false)
     }, LIMITS.wordDelayMs)
-  }
-
-  function addChips(ai, citations) {
-    if (!Array.isArray(citations) || citations.length === 0) return
-    const box = doc.createElement('div')
-    box.className = 'aq-chips'
-    const noAsk = Array.isArray(me.no_ask) ? me.no_ask : []
-    for (const c of citations) {
-      const blocked = noAsk.includes(c.slide_id)
-      const chip = doc.createElement(blocked ? 'span' : 'button')
-      if (!blocked) chip.type = 'button'
-      chip.className = 'aq-chip'
-      chip.setAttribute('data-ask', 'chip')
-      chip.setAttribute('data-slide', c.slide_id)
-      chip.textContent = TEXT.chip(c)
-      if (!blocked) {
-        chip.addEventListener('click', () => {
-          win.dispatchEvent(new win.CustomEvent('llm:goto-slide', { detail: { id: c.slide_id } }))
-        })
-      }
-      box.appendChild(chip)
-    }
-    ai.appendChild(box)
   }
 
   function addThumbs(ai, id) {

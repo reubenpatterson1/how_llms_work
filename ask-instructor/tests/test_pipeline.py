@@ -115,6 +115,12 @@ def test_worst_case_budget_under_relay_timeout(settings):            # Review Fo
     assert worst_case_s(settings) <= 49 and worst_case_s(settings) < relay_read
 
 
+def test_widget_answer_timeout_covers_worst_case(settings):
+    widget_ms = int(re.search(r"answerTimeoutMs: (\d+)", (ROOT / "deploy-landing/ask-instructor/widget.js").read_text()).group(1))
+    relay_read = int(re.search(r"timeout=\(3, (\d+)\)", (ROOT / "architect/ask_relay.py").read_text()).group(1))
+    assert worst_case_s(settings) * 1000 < widget_ms < relay_read * 1000
+
+
 def test_no_ask_never_crosses_parts(runtime2, P3):                   # Review Focus 2
     g = FakeGemma([ROUTE("part4", "part3"), '{"slide_id": "part4/s18", "stage": 1}',
                    json.dumps({"basis": "slides", "answer": "x", "citations": ["part4/s18", "part3/anatomy"]})])
