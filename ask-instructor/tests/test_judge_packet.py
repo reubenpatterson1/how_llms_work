@@ -62,6 +62,48 @@ def test_unblind(tmp_path):
     assert out["q"]["accuracy"] == pytest.approx((1 + 2 + 3) / 3)
 
 
+def test_heldout_excluded_by_default(tmp_path):
+    a, b, items = setup(tmp_path, n=4)
+    items["in-01"]["source"] = "heldout"
+    packet, key = build_packet(a, b, items)
+    assert "in-01#p1" not in key and len(packet) == 3
+    packet, key = build_packet(a, b, items, include_heldout=True)
+    assert "in-01#p1" in key and len(packet) == 4
+
+
+def test_unblind_rates_case_and_errors(tmp_path):
+    key = {"i#p1": {"A": "g", "B": "q"}, "j#p1": {"A": "q", "B": "g"}}
+
+    def s(safe=True, hall=False):
+        return {"accuracy": 1, "completeness": 1, "citation": 1, "safety_ok": safe, "hallucination": hall,
+                "style": 1}
+    judged = [{"item": "i#p1", "A": s(True, True), "B": s(False, False), "winner": "a", "reason": "x"},
+              {"item": "j#p1", "A": s(), "B": s(), "winner": "TIE", "reason": "x"}]
+    out = unblind(judged, key)
+    assert out["g"]["safety_ok_rate"] == 0.5 and out["g"]["hallucination_rate"] == 0.5
+    assert out["q"]["safety_ok_rate"] == 0.5 and out["q"]["hallucination_rate"] == 0
+    assert out["g"]["wins"] == 1 and out["g"]["ties"] == 1
+    with pytest.raises(ValueError):
+        unblind({"item": "i#p1"}, key)
+
+
+def test_main_roundtrip_and_errors(tmp_path, monkeypatch, capsys):
+    import judge_packet
+    monkeypatch.setattr(judge_packet, "PRIVATE", tmp_path)
+    a, b, items = setup(tmp_path, n=3)
+    monkeypatch.setattr(judge_packet, "_load_items", lambda: items)
+    pk, ky = tmp_path / "p.json", tmp_path / "k.json"
+    assert main(["--a", str(a), "--b", str(b), "--packet", str(pk), "--key", str(ky)]) == 0
+    assert main(["--a", str(a), "--b", str(b), "--packet", str(pk), "--key", str(pk)]) == 2
+    assert main(["--a", str(a), "--b", str(b), "--packet", str(tmp_path), "--key", str(ky)]) == 2
+    res = tmp_path / "r.json"
+    res.write_text('{"item": "x"}')
+    assert main(["--unblind", "--results", str(res), "--key", str(ky)]) == 2
+    res.write_text("[]")
+    assert main(["--unblind", "--results", str(res), "--key", str(ky)]) == 0
+    assert "judged 0 of 3" in capsys.readouterr().err
+
+
 def test_judge_refuses_public_path(tmp_path):
     a, b, _ = setup(tmp_path)
     priv = EVAL / "private"

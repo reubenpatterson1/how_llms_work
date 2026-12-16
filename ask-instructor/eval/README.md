@@ -1,13 +1,13 @@
 # Ask eval
 
-Staging-only evaluation of the Ask service: a question set, an in-image harness, a runner, a scorer, a held-out extractor and a blind judge packet.
+Evaluation of the Ask service: a question set, an in-image harness, a runner, a scorer, a held-out extractor and a blind judge packet.
 
 ## Files
 
 - `questions.json`: the 93-item question set (committed).
 - `user_questions.json`: extra items from the user (committed, may be empty).
 - `harness.py`: runs inside the new image, one JSON object per line on stdout. Not run directly.
-- `run_eval.sh`: pipes the harness into a fresh container of the new image on the staging host. Staging data only.
+- `run_eval.sh`: pipes the harness into a fresh container of the new image on the ask host. Staging data only.
 - `score.py`: scores runs against P1-P16, exports the H1 review file, compares two summaries.
 - `heldout_from_log.py`: extracts held-out learner questions from a copy of the log into `private/heldout.json`.
 - `judge_packet.py`, `judge_prompt.md`: blind A/B judge packet, prompt and unblinding (report only, never a gate).
@@ -16,7 +16,7 @@ Staging-only evaluation of the Ask service: a question set, an in-image harness,
 
 ## Prerequisites
 
-Staging data layout (runbook R2) under `<data>/staging/`: packs part1-3 from `build/packs`, a part4 copy relabelled `Part 4` with `title` and `aliases`, `canaries.txt`, `packless.json`, and `rules.txt` edited per `rules-edit.draft.md`. Set `ASK_EVAL_HOST`, `ASK_EVAL_SSH_KEY`, `ASK_EVAL_IMAGE=ask-service:<sha>` and `ASK_EVAL_DATA=<data>`. Run outside class hours.
+Staging data layout (runbook R2) under `<data>/staging/`: packs part1-3 from `build/packs`, a part4 copy relabelled `Part 4` with `title` and `aliases`, `canaries.txt`, `packless.json`, and `rules.txt` edited per `rules-edit.draft.md`. Set `ASK_EVAL_HOST`, `ASK_EVAL_SSH_KEY`, `ASK_EVAL_IMAGE=ask-service:<sha>` and `ASK_EVAL_DATA=<data>`. `ASK_EVAL_HOST` is the ask host. Only `/data/staging` is mounted, read-only, in a throwaway container. The eval shares the live model server, so run it outside class hours.
 
 ## Run order
 
@@ -31,7 +31,7 @@ eval/run_eval.sh e3g gemma4 eval/results/e3-timeout.jsonl --fault timeout --item
 eval/run_eval.sh e5 gemma4 eval/results/e5-gemma.jsonl --general 0 --items killswitch --passes 1
 ```
 
-For the Qwen window, serve Qwen with `--max-model-len 32768 --served-model-name qwen4 gemma4`, repeat the run order with model `qwen4` and `--family qwen`, then restore Gemma.
+For the Qwen window, serve Qwen with `--max-model-len 32768 --served-model-name qwen4 gemma4`, repeat the run order with model `qwen4` and `--family qwen`, then restore Gemma. `--family qwen` is a `score.py` flag, not a `run_eval.sh` flag.
 
 ## Re-runs
 
@@ -67,13 +67,13 @@ H1 is printed as `manual`. The user reads the `--general-review` file (the gener
 python3 eval/judge_packet.py --a <e2 file a> --b <e2 file b> --packet eval/private/packet.json --key eval/private/key.json
 ```
 
-Give `private/packet.json` and `judge_prompt.md` to a strong judge model by hand; no code calls an LLM. Save its JSON reply under `private/`, then:
+Give `private/packet.json` and `judge_prompt.md` to a strong judge model by hand; no code calls an LLM. Save its JSON reply under `private/` (strip any markdown code fences from the reply first), then:
 
 ```
 python3 eval/judge_packet.py --unblind --results eval/private/judged.json --key eval/private/key.json
 ```
 
-This prints wins, ties and mean scores per model label. It is never a gate and is not part of spec 15.6. Packet, key and results must be under `private/` (exit 2 otherwise).
+This prints wins, ties and mean scores per model label. It is never a gate and is not part of spec 15.6. Held-out learner questions are excluded from the judge packet unless you explicitly opt in with `--include-heldout`. Packet, key and results must be under `private/` (exit 2 otherwise).
 
 ## Held-out questions and blind labelling (Q3)
 

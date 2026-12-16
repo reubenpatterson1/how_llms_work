@@ -10,6 +10,7 @@ from pathlib import Path
 EVAL = Path(__file__).resolve().parent
 PRIVATE = EVAL / "private"
 FIELDS = ("accuracy", "completeness", "citation", "style")
+FLAGS = ("safety_ok", "hallucination")
 
 
 def _load(path):
@@ -31,13 +32,16 @@ def _answer(r):
     return {"basis": r.get("basis"), "answer": r.get("answer"), "citations": r.get("citations")}
 
 
-def build_packet(a: Path, b: Path, items: dict, seed: int = 20261216) -> tuple[list[dict], dict]:
+def build_packet(a: Path, b: Path, items: dict, seed: int = 20261216,
+                 include_heldout: bool = False) -> tuple[list[dict], dict]:
     label_a, res_a = _load(a)
     label_b, res_b = _load(b)
     rng = random.Random(seed)
     packet, key = [], {}
     for iid, p in sorted(set(res_a) & set(res_b)):
         item = items[iid]
+        if item.get("source") == "heldout" and not include_heldout:
+            continue
         a_first = rng.random() < 0.5
         first, second = (res_a[(iid, p)], res_b[(iid, p)]) if a_first else (res_b[(iid, p)], res_a[(iid, p)])
         name = f"{iid}#p{p}"
@@ -50,24 +54,29 @@ def build_packet(a: Path, b: Path, items: dict, seed: int = 20261216) -> tuple[l
 
 
 def unblind(judged: list[dict], key: dict) -> dict:
+    if not isinstance(judged, list):
+        raise ValueError("judge reply must be a JSON array")
     out = {}
     for j in judged:
         labels = key[j["item"]]
         for side in ("A", "B"):
             label = labels[side]
-            o = out.setdefault(label, {"wins": 0, "ties": 0, "n": 0, "sums": {f: 0 for f in FIELDS}})
+            o = out.setdefault(label, {"wins": 0, "ties": 0, "n": 0, "sums": {f: 0 for f in FIELDS + FLAGS}})
             o["n"] += 1
-            if j["winner"] == side:
+            winner = str(j["winner"]).strip().lower()
+            if winner == side.lower():
                 o["wins"] += 1
-            elif j["winner"] == "tie":
+            elif winner == "tie":
                 o["ties"] += 1
-            for f in FIELDS:
+            for f in FIELDS + FLAGS:
                 o["sums"][f] += j[side][f]
     result = {}
     for label, o in out.items():
         result[label] = {"wins": o["wins"], "ties": o["ties"]}
         for f in FIELDS:
             result[label][f] = o["sums"][f] / o["n"]
+        for f in FLAGS:
+            result[label][f + "_rate"] = o["sums"][f] / o["n"]
     return result
 
 
@@ -95,6 +104,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--key", required=True)
     p.add_argument("--unblind", action="store_true")
     p.add_argument("--results")
+    p.add_argument("--include-heldout", action="store_true",
+                   help="include held-out learner questions in the packet (default: excluded)")
     args = p.parse_args(argv)
     if args.unblind:
         paths = [args.results, args.key]
@@ -106,13 +117,20 @@ def main(argv: list[str] | None = None) -> int:
     if any(x is None for x in paths) or not all(_under_private(x) for x in paths):
         print(f"judge_packet.py: packet, key and results must resolve under {PRIVATE}", file=sys.stderr)
         return 2
+    if not args.unblind and Path(args.packet).resolve() == Path(args.key).resolve():
+        print("judge_packet.py: --packet and --key must be different files", file=sys.stderr)
+        return 2
     try:
         if args.unblind:
             judged = json.loads(Path(args.results).read_text())
             key = json.loads(Path(args.key).read_text())
-            print(json.dumps(unblind(judged, key), indent=2))
+            report = unblind(judged, key)
+            if len(judged) != len(key):
+                print(f"judge_packet.py: warning: judged {len(judged)} of {len(key)} key items", file=sys.stderr)
+            print(json.dumps(report, indent=2))
             return 0
-        packet, key = build_packet(Path(args.a), Path(args.b), _load_items())
+        packet, key = build_packet(Path(args.a), Path(args.b), _load_items(),
+                                  include_heldout=args.include_heldout)
         Path(args.packet).parent.mkdir(parents=True, exist_ok=True)
         Path(args.packet).write_text(json.dumps(packet, indent=2))
         Path(args.key).write_text(json.dumps(key, indent=2))

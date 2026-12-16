@@ -23,7 +23,7 @@ def _norm(q):
 
 def extract(db: Path, questions: Path, limit: int = 50) -> list[dict]:
     known = {_norm(i["q"]) for i in merge_questions(questions, None, None) if isinstance(i.get("q"), str)}
-    with closing(sqlite3.connect(f"file:{Path(db)}?mode=ro", uri=True)) as conn:
+    with closing(sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         rows = conn.execute(SQL).fetchall()
     seen, items = set(), []
     for q, slide_id in rows:
@@ -61,8 +61,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"heldout_from_log.py: {e}", file=sys.stderr)
         return 2
     out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps({"questions": items}, indent=2))
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({"questions": items}, indent=2))
+    except OSError as e:
+        print(f"heldout_from_log.py: cannot write --out: {e}", file=sys.stderr)
+        return 2
     print(f"wrote {len(items)} items")
     return 0
 

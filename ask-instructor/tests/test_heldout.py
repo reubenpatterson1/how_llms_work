@@ -40,14 +40,22 @@ def test_extract(tmp_path):
     assert len(extract(db, make_questions(tmp_path), limit=1)) == 1
 
 
-def test_heldout_main_writes_private(tmp_path):
+def test_heldout_main_writes_private(tmp_path, monkeypatch):
     db = make_db(tmp_path)
-    out = EVAL / "private" / "pytest-heldout-tmp.json"
-    try:
-        assert main(["--db", str(db), "--out", str(out), "--questions", str(make_questions(tmp_path))]) == 0
-        assert len(json.loads(out.read_text())["questions"]) == 2
-    finally:
-        out.unlink(missing_ok=True)
+    import heldout_from_log
+    monkeypatch.setattr(heldout_from_log, "PRIVATE", tmp_path / "private")
+    out = tmp_path / "private" / "h.json"
+    assert main(["--db", str(db), "--out", str(out), "--questions", str(make_questions(tmp_path))]) == 0
+    assert len(json.loads(out.read_text())["questions"]) == 2
+    assert main(["--db", str(db), "--out", str(tmp_path / "private"),
+                 "--questions", str(make_questions(tmp_path))]) == 2
+
+
+def test_extract_odd_path(tmp_path):
+    d = tmp_path / "we ird#dir%20?x"
+    d.mkdir()
+    db = make_db(d)
+    assert len(extract(db, make_questions(tmp_path))) == 2
 
 
 def test_heldout_refuses_public_path(tmp_path):
