@@ -106,8 +106,12 @@ class FakeGemma:
         return self.is_ready
 
 
-OK = json.dumps({"in_scope": True, "answer": "Two waves.", "citations": ["s5"]})
-PICK = json.dumps({"slide_id": "s0a", "stage": 1})
+OK = json.dumps({"basis": "slides", "answer": "Two waves.", "citations": ["part4/s5"]})
+PICK = json.dumps({"slide_id": "part4/s0a", "stage": 1})
+
+
+def ROUTE(*parts):
+    return json.dumps({"parts": list(parts)})
 
 
 class FakeTranscriber:
