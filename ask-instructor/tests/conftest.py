@@ -20,6 +20,10 @@ SLIDES = [
     ("s18", "Assessment", 1, "Pass threshold: 11/15.\n"),
 ]
 
+P3_SLIDES = [("anatomy", "Anatomy of the Window", 1, "Anatomy text"),
+             ("s0a", "Shared Id Slide", 1, "Shared text"),
+             ("assessment", "Assessment", 1, "10 questions.\n")]
+
 
 def make_captures(root, module, label, slides, no_ask=(), title="", aliases=()):
     root = Path(root)
@@ -62,6 +66,24 @@ def built_pack(captures_dir, tmp_path):
 @pytest.fixture
 def P(built_pack):
     return load_pack(built_pack)
+
+
+@pytest.fixture
+def captures_dir3(tmp_path):
+    return make_captures(tmp_path / "captures3", "part3", "Part 3", P3_SLIDES, no_ask=["assessment"],
+                         title="Context & Sessions", aliases=["Module 3"])
+
+
+@pytest.fixture
+def built_pack3(captures_dir3, tmp_path):
+    out = tmp_path / "packs" / "part3"
+    build_pack(captures_dir3, out)
+    return out
+
+
+@pytest.fixture
+def P3(built_pack3):
+    return load_pack(built_pack3)
 
 
 class FakeGemma:
