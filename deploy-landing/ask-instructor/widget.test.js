@@ -244,3 +244,12 @@ describe('mount', () => {
     expect(doc.getElementById('llm-ask-host')).toBeNull()
   })
 })
+
+describe('fix round 1', () => {
+  it('packless intro wins over cross_part', () => {
+    expect(introText({ label: 'Part 5', has_pack: false, cross_part: false })).toBe(TEXT.introPackless)
+  })
+  it('cross-part citation without label falls back to module', () => {
+    expect(TEXT.chipPart({ module: 'part1', number: 3, title: 'A' })).toBe('part1 · Slide 3 · A')
+  })
+})

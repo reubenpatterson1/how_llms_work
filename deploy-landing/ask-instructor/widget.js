@@ -29,7 +29,7 @@ export const TEXT = {
   subCross: 'AI assistant · answers come from the course slides',
   introCross: (label) => `Ask about anything in ${label} or the rest of the course. Questions and answers are saved for the instructor to review. Recordings are not kept.`,
   introPackless: "Ask about anything from the earlier parts of the course. Answers don't use this part's slides yet. Questions and answers are saved for the instructor to review. Recordings are not kept.",
-  chipPart: (c) => `${c.label} · Slide ${c.number} · ${c.title}`,
+  chipPart: (c) => `${c.label ?? c.module} · Slide ${c.number} · ${c.title}`,
   badge: 'General knowledge, not from the course',
 }
 
@@ -38,8 +38,8 @@ export function subText(me) {
 }
 
 export function introText(me) {
-  if (!me.cross_part) return TEXT.intro(me.label)
-  return me.has_pack === false ? TEXT.introPackless : TEXT.introCross(me.label)
+  if (me.has_pack === false) return TEXT.introPackless
+  return me.cross_part ? TEXT.introCross(me.label) : TEXT.intro(me.label)
 }
 
 export function errorMessage(code) {
