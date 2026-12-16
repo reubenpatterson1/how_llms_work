@@ -1,0 +1,1 @@
+{"module":"part2","deck_dir":"working-with-llms","base":"/part2/","label":"Part 2","title":"Working WITH LLMs","aliases":["Module 2"],"no_ask":["quiz"],"capture_css":"#root > div > div { overflow: visible !important; }","stages":{"agent-demo":{"click":{"role":"button","name":"Next Step","exact":true},"max":40,"wait_ms":600,"text":"diff"}}}

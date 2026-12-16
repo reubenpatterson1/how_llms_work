@@ -1,14 +1,18 @@
 import importlib
 import io
 import logging
+import json
 import shutil
 import sys
+from dataclasses import replace
 
 from flask import Flask
 
+from ask_service.checks import LEAD_IN
 from ask_service.config import from_env
+from ask_service.gemma import GemmaError
 from ask_service.stt import NoSpeech, SttError, TooLong
-from conftest import OK, PICK
+from conftest import OK, PICK, ROUTE
 
 K = "k" * 32
 H = {"X-Ask-Key": K, "X-Ask-Invite": "TESTER", "X-Requested-With": "ask-instructor"}
@@ -31,7 +35,7 @@ def test_key_required(client):
 def test_me(client):
     j = client.get("/me?module=part4", headers=H).get_json()
     assert j == {"allowed": True, "ready": True, "widget": "/ask-instructor/widget.js?v=1",
-                 "label": "Module 4", "no_ask": ["s18"]}
+                 "label": "Module 4", "no_ask": ["s18"], "cross_part": False, "has_pack": True}
     assert client.get("/me?module=part4", headers={**H, "X-Ask-Invite": "nope"}).get_json() == {"allowed": False}
     assert client.get("/me?module=part9", headers=H).get_json() == {"allowed": False}
 
@@ -43,10 +47,15 @@ def test_answer_ok_and_logged(client, deps):
                                                 "learner": "u_1"})
     j = r.get_json()
     assert r.status_code == 200 and j["in_scope"] is True and j["answer"] == "Two waves."
-    assert j["citations"] == [{"slide_id": "s5", "number": 2, "title": "The Build Agent's Pipeline"}]
+    assert j["basis"] == "slides"
+    assert j["citations"] == [{"slide_id": "s5", "number": 2, "title": "The Build Agent's Pipeline",
+                               "module": "part4", "label": "Module 4"}]
     row = deps.logdb.recent()[0]
     assert (row["id"], row["invite_name"], row["learner"], row["question"], row["extra_slide"],
-            row["stage"]) == (j["id"], "Ana", "u_1", "Why two waves?", "s0a:1", 2)
+            row["stage"]) == (j["id"], "Ana", "u_1", "Why two waves?", "part4/s0a:1", 2)
+    assert (row["citations"], row["basis"], row["route_status"], row["route_parts"], row["parts_used"],
+            row["budget"], row["shrinks"], row["ms_route"]) == (
+        ["part4/s5"], "slides", "single", ["part4"], ["part4"], None, 0, 0)
     assert row["ms_total"] is not None and row["error"] is None
 
 
@@ -185,7 +194,7 @@ def test_no_store(client):
 def test_build_deps(tmp_path, built_pack, monkeypatch):
     data = tmp_path / "datadir"
     shutil.copytree(built_pack, data / "packs" / "part4")
-    (data / "rules.txt").write_text("Rules for {label}.\n")
+    (data / "rules.txt").write_text("Rules for {label}.\n{answer_policy}\n")
     (data / "canaries.txt").write_text("A\n\n  B  \n")
     (data / "service.key").write_text("k" * 32 + "\n")
     monkeypatch.setenv("ASK_DATA_DIR", str(data))
@@ -195,9 +204,9 @@ def test_build_deps(tmp_path, built_pack, monkeypatch):
         wsgi = importlib.import_module("ask_service.wsgi")
         assert isinstance(wsgi.app, Flask)
         deps = wsgi.build_deps(from_env())
-        assert deps.canaries == ("A", "B")
+        assert deps.runtime.canaries == ("A", "B")
         assert deps.key == "k" * 32
-        assert deps.systems["part4"].startswith("Rules for Module 4.")
+        assert deps.runtime.system(True, ("part4",)).startswith("Rules for course.")
         assert type(deps.transcriber).__name__ == "OffTranscriber"
         (data / "service.key").write_text("short")
         try:
@@ -281,7 +290,7 @@ def test_transcribe_failure_is_logged_with_traceback(client, deps, caplog):
 def test_build_deps_warns_without_canaries(tmp_path, built_pack, monkeypatch, caplog):
     data = tmp_path / "datadir"
     shutil.copytree(built_pack, data / "packs" / "part4")
-    (data / "rules.txt").write_text("Rules for {label}.\n")
+    (data / "rules.txt").write_text("Rules for {label}.\n{answer_policy}\n")
     (data / "service.key").write_text("k" * 32 + "\n")
     monkeypatch.setenv("ASK_DATA_DIR", str(data))
     monkeypatch.setenv("ASK_STT", "off")
@@ -292,3 +301,74 @@ def test_build_deps_warns_without_canaries(tmp_path, built_pack, monkeypatch, ca
         assert any("canaries.txt is missing or empty" in r.getMessage() for r in caplog.records)
     finally:
         sys.modules.pop("ask_service.wsgi", None)
+
+
+def test_build_deps_rules_without_answer_policy_raises(tmp_path, built_pack, monkeypatch):
+    data = tmp_path / "datadir"
+    shutil.copytree(built_pack, data / "packs" / "part4")
+    (data / "rules.txt").write_text("Rules for {label}.\n")
+    (data / "service.key").write_text("k" * 32 + "\n")
+    monkeypatch.setenv("ASK_DATA_DIR", str(data))
+    monkeypatch.setenv("ASK_STT", "off")
+    sys.modules.pop("ask_service.wsgi", None)
+    try:
+        try:
+            importlib.import_module("ask_service.wsgi")
+            raise AssertionError("expected RuntimeError")
+        except RuntimeError:
+            pass
+    finally:
+        sys.modules.pop("ask_service.wsgi", None)
+
+
+def test_answer_response_keeps_v1_fields(client, deps):
+    deps.gemma.replies = [PICK, OK]
+    j = client.post("/answer", headers=H, json=BODY).get_json()
+    assert j["in_scope"] is True and j["citations"][0]["slide_id"] == "s5" and set(j) == {"id", "in_scope", "basis", "answer", "citations"}
+
+
+def test_me_packless(client2):
+    assert client2.get("/me?module=part5", headers=H).get_json() == {"allowed": True, "ready": True,
+        "widget": "/ask-instructor/widget.js?v=1", "label": "Part 5", "no_ask": ["quiz"], "cross_part": True, "has_pack": False}
+    assert client2.get("/me?module=part4", headers=H).get_json()["cross_part"] is True
+
+
+def test_answer_packless(client2, deps2):
+    deps2.gemma.replies = [ROUTE("part4"), PICK, OK]
+    j = client2.post("/answer", headers=H, json={**BODY, "module": "part5", "slide_id": "p5-where"}).get_json()
+    assert j["citations"] == [{"slide_id": "s5", "number": 2, "title": "The Build Agent's Pipeline", "module": "part4", "label": "Module 4"}]
+    row = deps2.logdb.recent()[0]
+    assert (row["module"], row["slide_id"], row["stage"], row["route_status"]) == ("part5", "p5-where", None, "ok")
+    deps2.gemma.replies = [ROUTE("part4"), PICK, OK]
+    client2.post("/answer", headers=H, json={**BODY, "module": "part5", "slide_id": "bad id!"})
+    assert deps2.logdb.recent()[0]["slide_id"] is None
+
+
+def test_answer_packless_not_here(client2, deps2):
+    r = client2.post("/answer", headers=H, json={**BODY, "module": "part5", "slide_id": "quiz"})
+    assert (r.status_code, r.get_json()) == (403, {"error": "not_here"}) and deps2.gemma.bodies == []
+
+
+def test_transcribe_packless_uses_fallback_terms(client2, deps2):
+    deps2.runtime.packs["part4"] = replace(deps2.runtime.packs["part4"], terms=("Decompose",))
+    assert client2.post("/transcribe?module=part5", headers={**H, "Content-Type": "audio/webm"}, data=AUDIO).status_code == 200
+    assert deps2.transcriber.terms == ("Decompose",)
+
+
+def test_answer_general_basis(client, deps):
+    deps.gemma.replies = [PICK, json.dumps({"basis": "general", "answer": "LoRA adds adapters.", "citations": ["part4/s5"]})]
+    j = client.post("/answer", headers=H, json=BODY).get_json()
+    assert (j["basis"], j["in_scope"], j["citations"]) == ("general", False, []) and j["answer"].startswith(LEAD_IN)
+    row = deps.logdb.recent()[0]
+    assert (row["basis"], row["in_scope"]) == ("general", False)
+
+
+def test_failed_answer_logs_route_fields(client2, deps2):
+    deps2.gemma.replies = [ROUTE("part4", "part3"), PICK] + [GemmaError("x", status=400)] * 4
+    r = client2.post("/answer", headers=H, json={**BODY, "slide_id": "s5"})
+    row = deps2.logdb.recent()[0]
+    assert r.status_code == 502 and (row["error"], row["budget"], row["shrinks"], row["route_status"]) == ("failed", "over", 3, "ok")
+
+
+def test_answer_unknown_module(client2):
+    assert client2.post("/answer", headers=H, json={**BODY, "module": "part9"}).status_code == 400

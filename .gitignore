@@ -21,3 +21,10 @@ architect/test_results.json
 # Ask the instructor: private media, placed here only to be shipped
 deploy-landing/ask-instructor/greeting.mp4
 deploy-landing/ask-instructor/greeting.jpg
+ask-instructor/build/
+ask-instructor/eval/private/
+ask-instructor/eval/results/*
+!ask-instructor/eval/results/2026-12-16-baseline-*.jsonl
+.claude/ask-all-parts-work/
+.claude/snapshots/
+ask-instructor/.claude/

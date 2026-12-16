@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import {
   LIMITS, TEXT, errorMessage, readStage, panelWidth, pickMime, createApi, createHold, createChat,
+  subText, introText, answerExtras, mount,
 } from './widget.js'
 
 afterEach(() => { vi.useRealTimers() })
@@ -182,5 +183,73 @@ describe('createChat', () => {
     expect(chat.history()).toEqual([
       { question: 'q3', answer: 'a3' }, { question: 'q4', answer: 'a4' }, { question: 'q5', answer: 'a5' },
     ])
+  })
+})
+
+describe('cross-part texts', () => {
+  it('sub, intro, chipPart, badge', () => {
+    expect(subText({ label: 'Part 4' })).toBe('AI assistant · answers come from the Part 4 slides')
+    expect(subText({ label: 'Part 4', cross_part: true })).toBe('AI assistant · answers come from the course slides')
+    expect(introText({ label: 'Part 4' })).toBe(TEXT.intro('Part 4'))
+    expect(introText({ label: 'Part 4', cross_part: true })).toBe('Ask about anything in Part 4 or the rest of the course. Questions and answers are saved for the instructor to review. Recordings are not kept.')
+    expect(introText({ label: 'Part 5', cross_part: true, has_pack: false })).toBe("Ask about anything from the earlier parts of the course. Answers don't use this part's slides yet. Questions and answers are saved for the instructor to review. Recordings are not kept.")
+    expect(TEXT.chipPart({ label: 'Part 1', number: 3, title: 'Attention' })).toBe('Part 1 · Slide 3 · Attention')
+    expect(TEXT.badge).toBe('General knowledge, not from the course')
+    expect(LIMITS).toMatchObject({ replyTimeoutMs: 45000, answerTimeoutMs: 55000 })
+  })
+})
+describe('answer timeout', () => {
+  it('answer aborts at 55 s, other calls at 45 s', async () => {
+    vi.useFakeTimers()
+    const sig = []
+    const fetch = vi.fn((u, o) => { sig.push(o.signal); return new Promise((_, rej) => o.signal.addEventListener('abort', () => rej(new Error('a')))) })
+    const api = mk(fetch); const a = api.answer({ question: 'q' }); const m = api.me()
+    await vi.advanceTimersByTimeAsync(45000)
+    expect([sig[0].aborted, sig[1].aborted]).toEqual([false, true])
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(sig[0].aborted).toBe(true)
+    expect(await a).toEqual({ ok: false, error: 'failed' }); expect(await m).toEqual({ ok: false, error: 'failed' })
+  })
+})
+describe('answerExtras', () => {
+  const d = () => document.implementation.createHTMLDocument('t')
+  it('old server data renders as v1', () => {
+    const box = answerExtras(d(), window, { in_scope: true, citations: [{ slide_id: 's5', number: 2, title: 'T' }, { slide_id: 's18', number: 26, title: 'Assessment' }] }, 'part4', ['s18'])
+    expect(box.className).toBe('aq-chips')
+    expect([...box.children].map((c) => [c.tagName, c.dataset.slide, c.textContent])).toEqual([['BUTTON', 's5', 'Slide 2 · T'], ['SPAN', 's18', 'Slide 26 · Assessment']])
+  })
+  it('another part: span with data-module; same part with module: button', () => {
+    const box = answerExtras(d(), window, { in_scope: true, citations: [{ slide_id: 'anatomy', number: 10, title: 'Anatomy', module: 'part3', label: 'Part 3' }, { slide_id: 's5', number: 2, title: 'T', module: 'part4', label: 'Part 4' }] }, 'part4', [])
+    expect([box.children[0].tagName, box.children[0].dataset.module, box.children[0].textContent]).toEqual(['SPAN', 'part3', 'Part 3 · Slide 10 · Anatomy'])
+    expect(box.children[1].tagName).toBe('BUTTON')
+  })
+  it('general: badge only', () => {
+    const el = answerExtras(d(), window, { basis: 'general', in_scope: false, citations: [{ slide_id: 's5', number: 2, title: 'T' }] }, 'part4', [])
+    expect([el.className, el.dataset.ask, el.textContent]).toEqual(['aq-badge', 'badge', 'General knowledge, not from the course'])
+  })
+  it('declined or no citations: null', () => {
+    expect(answerExtras(d(), window, { in_scope: false, citations: [{ slide_id: 's5', number: 2, title: 'T' }] }, 'part4', [])).toBeNull()
+    expect(answerExtras(d(), window, { in_scope: true, citations: [] }, 'part4', [])).toBeNull()
+  })
+  it('a same-part button dispatches llm:goto-slide', () => {
+    const spy = vi.fn(); window.addEventListener('llm:goto-slide', spy)
+    answerExtras(d(), window, { in_scope: true, citations: [{ slide_id: 's5', number: 2, title: 'T' }] }, 'part4', []).children[0].click()
+    expect(spy.mock.calls[0][0].detail).toEqual({ id: 's5' })
+  })
+})
+describe('mount', () => {
+  it('does nothing without #root', () => {
+    const doc = document.implementation.createHTMLDocument('t')
+    expect(mount(doc, window, { me: { label: 'Part 5' }, invite: 'i', module: 'part5' })).toBeUndefined()
+    expect(doc.getElementById('llm-ask-host')).toBeNull()
+  })
+})
+
+describe('fix round 1', () => {
+  it('packless intro wins over cross_part', () => {
+    expect(introText({ label: 'Part 5', has_pack: false, cross_part: false })).toBe(TEXT.introPackless)
+  })
+  it('cross-part citation without label falls back to module', () => {
+    expect(TEXT.chipPart({ module: 'part1', number: 3, title: 'A' })).toBe('part1 · Slide 3 · A')
   })
 })

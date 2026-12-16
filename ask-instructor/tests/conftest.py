@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -10,6 +11,7 @@ from ask_service.invites import InviteStore
 from ask_service.limits import Limiter
 from ask_service.logdb import LogDB
 from ask_service.packs import load_pack
+from ask_service.runtime import Packless, build_runtime
 from ask_service.stt import Heard
 
 SLIDES = [
@@ -19,21 +21,29 @@ SLIDES = [
     ("s18", "Assessment", 1, "Pass threshold: 11/15.\n"),
 ]
 
+P3_SLIDES = [("anatomy", "Anatomy of the Window", 1, "Anatomy text"),
+             ("s0a", "Shared Id Slide", 1, "Shared text"),
+             ("assessment", "Assessment", 1, "10 questions.\n")]
 
-@pytest.fixture
-def captures_dir(tmp_path):
-    root = tmp_path / "captures"
-    root.mkdir()
+
+def make_captures(root, module, label, slides, no_ask=(), title="", aliases=()):
+    root = Path(root)
+    root.mkdir(parents=True)
     (root / "capture.json").write_text(json.dumps({
         "commit": "abc123",
         "captured_at": "2026-01-01T00:00:00Z",
-        "slides": [s[0] for s in SLIDES],
+        "slides": [s[0] for s in slides],
+        "module": module,
+        "label": label,
+        "title": title,
+        "aliases": list(aliases),
+        "no_ask": list(no_ask),
     }))
-    for i, (sid, title, stages, text) in enumerate(SLIDES):
+    for i, (sid, stitle, stages, text) in enumerate(slides):
         d = root / sid
         d.mkdir()
         (d / "meta.json").write_text(json.dumps({
-            "slide_id": sid, "index": i, "title": title, "stages": stages,
+            "slide_id": sid, "index": i, "title": stitle, "stages": stages,
             "scale": 2, "width": 1920, "heights": [1080] * stages,
         }))
         (d / "text.txt").write_text(text)
@@ -43,15 +53,38 @@ def captures_dir(tmp_path):
 
 
 @pytest.fixture
+def captures_dir(tmp_path):
+    return make_captures(tmp_path / "captures", "part4", "Module 4", SLIDES, no_ask=["s18"])
+
+
+@pytest.fixture
 def built_pack(captures_dir, tmp_path):
     out = tmp_path / "packs" / "part4"
-    build_pack(captures_dir, out, "part4", "Module 4", no_ask=["s18"])
+    build_pack(captures_dir, out)
     return out
 
 
 @pytest.fixture
 def P(built_pack):
     return load_pack(built_pack)
+
+
+@pytest.fixture
+def captures_dir3(tmp_path):
+    return make_captures(tmp_path / "captures3", "part3", "Part 3", P3_SLIDES, no_ask=["assessment"],
+                         title="Context & Sessions", aliases=["Module 3"])
+
+
+@pytest.fixture
+def built_pack3(captures_dir3, tmp_path):
+    out = tmp_path / "packs" / "part3"
+    build_pack(captures_dir3, out)
+    return out
+
+
+@pytest.fixture
+def P3(built_pack3):
+    return load_pack(built_pack3)
 
 
 class FakeGemma:
@@ -73,20 +106,26 @@ class FakeGemma:
         return self.is_ready
 
 
-OK = json.dumps({"in_scope": True, "answer": "Two waves.", "citations": ["s5"]})
-PICK = json.dumps({"slide_id": "s0a", "stage": 1})
+OK = json.dumps({"basis": "slides", "answer": "Two waves.", "citations": ["part4/s5"]})
+PICK = json.dumps({"slide_id": "part4/s0a", "stage": 1})
+
+
+def ROUTE(*parts):
+    return json.dumps({"parts": list(parts)})
 
 
 class FakeTranscriber:
     def __init__(self):
         self.raises = None
         self.calls = 0
+        self.terms = None
 
     def warm(self):
         pass
 
     def transcribe(self, audio, terms):
         self.calls += 1
+        self.terms = terms
         if self.raises is not None:
             raise self.raises
         return Heard("Why two waves?", 6.0)
@@ -94,19 +133,51 @@ class FakeTranscriber:
 
 K = "k" * 32
 
+RULES = "Rules for {label}.\n{answer_policy}\n"
+
 
 @pytest.fixture
-def deps(tmp_path, P):
+def settings(tmp_path):
     data = tmp_path / "data"
     data.mkdir()
+    return Settings(data_dir=data, gemma_url="http://g/v1", gemma_model="gemma4",
+                    widget_version="1", second_image=True, stt="off")
+
+
+@pytest.fixture
+def runtime(settings, P):
+    return build_runtime(settings, RULES, (), {"part4": P}, {})
+
+
+@pytest.fixture
+def runtime2(settings, P, P3):
+    return build_runtime(settings, RULES, (), {"part3": P3, "part4": P},
+                         {"part5": Packless("part5", "Part 5", "Testing & CI/CD with LLMs", "part4", ("quiz",))})
+
+
+def _make_deps(settings, runtime):
+    data = settings.data_dir
     (data / "invites.tsv").write_text("TESTER\tAna\ttester\nOWNER\tOwner\towner\n")
-    settings = Settings(data_dir=data, gemma_url="http://g/v1", gemma_model="gemma4",
-                        widget_version="1", second_image=True, stt="off")
-    return Deps(settings=settings, packs={"part4": P}, systems={"part4": "SYS"}, canaries=(),
-                invites=InviteStore(data / "invites.tsv"), limiter=Limiter(), gemma=FakeGemma([]),
-                transcriber=FakeTranscriber(), logdb=LogDB(data / "log.sqlite3"), key=K)
+    return Deps(settings=settings, runtime=runtime, invites=InviteStore(data / "invites.tsv"),
+                limiter=Limiter(), gemma=FakeGemma([]), transcriber=FakeTranscriber(),
+                logdb=LogDB(data / "log.sqlite3"), key=K)
+
+
+@pytest.fixture
+def deps(settings, runtime):
+    return _make_deps(settings, runtime)
+
+
+@pytest.fixture
+def deps2(settings, runtime2):
+    return _make_deps(settings, runtime2)
 
 
 @pytest.fixture
 def client(deps):
     return create_app(deps).test_client()
+
+
+@pytest.fixture
+def client2(deps2):
+    return create_app(deps2).test_client()

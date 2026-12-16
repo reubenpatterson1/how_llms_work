@@ -1,0 +1,1 @@
+{"module":"fixture","deck_dir":"deck","base":"/fixture/","label":"Fixture","no_ask":["recipe"],"stages":{"recipe":{"click":{"role":"button","name":"Reveal","exact":true},"max":5,"wait_ms":100,"text":"diff"}}}

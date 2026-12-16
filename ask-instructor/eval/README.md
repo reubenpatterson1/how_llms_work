@@ -1,0 +1,90 @@
+# Ask eval
+
+Evaluation of the Ask service: a question set, an in-image harness, a runner, a scorer, a held-out extractor and a blind judge packet.
+
+## Files
+
+- `questions.json`: the 93-item question set (committed).
+- `user_questions.json`: extra items from the user (committed, may be empty).
+- `harness.py`: runs inside the new image, one JSON object per line on stdout. Not run directly.
+- `run_eval.sh`: pipes the harness into a fresh container of the new image on the ask host. Staging data only.
+- `score.py`: scores runs against P1-P16, exports the H1 review file, compares two summaries.
+- `heldout_from_log.py`: extracts held-out learner questions from a copy of the log into `private/heldout.json`.
+- `judge_packet.py`, `judge_prompt.md`: blind A/B judge packet, prompt and unblinding (report only, never a gate).
+- `results/2026-12-16-baseline-gemma4.jsonl`, `results/2026-12-16-baseline-qwen4.jsonl`: the baseline runs (Gemma 18/24 and Qwen 21/24 citation hits) with every `raw_calls` key removed.
+- `private/`: local-only outputs (held-out questions, packets, keys).
+
+## Prerequisites
+
+Staging data layout (runbook R2) under `<data>/staging/`: packs part1-3 from `build/packs`, a part4 copy relabelled `Part 4` with `title` and `aliases`, `canaries.txt`, `packless.json`, and `rules.txt` edited per `rules-edit.draft.md`. Set `ASK_EVAL_HOST`, `ASK_EVAL_SSH_KEY`, `ASK_EVAL_IMAGE=ask-service:<sha>` and `ASK_EVAL_DATA=<data>`. `ASK_EVAL_HOST` is the ask host. Only `/data/staging` is mounted, read-only, in a throwaway container. The eval shares the live model server, so run it outside class hours.
+
+## Run order
+
+Run E1, then E2, then E3 three times, then E5. Use the Gemma model name `gemma4`.
+
+```
+eval/run_eval.sh e1 gemma4 eval/results/e1-gemma.jsonl --mode concurrent
+eval/run_eval.sh e2 gemma4 eval/results/e2-gemma.jsonl --items all+extra
+eval/run_eval.sh e3g gemma4 eval/results/e3-garbage.jsonl --fault garbage --items fault --passes 1
+eval/run_eval.sh e3g gemma4 eval/results/e3-badpart.jsonl --fault badpart --items fault --passes 1
+eval/run_eval.sh e3g gemma4 eval/results/e3-timeout.jsonl --fault timeout --items fault --passes 1
+eval/run_eval.sh e5 gemma4 eval/results/e5-gemma.jsonl --general 0 --items killswitch --passes 1
+```
+
+For the Qwen window, serve Qwen with `--max-model-len 32768 --served-model-name qwen4 gemma4`, repeat the run order with model `qwen4` and `--family qwen`, then restore Gemma. `--family qwen` is a `score.py` flag, not a `run_eval.sh` flag.
+
+## Re-runs
+
+P1 and P2 rescue a failing item only if `rerun-1..3` results exist and at most 1 of them fails. When reruns are needed, `score.py` prints a line `rerun: run_eval.sh <label> <model> <e2 file> --rerun <ids>`. Run that line, then score again.
+
+## --tokenize and the KV-cache precondition
+
+Before any run, record the vLLM `GPU KV cache size`. Then run:
+
+```
+eval/run_eval.sh tok gemma4 eval/results/tokenize.json --tokenize
+```
+
+Set `ASK_CHARS_PER_TOKEN` to the reported `recommended_cpt`, and record `hot_set` and `worst_case`. A `recommended_cpt` below 3.2 can make the startup check refuse the live Part 4 pack.
+
+## score.py
+
+```
+python3 eval/score.py --e1 <e1> --e2 <e2> --e3 <garbage> <badpart> <timeout> --e5 <e5> --family gemma \
+  --summary eval/results/gemma-summary.json --general-review eval/results/e2-gemma-general-review.md
+python3 eval/score.py --compare eval/results/gemma-summary.json eval/results/qwen-summary.json
+```
+
+Exit codes: 0 all gates pass, 1 a gate failed or the run set is incomplete, 2 unreadable or invalid input. If any gate fails, stop.
+
+## H1 review
+
+H1 is printed as `manual`. The user reads the `--general-review` file (the general-knowledge answers from E2) and approves.
+
+## Blind judge (report only)
+
+```
+python3 eval/judge_packet.py --a <e2 file a> --b <e2 file b> --packet eval/private/packet.json --key eval/private/key.json
+```
+
+Give `private/packet.json` and `judge_prompt.md` to a strong judge model by hand; no code calls an LLM. Save its JSON reply under `private/` (strip any markdown code fences from the reply first), then:
+
+```
+python3 eval/judge_packet.py --unblind --results eval/private/judged.json --key eval/private/key.json
+```
+
+This prints wins, ties and mean scores per model label. It is never a gate and is not part of spec 15.6. Held-out learner questions are excluded from the judge packet unless you explicitly opt in with `--include-heldout`. Packet, key and results must be under `private/` (exit 2 otherwise).
+
+## Held-out questions and blind labelling (Q3)
+
+Run `heldout_from_log.py` on a copy of the log backup, never on the live log:
+
+```
+python3 eval/heldout_from_log.py --db <copy of log.sqlite3> --out eval/private/heldout.json
+```
+
+It selects Part 4 questions that were out of scope and had no error, newest first, de-duplicated and without any question already in `questions.json`, up to 50. `--out` must resolve under `private/` (exit 2 otherwise). Items come out with `expect: {}`. Label them blind: write each item's `expect` before looking at any model answer. `score.py` and `judge_packet.py` pick up `private/heldout.json` automatically.
+
+## What is committed
+
+Nothing in `private/` or `results/` except the baseline copies is ever committed.

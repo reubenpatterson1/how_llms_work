@@ -1,3 +1,7 @@
+import sqlite3
+import threading
+from contextlib import closing
+
 import pytest
 
 from ask_service.logdb import COLUMNS, LogDB
@@ -41,3 +45,64 @@ def test_reopen_keeps_rows(tmp_path):
     p = tmp_path / "l.db"
     LogDB(p).add(invite_name="Ana", module="part4")
     assert len(LogDB(p).recent()) == 1
+
+
+OLD = ("id", "ts", "invite_name", "learner", "module", "source", "slide_id", "stage", "question", "answer", "in_scope",
+       "citations", "extra_slide", "ms_stt", "ms_pick", "ms_answer", "ms_total", "rating", "error", "retried", "leaked")
+
+
+def test_column_order_is_append_only():
+    assert COLUMNS[:21] == OLD and COLUMNS[21:] == ("basis", "route_status", "route_parts", "parts_used", "budget", "shrinks", "ms_route")
+
+
+def test_new_columns_roundtrip(tmp_path):
+    db = LogDB(tmp_path / "l.db")
+    db.add(invite_name="Ana", module="part4", basis="general", route_status="ok", route_parts=["part1", "part3"],
+           parts_used=("part3", "part1"), budget="no_pick", shrinks=1, ms_route=212)
+    r = db.recent()[0]
+    assert (r["basis"], r["route_parts"], r["parts_used"], r["budget"], r["shrinks"], r["ms_route"]) == (
+        "general", ["part1", "part3"], ["part3", "part1"], "no_pick", 1, 212)
+
+
+def _old_file(p):
+    with closing(sqlite3.connect(p)) as c:
+        c.execute("PRAGMA journal_mode=WAL")  # the old image ran in WAL mode
+        c.execute("CREATE TABLE questions (id TEXT PRIMARY KEY, %s)" % ", ".join(f"{n} TEXT" for n in OLD[1:]))
+        c.execute("INSERT INTO questions (id, invite_name, module) VALUES ('x', 'Ana', 'part4')"); c.commit()
+
+
+def test_migrates_21_column_file(tmp_path):
+    p = tmp_path / "l.db"; _old_file(p)
+    LogDB(p); db = LogDB(p)   # second open is a no-op
+    with closing(sqlite3.connect(p)) as c:
+        assert [r[1] for r in c.execute("PRAGMA table_info(questions)")] == list(COLUMNS)
+    row = db.recent()[0]
+    assert row["invite_name"] == "Ana" and row["basis"] is None and row["route_parts"] is None
+    db.add(invite_name="Bo", module="part1", shrinks=0)
+
+
+def test_old_reader_on_migrated_file(tmp_path):
+    p = tmp_path / "l.db"; _old_file(p); LogDB(p)
+    with closing(sqlite3.connect(p)) as c:
+        c.execute("INSERT INTO questions (%s) VALUES (%s)" % (", ".join(OLD), ", ".join("?" for _ in OLD)), ["y"] + [None] * 20)
+        assert len(c.execute("SELECT %s FROM questions" % ", ".join(OLD)).fetchall()) == 2
+
+
+def test_concurrent_migration_of_old_file(tmp_path):
+    for attempt in range(20):
+        p = tmp_path / f"l{attempt}.db"; _old_file(p)
+        barrier, errors = threading.Barrier(6), []
+
+        def open_db():
+            try:
+                barrier.wait()
+                LogDB(p)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=open_db) for _ in range(6)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        assert errors == []
+        with closing(sqlite3.connect(p)) as c:
+            assert [r[1] for r in c.execute("PRAGMA table_info(questions)")] == list(COLUMNS)

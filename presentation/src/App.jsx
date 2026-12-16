@@ -457,6 +457,21 @@ export default function App() {
     }
   }, [currentSlide]);
 
+  useEffect(() => {
+    const info = { id: SLIDES[currentSlide].id, index: currentSlide, total: SLIDES.length };
+    window.__LLM_SLIDE__ = info;
+    window.dispatchEvent(new CustomEvent("llm:slide-change", { detail: info }));
+  }, [currentSlide]);
+
+  useEffect(() => {
+    const onGoto = (e) => {
+      const i = SLIDES.findIndex((s) => s.id === (e.detail && e.detail.id));
+      if (i >= 0) setCurrentSlide(i);
+    };
+    window.addEventListener("llm:goto-slide", onGoto);
+    return () => window.removeEventListener("llm:goto-slide", onGoto);
+  }, []);
+
   return (
     <div style={{
       fontFamily: "'IBM Plex Sans', 'Segoe UI', system-ui, sans-serif",

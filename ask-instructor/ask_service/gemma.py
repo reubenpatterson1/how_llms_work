@@ -5,6 +5,12 @@ import requests
 
 
 class GemmaError(Exception):
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
+class GemmaTimeout(GemmaError):
     pass
 
 
@@ -21,10 +27,12 @@ class GemmaClient:
     def chat(self, body: dict, timeout: float | None = None) -> str:
         try:
             resp = self.session.post(f"{self.base_url}/chat/completions", json=body, timeout=timeout if timeout is not None else self.timeout)
+        except requests.Timeout as e:
+            raise GemmaTimeout(f"request timed out: {e!r}") from e
         except requests.RequestException as e:
             raise GemmaError(f"request failed: {e!r}") from e
         if resp.status_code != 200:
-            raise GemmaError(f"model server returned {resp.status_code}")
+            raise GemmaError(f"model server returned {resp.status_code}", status=resp.status_code)
         try:
             content = resp.json()["choices"][0]["message"]["content"]
         except (ValueError, KeyError, IndexError, TypeError) as e:

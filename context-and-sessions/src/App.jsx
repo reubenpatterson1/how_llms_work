@@ -127,6 +127,21 @@ export default function App() {
     }
   }, [idx])
 
+  useEffect(() => {
+    const info = { id: SLIDES[idx].id, index: idx, total: SLIDES.length };
+    window.__LLM_SLIDE__ = info;
+    window.dispatchEvent(new CustomEvent('llm:slide-change', { detail: info }));
+  }, [idx]);
+
+  useEffect(() => {
+    const onGoto = (e) => {
+      const i = SLIDES.findIndex((s) => s.id === (e.detail && e.detail.id));
+      if (i >= 0) setIdx(i);
+    };
+    window.addEventListener('llm:goto-slide', onGoto);
+    return () => window.removeEventListener('llm:goto-slide', onGoto);
+  }, []);
+
   return (
     <div style={{ minHeight: '100vh', background: C.bg, color: C.text,
       display: 'flex', flexDirection: 'column' }}>

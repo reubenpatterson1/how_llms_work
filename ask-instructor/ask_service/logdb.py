@@ -9,10 +9,11 @@ from pathlib import Path
 
 COLUMNS = ("id", "ts", "invite_name", "learner", "module", "source", "slide_id", "stage", "question", "answer",
            "in_scope", "citations", "extra_slide", "ms_stt", "ms_pick", "ms_answer", "ms_total", "rating", "error",
-           "retried", "leaked")
+           "retried", "leaked", "basis", "route_status", "route_parts", "parts_used", "budget", "shrinks", "ms_route")
 
-_INTEGER = {"stage", "in_scope", "ms_stt", "ms_pick", "ms_answer", "ms_total", "retried", "leaked"}
+_INTEGER = {"stage", "in_scope", "ms_stt", "ms_pick", "ms_answer", "ms_total", "retried", "leaked", "shrinks", "ms_route"}
 _BOOLEAN = ("in_scope", "retried", "leaked")
+_JSON = ("citations", "route_parts", "parts_used")
 
 
 def _column_sql(name: str) -> str:
@@ -28,6 +29,11 @@ class LogDB:
         with self._lock, closing(self._connect()) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("CREATE TABLE IF NOT EXISTS questions (%s)" % ", ".join(_column_sql(c) for c in COLUMNS))
+            conn.execute("BEGIN IMMEDIATE")  # serialize migrators across processes
+            existing = {r[1] for r in conn.execute("PRAGMA table_info(questions)")}
+            for name in COLUMNS:
+                if name not in existing:
+                    conn.execute("ALTER TABLE questions ADD COLUMN %s" % _column_sql(name))
             conn.commit()
 
     def _connect(self) -> sqlite3.Connection:
@@ -40,8 +46,9 @@ class LogDB:
         row = dict(fields)
         row["id"] = uuid.uuid4().hex
         row["ts"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if isinstance(row.get("citations"), (list, tuple)):
-            row["citations"] = json.dumps(list(row["citations"]))
+        for key in _JSON:
+            if isinstance(row.get(key), (list, tuple)):
+                row[key] = json.dumps(list(row[key]))
         for key, value in row.items():
             if isinstance(value, bool):
                 row[key] = int(value)
@@ -79,8 +86,9 @@ class LogDB:
         rows = []
         for values in fetched:
             row = dict(zip(COLUMNS, values))
-            if row["citations"] is not None:
-                row["citations"] = json.loads(row["citations"])
+            for key in _JSON:
+                if row[key] is not None:
+                    row[key] = json.loads(row[key])
             for key in _BOOLEAN:
                 if row[key] is not None:
                     row[key] = bool(row[key])

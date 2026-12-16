@@ -294,6 +294,36 @@ test('a chip for a slide in no_ask is a label and does nothing', async ({ page }
   await expect(page.locator('#t')).toHaveText('One')
 })
 
+test('general answer shows the badge and no chips', async ({ page }) => {
+  await start(page, { answer: { id: 'a1', in_scope: false, basis: 'general', answer: "The slides don't cover that, but in general: X.", citations: [] } })
+  await openPanel(page)
+  await typeQuestion(page, 'Weather?')
+  await waitAnswered(page)
+  await expect(ask(page, 'badge')).toBeVisible()
+  await expect(ask(page, 'badge')).toHaveText('General knowledge, not from the course')
+  await expect(ask(page, 'chip')).toHaveCount(0)
+})
+
+test('a chip for another part is a label', async ({ page }) => {
+  await start(page, { answer: { ...ANSWER, citations: [{ slide_id: 's2', number: 2, title: 'Two', module: 'part1', label: 'Part 1' }] } })
+  await openPanel(page)
+  await typeQuestion(page, 'Where?')
+  await waitAnswered(page)
+  await expect(ask(page, 'chip')).toHaveCount(1)
+  await expect(ask(page, 'chip')).toHaveText('Part 1 · Slide 2 · Two')
+  expect(await ask(page, 'chip').evaluate((el) => el.tagName)).toBe('SPAN')
+  await ask(page, 'chip').click()
+  await page.waitForTimeout(300)
+  await expect(page.locator('#t')).toHaveText('One')
+})
+
+test('cross-part sub and intro texts', async ({ page }) => {
+  await start(page, { me: { ...ME, label: 'Part 4', cross_part: true, has_pack: true } })
+  await openPanel(page)
+  await expect(ask(page, 'sub')).toHaveText('AI assistant · answers come from the course slides')
+  await expect(ask(page, 'intro')).toHaveText('Ask about anything in Part 4 or the rest of the course. Questions and answers are saved for the instructor to review. Recordings are not kept.')
+})
+
 test('thumb sends feedback and stays pressed', async ({ page }) => {
   const rec = await start(page)
   await openPanel(page)
@@ -657,16 +687,33 @@ test('log page: owner sees rows in the order received', async ({ page }) => {
   expect(first[5]).toBe('Second question?')
   expect(first[6]).toBe('Second answer.')
   expect(first[7]).toBe('yes')
-  expect(first[8]).toBe('s13, s2')
-  expect(first[9]).toBe('up')
-  expect(first[11]).toBe('1.2')
-  expect(first.slice(12)).toEqual(['learner-ana', 'yes', 'yes'])
+  expect(first[9]).toBe('s13, s2')
+  expect(first[13]).toBe('up')
+  expect(first[15]).toBe('1.2')
+  expect(first.slice(16)).toEqual(['learner-ana', 'yes', 'yes'])
   const second = await rows.nth(1).locator('td').allTextContents()
   expect(second[1]).toBe('Ben')
   expect(second[3]).toBe('—')
-  expect(second[10]).toBe('failed')
-  expect(second.slice(12)).toEqual(['', '', ''])
+  expect(second[14]).toBe('failed')
+  expect(second.slice(16)).toEqual(['', '', ''])
   expect(seen).toEqual(['CODE'])
+})
+
+test('log page: route columns, and rows from an older server show blanks', async ({ page }) => {
+  await logInvite(page)
+  const rows3 = [{ ...LOG_ROWS[0], basis: 'general', parts_used: ['part4', 'part3'], route_status: 'ok', budget: 'no_pick', shrinks: 1, ms_route: 312 }, LOG_ROWS[1]]
+  await page.route('**/api/ask/log**', (route) => route.fulfill(json({ rows: rows3 })))
+  await page.goto(LOG_URL)
+  const rows = page.locator('#rows tr')
+  await expect(rows).toHaveCount(2)
+  const first = await rows.nth(0).locator('td').allTextContents()
+  const second = await rows.nth(1).locator('td').allTextContents()
+  expect(first[8]).toBe('general')
+  expect(first.slice(10, 13)).toEqual(['part4, part3', 'ok · no_pick · shrinks 1', '0.3'])
+  expect(second[8]).toBe('')
+  expect(second.slice(10, 13)).toEqual(['', '', ''])
+  expect(await page.locator('thead th').count()).toBe(19)
+  for (const t of [...first, ...second]) { expect(t).not.toContain('NaN'); expect(t).not.toContain('undefined') }
 })
 
 test('log page: 403 shows the cannot-open text', async ({ page }) => {
