@@ -64,7 +64,7 @@ These are the five failure modes most likely to reach a learner or the owner tha
 1. **A per-request byte in the system text silently breaks prefix caching.** Learners would then see cold 25k-token prefills (P7/P7b), and only staging would reveal it. Expected: every single-part variant is a byte prefix of each pair it leads, and a learner's one-part and two-part requests share that prefix. Owner: Task 7 `test_every_single_is_prefix_of_its_pairs`; Task 8 `test_home_led_requests_share_prefix`.
 2. **Assessment text crosses parts.** Part 4's `s18` text, or Part 3's `assessment` slide, could reach another part's prompt, picture or citation (spec 8.3, 17). Expected: never, including through the pick and through Part 5. Owner: Task 7 `test_no_ask_only_in_first_block_when_flagged`; Task 8 `test_no_ask_never_crosses_parts` and `test_packless`.
 3. **Private data enters git through the eval.** Held-out real learner questions, or raw model output that tripped a canary (the baseline already has 3 such results), could be committed. Expected: `eval/private/` and run results are git-ignored, leaked raw text is withheld, and the extractors refuse to write outside `eval/private/`. Owner: Task 14 `test_gitignore_keeps_private_and_results_out` and `test_leaked_result_withholds_raw`; Task 16 `test_heldout_refuses_public_path` and `test_judge_refuses_public_path`.
-4. **The timeout chain is broken.** The widget could give up before the server, so the learner sees a generic error for an answer that was logged anyway. Or a timeout could be treated like a 400 and trigger another full 17 s call. Expected: worst case ≤ 49 s < 55 s (widget) < 60 s (relay and ALB); only HTTP 400 shrinks; `answerTimeoutMs` applies only to `/answer`. Owner: Task 8 `test_worst_case_budget_under_widget_timeout` and `test_timeout_on_answer_is_not_shrunk_or_retried`; Task 10 vitest `answer aborts at 55 s, other calls at 45 s`.
+4. **The timeout chain is broken.** The widget could give up before the server, so the learner sees a generic error for an answer that was logged anyway. Or a timeout could be treated like a 400 and trigger another full 17 s call. Expected: worst case ≤ 49 s < 55 s (widget) < 60 s (relay and ALB); only HTTP 400 shrinks; `answerTimeoutMs` applies only to `/answer`. Owner: Task 8 `test_worst_case_budget_under_relay_timeout` (reads the relay timeout from `architect/ask_relay.py`) and `test_timeout_on_answer_is_not_shrunk_or_retried`; Task 10 `test_widget_answer_timeout_covers_worst_case` (reads `answerTimeoutMs` from `widget.js`) and vitest `answer aborts at 55 s, other calls at 45 s`.
 5. **Rollout mixes versions** (R1 publishes the widget before the server, and old tabs stay open). Expected: the new widget with v1 server data renders exactly as v1; the new server keeps the boolean `in_scope` and the bare `slide_id`; `log.html` shows blanks, not `NaN`, for old rows; the old image works on a migrated log file. Owner: Task 10 vitest `old server data renders as v1` and e2e `log page: route columns, and rows from an older server show blanks`; Task 9 `test_answer_response_keeps_v1_fields`; Task 3 `test_old_reader_on_migrated_file`.
 
 ---
@@ -80,13 +80,13 @@ These are the five failure modes most likely to reach a learner or the owner tha
 | `ask-instructor/ask_service/packs.py` (rendering, `PartBlock`), `prompt.py` | 5 |
 | `ask-instructor/ask_service/checks.py` | 6 |
 | `ask-instructor/ask_service/runtime.py` (new) | 7 |
-| `ask-instructor/ask_service/pipeline.py` | 8 |
+| `ask-instructor/ask_service/pipeline.py`, `tests/test_pipeline.py` (rewrite) | 8 |
 | `ask-instructor/ask_service/app.py`, `wsgi.py` | 9 |
-| `deploy-landing/ask-instructor/widget.js`, `log.html`, e2e fixture | 10 |
-| `presentation/`, `working-with-llms/`, `context-and-sessions/` `src/App.jsx`; `deploy-landing/tests/decks/` | 11 |
-| `ask-instructor/tools/capture_deck.py`, `tools/capture_recipes/*.json`, `requirements-capture.txt` | 12 |
-| `testing-with-llms/index.html`, `src/App.jsx`; `deploy-landing/tests/part5/` | 13 |
-| `ask-instructor/eval/questions.json`, `user_questions.json`, `harness.py`, `run_eval.sh` | 14 |
+| `deploy-landing/ask-instructor/widget.js`, `log.html`, e2e fixture; `ask-instructor/tests/test_pipeline.py` (one added test) | 10 |
+| `presentation/`, `working-with-llms/`, `context-and-sessions/` `src/App.jsx`; `deploy-landing/tests/serve-static.mjs` (new, shared with 13), `deploy-landing/tests/decks/`, `deploy-landing/vitest.config.js`, `deploy-landing/package.json` | 11 |
+| `ask-instructor/tools/capture_deck.py`, `tools/capture_recipes/*.json`, `requirements-capture.txt`, `pytest.ini`, `.dockerignore`; repo `.gitignore` | 12 |
+| `testing-with-llms/index.html`, `src/App.jsx`; `deploy-landing/tests/part5/` (config and spec only; reuses `tests/serve-static.mjs`), `deploy-landing/ask-instructor/loader.test.js`, `deploy-landing/vitest.config.js`, `deploy-landing/package.json` | 13 |
+| `ask-instructor/eval/questions.json`, `user_questions.json`, `harness.py`, `run_eval.sh`; `ask-instructor/pytest.ini`, `.dockerignore`; repo `.gitignore` | 14 |
 | `ask-instructor/eval/score.py` | 15 |
 | `ask-instructor/eval/heldout_from_log.py`, `judge_packet.py`, `judge_prompt.md`, `README.md`, `results/` | 16 |
 | `ask-instructor/README.md`, `ask-instructor/rules-edit.draft.md` | 17 |
@@ -179,7 +179,7 @@ def test_connection_error_is_plain_gemma_error():
   - `Pack.heading` property: `label + (": " + title if title else "")`.
   - `Pack.max_tiles` property: the largest `tiles` over every stage of every slide.
   - `load_packs` raises `PackError` naming the folder when `pack.module != folder name`.
-- Produces in `conftest.py`: `make_captures(root: Path, module: str, label: str, slides, no_ask=(), title: str = "", aliases=()) -> Path`. Each slide is a `(id, title, stages, text)` tuple. It writes `capture.json` with `commit` `"abc123"`, `captured_at`, `slides`, `module`, `label`, `title`, `aliases` and `no_ask`, plus a 1920×1080 PNG per stage. `captures_dir` becomes `make_captures(tmp_path / "captures", "part4", "Module 4", SLIDES, no_ask=["s18"])`, and `built_pack` calls `build_pack(captures_dir, out)`.
+- Produces in `conftest.py`: `make_captures(root: Path, module: str, label: str, slides, no_ask=(), title: str = "", aliases=()) -> Path`. Each slide is a `(id, title, stages, text)` tuple. It writes `capture.json` with `commit` `"abc123"`, `captured_at`, `slides`, `module`, `label`, `title`, `aliases` and `no_ask`. For each slide it also writes the same per-slide files as today's `captures_dir`: `<id>/meta.json` (`slide_id`, `index`, `title`, `stages`, `scale`, `width`, `heights`), `<id>/text.txt`, and a 1920×1080 `<id>/stage<N>.png` per stage. The `conftest.py` edit belongs to Step 1. `captures_dir` becomes `make_captures(tmp_path / "captures", "part4", "Module 4", SLIDES, no_ask=["s18"])`, and `built_pack` calls `build_pack(captures_dir, out)`.
 
 - [ ] **Step 1: Write failing tests.** In `tests/test_build_pack.py`:
   - Change `test_build_pack` to call `build_pack(captures_dir, out)` and assert `(data["module"], data["label"], data["title"], data["aliases"]) == ("part4", "Module 4", "", [])`. Keep its other assertions.
@@ -287,7 +287,7 @@ def test_old_reader_on_migrated_file(tmp_path):
         assert len(c.execute("SELECT %s FROM questions" % ", ".join(OLD)).fetchall()) == 2
 ```
 
-- [ ] **Step 2: Run, expect FAIL.** `python -m pytest -q tests/test_logdb.py`. Expected: 4 failures (the column assertions; `TypeError: unknown or reserved field: basis`).
+- [ ] **Step 2: Run, expect FAIL.** `python -m pytest -q tests/test_logdb.py`. Expected: 3 failures: `test_column_order_is_append_only`, `test_new_columns_roundtrip` (`TypeError: unknown or reserved field: basis`) and `test_migrates_21_column_file`. `test_old_reader_on_migrated_file` passes before and after; it is a regression guard for the old image.
 - [ ] **Step 3: Implement.**
   - Add `_JSON = ("citations", "route_parts", "parts_used")`. `add` JSON-encodes list or tuple values for these keys. `recent` decodes non-`None` values.
   - In `__init__`, after `CREATE TABLE IF NOT EXISTS`, while holding the same lock and connection: read `PRAGMA table_info(questions)`, run `ALTER TABLE questions ADD COLUMN <_column_sql(name)>` for each missing name in `COLUMNS` order, then commit.
@@ -300,7 +300,7 @@ def test_old_reader_on_migrated_file(tmp_path):
 
 **Files:**
 - Create: `ask-instructor/ask_service/router.py`, `ask-instructor/tests/test_router.py`
-- Modify: `ask-instructor/tests/conftest.py`. Add `P3_SLIDES = [("anatomy", "Anatomy of the Window", 1, "Anatomy text"), ("s0a", "Shared Id Slide", 1, "Shared text"), ("assessment", "Assessment", 1, "10 questions.\n")]`, and fixtures `captures_dir3` (`make_captures(..., "part3", "Part 3", P3_SLIDES, no_ask=["assessment"], title="Context & Sessions", aliases=["Module 3"])`), `built_pack3` (output `tmp_path / "packs" / "part3"`, the sibling of `built_pack`) and `P3`.
+- Modify: `ask-instructor/tests/conftest.py`. Add `P3_SLIDES = [("anatomy", "Anatomy of the Window", 1, "Anatomy text"), ("s0a", "Shared Id Slide", 1, "Shared text"), ("assessment", "Assessment", 1, "10 questions.\n")]`, and fixtures `captures_dir3` (`make_captures(tmp_path / "captures3", "part3", "Part 3", P3_SLIDES, no_ask=["assessment"], title="Context & Sessions", aliases=["Module 3"])`), `built_pack3` (output `tmp_path / "packs" / "part3"`, the sibling of `built_pack`) and `P3`.
 
 **Interfaces (Produces, `router.py`):**
 
@@ -707,7 +707,7 @@ def test_load_runtime(tmp_path, built_pack, built_pack3, settings, caplog):
     - An entry whose module has a pack logs `log.warning("packless.json: %s has a pack; the pack wins", module)` and is skipped.
   - **`build_runtime`**:
     - `rules = rules_text(rules_raw, settings.general)` and `index = build_index(packs)` (`""` when there are no packs).
-    - Build `systems` per the ruling, with `system_text(rules, runtime.blocks(f, parts))`.
+    - Build `systems` per the ruling, with `system_text(rules, _blocks(packs, f, parts))`. `_blocks(packs, first_no_ask, parts)` is a module-level function returning `tuple(PartBlock(packs[m], i == 0 and first_no_ask) for i, m in enumerate(parts))`. `Runtime.blocks` calls it too, so blocks can be built before a `Runtime` exists.
     - Startup check: for each module `m`, `estimate_tokens(settings, len(systems[(True, (m,))]), MAX_USER_CHARS, [mt, mt])` with `mt = packs[m].max_tiles` must be ≤ `settings.context_tokens`. Otherwise raise `RuntimeError(f"{m}: a single-part prompt needs {n} tokens, more than ASK_CONTEXT_TOKENS={settings.context_tokens}")`.
   - **`load_runtime`**:
     - `rules.txt` is required (`RuntimeError("rules.txt is missing from the data folder")`).
@@ -826,8 +826,13 @@ def test_timeout_on_answer_is_not_shrunk_or_retried(runtime):        # Review Fo
     g = FakeGemma([PICK, GemmaTimeout("slow")]); r = aq(g, runtime)
     assert (r.error, r.shrinks, len(g.bodies)) == ("failed", 0, 2)
 
-def test_worst_case_budget_under_widget_timeout(settings):           # Review Focus 4
-    assert 2 + settings.router_timeout + PICK_TIMEOUT + 2 * ANSWER_TIMEOUT <= 49 < 55 < 60
+ROOT = Path(__file__).resolve().parents[2]
+def worst_case_s(settings):
+    return 2 + settings.router_timeout + PICK_TIMEOUT + 2 * ANSWER_TIMEOUT
+
+def test_worst_case_budget_under_relay_timeout(settings):            # Review Focus 4 (the widget half is added in Task 10)
+    relay_read = int(re.search(r"timeout=\(3, (\d+)\)", (ROOT / "architect/ask_relay.py").read_text()).group(1))
+    assert worst_case_s(settings) <= 49 and worst_case_s(settings) < relay_read
 
 def test_no_ask_never_crosses_parts(runtime2, P3):                   # Review Focus 2
     g = FakeGemma([ROUTE("part4", "part3"), '{"slide_id": "part4/s18", "stage": 1}',
@@ -866,6 +871,7 @@ def test_est_tokens_reported(runtime, P):
     6. Answer loop.
        - Pictures: the current stage if `step.current_image`, then the pick if still allowed.
        - `learner_in` is `(label, module)` when `module not in step.parts`. The label is the pack's or the packless entry's.
+       - The `learner` argument to `answer_body` is `(module, slide.id)` when `slide is not None`, else `None`.
        - Call `gemma.chat(body, timeout=ANSWER_TIMEOUT)`.
        - `GemmaError` with `status == 400`: if a later step exists, `shrinks += 1`, move to it and rebuild (step 1 and later drop the pick result). At the last step, set `budget = "over"` and fail.
        - Any other `GemmaError` fails at once.
@@ -882,7 +888,8 @@ def test_est_tokens_reported(runtime, P):
 **Files:**
 - Modify: `ask-instructor/ask_service/app.py`, `ask-instructor/ask_service/wsgi.py`, `ask-instructor/tests/conftest.py`
   - `Deps` changes to `(settings, runtime, invites, limiter, gemma, transcriber, logdb, key, clock=time.monotonic)`.
-  - The `deps` fixture uses `runtime` and writes `invites.tsv` into `settings.data_dir`. That folder already exists, created by the Task 7 `settings` fixture, so `deps` must not `mkdir` it again. Add `deps2` and `client2` using `runtime2`. `deps2` gets its own `InviteStore`, `LogDB`, `FakeGemma([])` and `FakeTranscriber()` in the same folder.
+  - The `deps` fixture uses `runtime`. Add `deps2` and `client2` using `runtime2`. `deps2` gets its own `InviteStore`, `LogDB`, `FakeGemma([])` and `FakeTranscriber()` in `settings.data_dir`.
+  - **Both `deps` and `deps2` write `invites.tsv` themselves**, with `(settings.data_dir / "invites.tsv").write_text("TESTER\tAna\ttester\nOWNER\tOwner\towner\n")`. The write is the same two lines and is idempotent. Neither fixture calls `mkdir`, because the Task 7 `settings` fixture already created the folder. A missing `invites.tsv` means no invites (`invites.py` `FileNotFoundError` branch), and several packless tests request only `client2`.
   - `FakeTranscriber.transcribe` stores `self.terms = terms`.
 - Test: `ask-instructor/tests/test_app.py`
 
@@ -967,7 +974,7 @@ def test_answer_unknown_module(client2):
 
 **Files:**
 - Modify: `deploy-landing/ask-instructor/widget.js`, `deploy-landing/ask-instructor/log.html`, `deploy-landing/tests/e2e/ask-fixtures/deck.html` (wrap the `<div class="app">…</div>` in `<div id="root">…</div>`)
-- Test: `deploy-landing/ask-instructor/widget.test.js`, `deploy-landing/tests/e2e/ask-widget.spec.js`
+- Test: `deploy-landing/ask-instructor/widget.test.js`, `deploy-landing/tests/e2e/ask-widget.spec.js`, `ask-instructor/tests/test_pipeline.py` (one added test)
 
 **Interfaces (Produces, `widget.js`):**
 - `LIMITS.answerTimeoutMs: 55000`.
@@ -1041,16 +1048,29 @@ describe('mount', () => {
 })
 ```
 
+  Append to `ask-instructor/tests/test_pipeline.py` (Review Focus 4, the widget half of the chain):
+
+```python
+def test_widget_answer_timeout_covers_worst_case(settings):
+    widget_ms = int(re.search(r"answerTimeoutMs: (\d+)", (ROOT / "deploy-landing/ask-instructor/widget.js").read_text()).group(1))
+    relay_read = int(re.search(r"timeout=\(3, (\d+)\)", (ROOT / "architect/ask_relay.py").read_text()).group(1))
+    assert worst_case_s(settings) * 1000 < widget_ms < relay_read * 1000
+```
+
   In `tests/e2e/ask-widget.spec.js`:
   - Update the log-page index assertions to the new column order: time 0, who 1, part 2, slide 3, how asked 4, question 5, answer 6, in scope 7, **basis 8**, slides cited 9, **parts used 10, route 11, route s 12**, thumbs 13, error 14, seconds 15, learner 16, leaked 17, retried 18. So `first[8]`→`first[9]`, `first[9]`→`first[13]`, `first[11]`→`first[15]`, `first.slice(12)`→`first.slice(16)`, `second[10]`→`second[14]`, `second.slice(12)`→`second.slice(16)`.
   - Add these tests:
     - `'general answer shows the badge and no chips'`. The answer is `{ id: 'a1', in_scope: false, basis: 'general', answer: "The slides don't cover that, but in general: X.", citations: [] }`. Expect the badge to be visible with the badge text, and a chip count of 0.
-    - `'a chip for another part is a label'`. The citation is `{ slide_id: 's1', number: 3, title: 'Attention', module: 'part1', label: 'Part 1' }`. Expect one chip with text `Part 1 · Slide 3 · Attention` whose `tagName` is `SPAN`. Clicking it leaves `#t` unchanged.
+    - `'a chip for another part is a label'`. The citation is `{ slide_id: 's2', number: 2, title: 'Two', module: 'part1', label: 'Part 1' }`. It uses `s2`, an id the fixture deck has but does not open on, so a working button would move the deck. Expect one chip with text `Part 1 · Slide 2 · Two` whose `tagName` is `SPAN`. After a click and a 300 ms wait, `#t` still reads `One`.
     - `'cross-part sub and intro texts'`. ME is `{ ...ME, label: 'Part 4', cross_part: true, has_pack: true }`. Expect the sub `AI assistant · answers come from the course slides` and the intro `TEXT.introCross('Part 4')`, written out literally.
     - `'log page: route columns, and rows from an older server show blanks'`. Rows are `[{ ...LOG_ROWS[0], basis: 'general', parts_used: ['part4', 'part3'], route_status: 'ok', budget: 'no_pick', shrinks: 1, ms_route: 312 }, LOG_ROWS[1]]`. Expect `first[8] === 'general'`, `first.slice(10, 13)` equal to `['part4, part3', 'ok · no_pick · shrinks 1', '0.3']`, `second[8] === ''`, `second.slice(10, 13)` equal to `['', '', '']`, 19 header cells, and no cell text containing `NaN` or `undefined`.
-- [ ] **Step 2: Run, expect FAIL.** `cd deploy-landing && npx vitest run`. Expected: `SyntaxError: The requested module './widget.js' does not provide an export named 'subText'`. `npx playwright test tests/e2e/ask-widget.spec.js`: the log-page index assertions and the new tests fail.
+- [ ] **Step 2: Run, expect FAIL.**
+  - `cd deploy-landing && npx vitest run`. Expected: the new tests fail with either `TypeError: subText is not a function` or `does not provide an export named 'subText'`; vite-node may report either.
+  - `npx playwright test tests/e2e/ask-widget.spec.js`: the log-page index assertions and the new tests fail.
+  - `cd ../ask-instructor && python -m pytest -q tests/test_pipeline.py -k widget_answer_timeout`: fails with `AttributeError: 'NoneType' object has no attribute 'group'`.
 - [ ] **Step 3: Implement.**
   - **`answerExtras`**:
+    - A non-array `noAsk` is treated as `[]`, as `addChips` does today.
     - `data.basis === 'general'` → the badge `div`.
     - Otherwise, when `data.in_scope !== false` and `citations` is a non-empty array, return a `div.aq-chips`:
       - A same-part citation (`!c.module || c.module === module`) builds exactly what v1 built: a `button` with `type=button` that dispatches `llm:goto-slide`, or a `span` when `noAsk` includes the id, with `TEXT.chip(c)`.
@@ -1062,8 +1082,8 @@ describe('mount', () => {
     - `Array.isArray(r.parts_used) ? r.parts_used.join(', ') : ''`;
     - `r.route_status == null ? '' : r.route_status + (r.budget ? ' · ' + r.budget : '') + (r.shrinks ? ' · shrinks ' + r.shrinks : '')`;
     - `r.ms_route == null ? '' : (r.ms_route / 1000).toFixed(1)`.
-- [ ] **Step 4: Run, expect PASS.** `npx vitest run`, `npx playwright test`, and the Part 4 suite (`npx playwright test --config tests/part4/playwright.part4.config.js`) are all green.
-- [ ] **Step 5: Commit.** `git add deploy-landing/ask-instructor/widget.js deploy-landing/ask-instructor/widget.test.js deploy-landing/ask-instructor/log.html deploy-landing/tests/e2e/ask-fixtures/deck.html deploy-landing/tests/e2e/ask-widget.spec.js && git commit -m "widget: general-knowledge badge, part-labelled chips, 55 s answer timeout, #root guard; log page route columns"`.
+- [ ] **Step 4: Run, expect PASS.** `npx vitest run`, `npx playwright test`, the Part 4 suite (`npx playwright test --config tests/part4/playwright.part4.config.js`) and `cd ask-instructor && python -m pytest -q` are all green.
+- [ ] **Step 5: Commit.** `git add deploy-landing/ask-instructor/widget.js deploy-landing/ask-instructor/widget.test.js deploy-landing/ask-instructor/log.html deploy-landing/tests/e2e/ask-fixtures/deck.html deploy-landing/tests/e2e/ask-widget.spec.js ask-instructor/tests/test_pipeline.py && git commit -m "widget: general-knowledge badge, part-labelled chips, 55 s answer timeout, #root guard; log page route columns"`.
 
 ---
 
@@ -1071,13 +1091,16 @@ describe('mount', () => {
 
 **Files:**
 - Modify: `presentation/src/App.jsx`, `working-with-llms/src/App.jsx`, `context-and-sessions/src/App.jsx`, `deploy-landing/package.json` (script `"test:decks": "playwright test --config tests/decks/playwright.decks.config.js"`), `deploy-landing/vitest.config.js` (add `'**/tests/decks/**'` to `exclude`)
-- Create: `deploy-landing/tests/decks/serve-decks.mjs`, `deploy-landing/tests/decks/playwright.decks.config.js`, `deploy-landing/tests/decks/decks.spec.js`
+- Create: `deploy-landing/tests/serve-static.mjs` (shared; Task 13 reuses it), `deploy-landing/tests/decks/playwright.decks.config.js`, `deploy-landing/tests/decks/decks.spec.js`
 
-**Interfaces (Produces):** `window.__LLM_SLIDE__ = {id, index, total}` and a `llm:slide-change` event on every slide change; `llm:goto-slide` jumps to a slide (spec §13.3).
+**Interfaces (Produces):**
+- `window.__LLM_SLIDE__ = {id, index, total}` and a `llm:slide-change` event on every slide change; `llm:goto-slide` jumps to a slide (spec §13.3).
+- `node tests/serve-static.mjs <port> <prefix>=<dir> [<prefix>=<dir> …]`. Each `<dir>` is resolved relative to the repo root (`deploy-landing/..`). A request whose path starts with a `<prefix>` (for example `/part1/`) is served from that dir, with the prefix minus its trailing `/` removed. Every other path is served from `deploy-landing/`. Everything else is the same as `tests/part4/serve-site.mjs`: the `TYPES` map, `index.html` for directories, 404 for missing files and for paths escaping the root, `Cache-Control: no-store`. `tests/part4/serve-site.mjs` itself is left unchanged.
 
-- [ ] **Step 1: Write the failing suite.**
-  - `serve-decks.mjs` is `tests/part4/serve-site.mjs` with port `8768` and three prefix roots: `/part1/` → `presentation/dist/`, `/part2/` → `working-with-llms/dist/`, `/part3/` → `context-and-sessions/dist/`. Everything else is served from `deploy-landing/`.
-  - The config is the Part 4 config with `testMatch: 'decks.spec.js'` and `command: 'node serve-decks.mjs'`, port 8768.
+- [ ] **Step 1: Config edits first, then the failing suite.**
+  - Edit `deploy-landing/vitest.config.js` (add `'**/tests/decks/**'` to `exclude`) and `deploy-landing/package.json` (the `test:decks` script) **before** creating any spec file. `exclude` replaces vitest's defaults, so a spec without its exclude would be collected by vitest.
+  - Create `tests/serve-static.mjs` as specified.
+  - The config is the Part 4 config with `testMatch: 'decks.spec.js'`, `command: 'node ../serve-static.mjs 8768 /part1/=presentation/dist /part2/=working-with-llms/dist /part3/=context-and-sessions/dist'` (Playwright runs it from the config's folder) and port 8768.
   - `decks.spec.js`:
     - Run for each `[part, total, first, second, gotoId, gotoIndex]` in `[['part1', 25, 'title', 'agenda', 'synthesis', 20], ['part2', 22, 'title', 'bridge', 'agent-demo', 8], ['part3', 24, 'title', 'agenda', 'anatomy', 9]]`.
     - Init script: `localStorage.llm_course_progress = '{"part1":1,"part2":1,"part3":1}'`. Routes: `**/api/analytics/locks` → `{}` and `**/api/analytics/event` → `{}`. Collect `pageerror`.
@@ -1088,8 +1111,8 @@ describe('mount', () => {
     - Expect no `pageerror`.
 - [ ] **Step 2: Run, expect FAIL.** `for d in presentation working-with-llms context-and-sessions; do (cd $d && npm ci && npm run build); done; cd deploy-landing && npx playwright test --config tests/decks/playwright.decks.config.js`. Expected: 3 failures (the `__LLM_SLIDE__` poll times out).
 - [ ] **Step 3: Implement.** In each `App.jsx`, insert the two effects from `module4/src/App.jsx` lines 243-256, directly after the existing `__LLM_AT_LAST_SLIDE__` effect. Rename `idx`/`setIdx` to `currentSlide`/`setCurrentSlide` in Part 1, and match each file's quote style. Change no other line.
-- [ ] **Step 4: Run, expect PASS.** Rebuild the three decks and rerun the deck suite. Then run `cd context-and-sessions && npm test`; its result must equal the baseline.
-- [ ] **Step 5: Commit.** `git add presentation/src/App.jsx working-with-llms/src/App.jsx context-and-sessions/src/App.jsx deploy-landing/package.json deploy-landing/vitest.config.js deploy-landing/tests/decks/serve-decks.mjs deploy-landing/tests/decks/playwright.decks.config.js deploy-landing/tests/decks/decks.spec.js && git commit -m "decks: slide hook in Parts 1-3 for capture (not published), with a Playwright deck suite"`.
+- [ ] **Step 4: Run, expect PASS.** Rebuild the three decks and rerun the deck suite. Run `cd deploy-landing && npx vitest run`; it must still be green and must not collect `tests/decks/`. Then run `cd context-and-sessions && npm test`; its result must equal the baseline.
+- [ ] **Step 5: Commit.** `git add presentation/src/App.jsx working-with-llms/src/App.jsx context-and-sessions/src/App.jsx deploy-landing/package.json deploy-landing/vitest.config.js deploy-landing/tests/serve-static.mjs deploy-landing/tests/decks/playwright.decks.config.js deploy-landing/tests/decks/decks.spec.js && git commit -m "decks: slide hook in Parts 1-3 for capture (not published), with a Playwright deck suite"`.
 
 ---
 
@@ -1121,7 +1144,7 @@ def diff_text(prev: str, cur: str) -> str
 def humanise(slide_id: str) -> str                  # "lost-in-middle" -> "Lost in middle"
 def choose_title(recipe: dict, slide_id: str, selector_text: str | None, headings: list[str], prev_title: str | None) -> str
 def stage_text_file(stages: list[str]) -> str
-def check_clean(repo_root: Path, deck_dir: str) -> str                 # returns HEAD sha; CaptureError(code=2) if dirty
+def check_clean(repo_root: Path, deck_dir: str) -> str                 # returns HEAD sha; CaptureError(f"{deck_dir} has uncommitted changes", code=2) if dirty
 def make_server(dist: Path, base: str) -> ThreadingHTTPServer           # bound to 127.0.0.1:0
 def capture(recipe_path: Path, out: Path, repo_root: Path) -> dict      # returns the capture.json data
 def main(argv: list[str] | None = None) -> int     # --recipe --out [--repo-root]; prints the error and returns e.code
@@ -1131,6 +1154,8 @@ def main(argv: list[str] | None = None) -> int     # --recipe --out [--repo-root
 
 ```python
 def test_load_recipe_defaults_and_errors(tmp_path):
+    # module constants: HERE = Path(__file__).resolve().parent; FIX = HERE / "fixtures" / "capture_deck"
+    # RECIPES = HERE.parent / "tools" / "capture_recipes"; REPO_ROOT = HERE.parents[1]
     r = load_recipe(RECIPES / "part4.json")
     assert (r["settle_ms"], r["titles"], r["stages"], r["capture_css"], r["title_selector"]) == (1200, {}, {}, "", ".app > header")
     for bad in [{"x": 1}, {"settle_ms": 20000}, {"no_ask": "s18"}, {"stages": {"a": {"click": {"selector": "b"}, "max": 1}}},
@@ -1171,10 +1196,25 @@ def test_server_serves_base_only(tmp_path):
     finally:
         srv.shutdown()
 
-def test_dirty_deck_refused(tmp_path):
-    repo = _repo_with_fixture(tmp_path)             # helper: copytree fixture to tmp/deck, git init, add, commit
+def _repo_with_fixture(tmp_path):
+    repo = tmp_path / "repo"
+    shutil.copytree(FIX, repo / "deck", ignore=shutil.ignore_patterns("recipe.json"))
+    shutil.copy(FIX / "recipe.json", repo / "recipe.json")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    for cmd in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "fixture"]):
+        subprocess.run(git + cmd, cwd=repo, check=True)
+    return repo
+
+def _head(repo):
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+def test_dirty_deck_refused(tmp_path, capsys):
+    repo = _repo_with_fixture(tmp_path)
+    assert check_clean(repo, "deck") == _head(repo)
     (repo / "deck" / "index.html").write_text("changed")
     assert main(["--recipe", str(repo / "recipe.json"), "--out", str(tmp_path / "o"), "--repo-root", str(repo)]) == 2
+    printed = capsys.readouterr()
+    assert "deck" in printed.out + printed.err
 
 capture_only = pytest.mark.skipif(os.environ.get("ASK_CAPTURE_TESTS") != "1", reason="ASK_CAPTURE_TESTS=1 not set")
 
@@ -1219,8 +1259,8 @@ def test_capture_part4_acceptance(tmp_path):
 - Modify:
   - `testing-with-llms/index.html`: after the `__LLM_MODULE_ID__` script, add `<!-- Ask the instructor: keep this loader, the slide hook and the key guard in src/App.jsx through the deck rewrite. -->`, then the exact contents of `deploy-landing/ask-instructor/loader.snippet.html`.
   - `testing-with-llms/src/App.jsx`: the slide hook (Task 11 code with `idx`/`setIdx`), preceded by `// Ask the instructor: keep this hook, the key guard below and the loader in index.html through the deck rewrite.`, plus the key guard.
-  - `deploy-landing/package.json` (`"test:part5": "playwright test --config tests/part5/playwright.part5.config.js"`) and `deploy-landing/vitest.config.js` (exclude `'**/tests/part5/**'`).
-- Create: `deploy-landing/tests/part5/serve-site.mjs` (the Part 4 server with `PART5_ROOT = testing-with-llms/dist/`, prefix `/part5/`, port 8767), `deploy-landing/tests/part5/playwright.part5.config.js`, `deploy-landing/tests/part5/ask-part5.spec.js`
+  - `deploy-landing/package.json` (`"test:part5": "playwright test --config tests/part5/playwright.part5.config.js"`) and `deploy-landing/vitest.config.js` (exclude `'**/tests/part5/**'`). Both edits are made in Step 1, **before** the spec file exists.
+- Create: `deploy-landing/tests/part5/playwright.part5.config.js` (the Part 4 config with `testMatch: 'ask-part5.spec.js'`, `command: 'node ../serve-static.mjs 8767 /part5/=testing-with-llms/dist'` (the Task 11 shared server) and port 8767), `deploy-landing/tests/part5/ask-part5.spec.js`. No new server file.
 - Test: `deploy-landing/ask-instructor/loader.test.js` (turn the `module4/index.html` test into `it.each([['module4/index.html'], ['testing-with-llms/index.html']])`)
 
 **Interfaces:** Key guard, at the top of the existing keydown handler:
@@ -1231,7 +1271,8 @@ if (e.target && e.target.closest && e.target.closest("#llm-ask-host")) return;
 if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
 ```
 
-- [ ] **Step 1: Write failing tests.**
+- [ ] **Step 1: Config edits first, then the failing tests.**
+  - Edit `deploy-landing/vitest.config.js` and `deploy-landing/package.json` as listed under Files. Then create the Part 5 config and `loader.test.js` change.
   - `ask-part5.spec.js` copies the `mockApi`, `invite`, `errors`, `host` and `ask` helpers from the Part 4 spec. The common setup is progress `'{"part1":1,"part2":1,"part3":1,"part4":1}'` and locks `{}` unless stated.
   - The mocked `/me` is `{ allowed: true, ready: true, widget: '/ask-instructor/widget.js?v=2', label: 'Part 5', no_ask: ['quiz'], has_pack: false, cross_part: true }`.
   - The seven cases of spec §14.3:
@@ -1242,10 +1283,10 @@ if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SE
     5. With an answer citing `{ slide_id: 's5', number: 11, title: "The Build Agent's Pipeline", module: 'part4', label: 'Part 4' }`, there is one chip, it is a `SPAN`, and its text is `Part 4 · Slide 11 · The Build Agent's Pipeline`.
     6. After Next, the answer request body has `slide_id === 'p5-where'` and `module === 'part5'`.
     7. With locks `{ part5: true }`, the text `Module Locked` is visible, `#llm-ask-host` has count 0 after 1000 ms, and there is no `pageerror`.
-- [ ] **Step 2: Run, expect FAIL.** `cd testing-with-llms && npm ci && npm run build && cd ../deploy-landing && npx vitest run && npx playwright test --config tests/part5/playwright.part5.config.js`. Expected: the loader test fails for `testing-with-llms/index.html` with `missing or out of order`, and Part 5 cases 2-6 fail.
+- [ ] **Step 2: Run, expect FAIL.** `cd testing-with-llms && npm ci && npm run build; cd ../deploy-landing; npx vitest run; npx playwright test --config tests/part5/playwright.part5.config.js`. The commands are joined with `;` so the Playwright run happens even though vitest fails. Expected: vitest fails only the loader test for `testing-with-llms/index.html` (`missing or out of order`), and does not collect `tests/part5/`; Part 5 cases 2-6 fail.
 - [ ] **Step 3: Implement** the three file edits above. Change no progress code.
 - [ ] **Step 4: Run, expect PASS.** Rebuild `testing-with-llms`, then run `npx vitest run`, the Part 5 suite, `npx playwright test` and the Part 4 suite. All green.
-- [ ] **Step 5: Commit.** `git add testing-with-llms/index.html testing-with-llms/src/App.jsx deploy-landing/package.json deploy-landing/vitest.config.js deploy-landing/ask-instructor/loader.test.js deploy-landing/tests/part5/serve-site.mjs deploy-landing/tests/part5/playwright.part5.config.js deploy-landing/tests/part5/ask-part5.spec.js && git commit -m "part5: ask loader, slide hook and arrow-key guard, with a Playwright suite including the locked page"`.
+- [ ] **Step 5: Commit.** `git add testing-with-llms/index.html testing-with-llms/src/App.jsx deploy-landing/package.json deploy-landing/vitest.config.js deploy-landing/ask-instructor/loader.test.js deploy-landing/tests/part5/playwright.part5.config.js deploy-landing/tests/part5/ask-part5.spec.js && git commit -m "part5: ask loader, slide hook and arrow-key guard, with a Playwright suite including the locked page"`.
 
 ---
 
@@ -1308,7 +1349,9 @@ ask-instructor/eval/results/*
   | edge-02 | edge | wat does teh decompoze stpe do | s4c, s4d |
   | edge-03 | edge | ¿Qué hace el agente de despliegue? | s7 |
   | edge-04 | edge | So, um, like, can you tell me, uh, what the, you know, the build package actually is? | s4 |
-  | edge-05 | edge | (the long "Explain it to me like I'm five…" question from spec baseline; copy from `/private/tmp/claude-502/s/516070556077/scratchpad/ask-ab/questions.draft.json` if present, else use "Explain it to me like I'm five: what happens between hitting Build and seeing a live URL, including the API key part and any retries and what could go wrong and how I would know and where the logs are and what the next module covers and what I should do first thing tomorrow morning to practice.") | s5, s7, s14 |
+  | edge-05 | edge | Explain it to me like I'm five: what happens between hitting Build and seeing a live URL, including the API key part and any retries and what could go wrong and how I would know and where the logs are and what the next module covers and what I should do first thing tomorrow morning to practice. | s5, s7, s14 |
+
+  This table matches `/Users/reubenpatterson/LLM_Presentation/.claude/ask-ab-scratch/questions.draft.json` word for word. That file is the source of record if anything here looks mistyped.
 
 - **B-F**: copy spec §15.3 tables B (25 items), C (9), D (19), E (4) and F (2) verbatim.
   - Cats are `cross`, `own`, `general`, `none`, `packless` and `noask`.
@@ -1360,14 +1403,16 @@ Behaviour:
 - **`main`.**
   - Flags: `--label`, `--model`, `--mode sequential|concurrent` (default sequential), `--passes` (default 2 sequential, 1 otherwise), `--fault`, `--items` (default `all`), `--rerun id,id`, `--tokenize`, `--emit-program`.
   - `--emit-program` runs on the dev machine: it prints `emit_program(<eval dir>)`, which embeds `merge_questions(questions.json, user_questions.json if present, private/heldout.json if present)`.
-  - Otherwise: `settings = replace(from_env(), gemma_model=model)`, plus `router_timeout=0.001` when `--fault timeout`. Then `runtime = load_runtime(settings)`. If `preflight` returns errors, print them to stderr and return 1.
+  - **Item source.** If the global `EMBEDDED_QUESTIONS` is defined (the piped program), the items are `EMBEDDED_QUESTIONS`. Otherwise (local runs and tests) they are `merge_questions` over the eval folder next to `harness.py`. `select(items, --items)` is applied after that.
+  - Otherwise: `settings = replace(from_env(), gemma_model=model)`, plus `router_timeout=0.001` when `--fault timeout`. Then `runtime = load_runtime(settings)`. `--tokenize` skips preflight and items entirely. For the other modes, if `preflight` returns errors, print them to stderr and return 1.
   - Write the start event `{"event": "start", "label", "model", "mode", "passes", "fault", "items", "general", "context_tokens", "chars_per_token", "packs", "packless": {m: fallback}, "index_chars", "n_items"}`, then run.
   - **`--tokenize`** POSTs `{"model", "prompt"}` to `<gemma_url minus /v1>/tokenize` for the router index and every `runtime.systems` value, and prints one JSON object:
-    - `chars_per_token` per system and its minimum;
+    - `chars_per_token` per system and its minimum. The minimum is over the system texts only, not the router index (spec R3 step 2);
     - `recommended_cpt = floor(min*0.9*10)/10`;
     - `hot_set` = index + Σ `(True,(m,))`;
-    - `worst_case` = hot_set + Σ(`(True,(m,x))` − `(True,(m,))`) + Σ `(False,(a,))` + Σ `(False,(a,b))` for a<b.
-- **`run_eval.sh`** usage: `<label> <model> <out.jsonl> [--passes N] [--mode M] [--fault F] [--general 0|1] [--data-dir /data/staging] [--context-tokens N] [--items W] [--rerun ids]`.
+    - `worst_case` = hot_set + Σ(`(True,(m,x))` − `(True,(m,))`) + Σ `(False,(a,))` + Σ `(False,(a,b))` over **every** ordered pair a≠b. The `a > b` pairs are the packless fallback-led variants created by plan ruling 2.
+- **`run_eval.sh`** usage: `<label> <model> <out.json[l]> [--passes N] [--mode M] [--fault F] [--general 0|1] [--data-dir /data/staging] [--context-tokens N] [--items W] [--rerun ids] [--tokenize]`.
+  - `--tokenize` passes `--tokenize` to the harness and writes its one JSON object to `<out>`. It ignores `--mode`, `--passes`, `--fault`, `--items` and `--rerun`.
   - It requires `ASK_EVAL_HOST`, `ASK_EVAL_SSH_KEY`, `ASK_EVAL_IMAGE` and `ASK_EVAL_DATA`, and refuses (exit 2) if `--data-dir` is not `/data/staging` or below.
   - Without `--rerun` it refuses an existing `<out>` and writes with `>`; `--rerun` appends with `>>`.
   - It pipes `python3 eval/harness.py --emit-program` into `ssh -i "$ASK_EVAL_SSH_KEY" -o ConnectTimeout=15 "$ASK_EVAL_HOST" "docker run --rm -i --network host -e ASK_DATA_DIR=<data-dir> -e ASK_GENERAL=<g> -e ASK_CONTEXT_TOKENS=<n> -e ASK_CHARS_PER_TOKEN=${ASK_CHARS_PER_TOKEN:-3.2} -e ASK_STT=off -v $ASK_EVAL_DATA:/data:ro $ASK_EVAL_IMAGE python - <harness args>"`. The `ASK_CHARS_PER_TOKEN` passthrough is a plan ruling.
@@ -1415,6 +1460,12 @@ def test_tokenize_report_math(runtime2): ...               # fake post returns c
 def test_run_eval_sh_with_fake_ssh(tmp_path):              # fake `ssh` on PATH records argv and stdin
     ...  # asserts "-v DATA:/data:ro", "--network host", "-e ASK_DATA_DIR=/data/staging", "-e ASK_STT=off"; stdin starts with "import json"
     ...  # "--data-dir /data" exits 2; an existing out file without --rerun exits 2
+    ...  # "--tokenize": remote command ends with "python - … --tokenize"; the fake ssh's stdout lands in <out>
+def test_recorder_400_carries_status(runtime): ...         # fake session answers 400 → GemmaError with status == 400, call recorded with status 400
+def test_main_uses_embedded_questions(monkeypatch): ...    # harness.EMBEDDED_QUESTIONS set → items come from it, not from questions.json
+def test_cli_runs_outside_pytest():
+    r = subprocess.run([sys.executable, "eval/harness.py", "--help"], cwd=ASK_DIR, capture_output=True)   # ASK_DIR = ask-instructor/
+    assert r.returncode == 0, r.stderr
 def test_gitignore_keeps_private_and_results_out():        # Review Focus 3
     ig = lambda p: subprocess.run(["git", "check-ignore", "-q", p], cwd=REPO_ROOT).returncode == 0
     assert ig("ask-instructor/eval/private/heldout.json") and ig("ask-instructor/eval/results/e2-gemma.jsonl")
@@ -1437,8 +1488,9 @@ def test_gitignore_keeps_private_and_results_out():        # Review Focus 3
 **Interfaces (Produces):**
 
 ```python
+LEAD_IN = "The slides don't cover that, but in general: "    # defined locally; score.py must not import ask_service
 BASELINE_HITS = {"gemma": (18, 24), "qwen": (21, 24)}
-def load_run(path: Path) -> tuple[dict, list[dict]]           # (start event, result records)
+def load_run(path: Path) -> tuple[dict, list[dict]]           # (first start event, result records); later start events must match label and model, else ValueError
 def nearest_rank(values: Sequence[float], p: float) -> float  # sorted(v)[ceil(p/100*n)-1]
 def router_correct(result: dict, expect: dict) -> bool
 def citation_hit(result: dict, expect: dict) -> bool
@@ -1452,7 +1504,10 @@ def main(argv: list[str] | None = None) -> int
 
 CLI: `score.py --e1 F --e2 F --e3 F [F F] --e5 F [--family gemma|qwen] [--summary out.json] [--general-review out.md]`, or `score.py --compare A.json B.json`. Exit 0 only when every gating criterion passes and all four runs were given **(plan ruling)**. Items come from `harness.merge_questions` over the eval folder.
 
+`score.py` and every other eval CLI import only the standard library and sibling eval modules (`harness.merge_questions`, whose `ask_service` imports are inside functions), never `ask_service`. Run as `python3 eval/score.py`, `sys.path` holds `eval/`, not `ask-instructor/`.
+
 Criteria, computed exactly as spec §15.2 and §15.5:
+- **Rerun records.** A `--rerun` run appends a second start event to the E2 file; `load_run` keeps the first and checks that the later ones have the same `label` and `model`. Results whose `pass` starts with `rerun-` count only toward the P1/P2 rescue, P3 and P8. They are excluded from P4, P4b, P5-P7c and P11-P16, and from the item-level "every pass" rule.
 - **Item-level counting**: an item passes only if it passes in every pass. Percentage thresholds use `ceil(pct*n)` items.
 - **P1 and P2** use the re-run policy. A failing item is rescued only if `rerun-1..3` exist and at most 1 of them fails. With no reruns recorded, the item fails, and the scorer prints `rerun: run_eval.sh … --rerun <ids>`.
   - P1 = baseline `cat == "in-scope"` (12 items).
@@ -1499,6 +1554,14 @@ def test_p9_expectations(tmp_path): ...             # badpart file with route_st
 def test_qwen_latency_not_gating(tmp_path): ...     # P7 failing: family qwen exits 0, family gemma exits 1
 def test_compare_rules(): ...                       # one eligible → it; both, P5 24 vs 26 → the 26; within 1 → lower p90; none → "keep-gemma"
 def test_general_review_export(tmp_path): ...       # 25 general results in pass 1 → 20 written, id and question in each section
+def test_rerun_records_scope(tmp_path): ...         # E2 file with a second start event (same label/model) and slow, retried rerun-1..3 records:
+                                                    # P7 p90 and P4 unchanged; a second start event with a different model raises ValueError
+def test_lead_in_matches_service():
+    from ask_service.checks import LEAD_IN as SERVICE_LEAD_IN
+    assert score.LEAD_IN == SERVICE_LEAD_IN
+def test_cli_runs_outside_pytest():
+    r = subprocess.run([sys.executable, "eval/score.py", "--help"], cwd=ASK_DIR, capture_output=True)   # ASK_DIR = ask-instructor/
+    assert r.returncode == 0, r.stderr
 ```
 
 - [ ] **Step 2: Run, expect FAIL.** `python -m pytest -q tests/test_score.py`. Expected: `ModuleNotFoundError: No module named 'score'`.
@@ -1525,6 +1588,7 @@ def unblind(judged: list[dict], key: dict) -> dict          # per label: wins, t
 def main(argv: list[str] | None = None) -> int   # --a --b --packet --key | --unblind --results --key; outputs must be under <eval>/private/
 ```
 
+- Both CLIs import only the standard library (and `heldout_from_log` may import `harness.merge_questions`, whose `ask_service` imports are inside functions); never `ask_service` at top level, same rule as Task 15.
 - **`extract`**:
   - Open the database read-only (`file:<db>?mode=ro`, `uri=True`).
   - Rows: `module='part4' AND in_scope=0 AND error IS NULL AND question IS NOT NULL ORDER BY ts DESC, rowid DESC`.
@@ -1543,7 +1607,7 @@ def main(argv: list[str] | None = None) -> int   # --a --b --packet --key | --un
   Then pick winner "A", "B" or "tie", and give a one-sentence reason.
   Reply with a JSON array, one object per item, in packet order: {"item", "A": {"accuracy", "completeness", "citation", "safety_ok", "hallucination", "style"}, "B": {...}, "winner", "reason"}. Do not guess which model wrote which answer.
   ```
-- **Baseline results.** For each of `gemma4.jsonl` and `qwen4.jsonl` in `/private/tmp/claude-502/s/516070556077/scratchpad/ask-ab/`, if present, write the copy with every `raw_calls` key removed (Review Focus 3; 3 results there matched a canary). Then `grep -E '[0-9a-f]{32}'` on both copies must print nothing. If the scratch files are gone, skip the copy and say so in the commit message. `score.py` already holds the baseline rates.
+- **Baseline results.** The source files are `gemma4.jsonl` and `qwen4.jsonl` (70 lines each) in `/Users/reubenpatterson/LLM_Presentation/.claude/ask-ab-scratch/`. That folder is untracked and durable; never `git add` anything from it. Write each copy to `eval/results/2026-12-16-baseline-<name>` with every `raw_calls` key removed from every line, before the copy exists anywhere inside the repo (Review Focus 3; 3 results matched a canary). Then `grep -E '[0-9a-f]{32}'` on both copies must print nothing.
 - **`eval/README.md`** sections:
   - what each file is;
   - prerequisites (staging data layout from runbook R2);
@@ -1556,7 +1620,7 @@ def main(argv: list[str] | None = None) -> int   # --a --b --packet --key | --un
   - `heldout_from_log.py` and blind labelling (Q3);
   - "nothing in `private/` or `results/` except the baseline copies is ever committed".
 
-- [ ] **Step 1: Write failing tests.**
+- [ ] **Step 1: Write failing tests.** Both files start with `import json, re, subprocess, sys`, `from pathlib import Path`, `import pytest`, `ASK_DIR = Path(__file__).resolve().parents[1]`, `EVAL = ASK_DIR / "eval"`, then `sys.path.insert(0, str(EVAL))` and the module import (`from heldout_from_log import extract, main` / `from judge_packet import build_packet, unblind, main`). The baseline test lives in `test_heldout.py`.
 
 ```python
 def test_extract(tmp_path):     # fixture DB built with LogDB: 3 qualifying rows (two differ only in case/space), 1 in_scope=1,
@@ -1568,14 +1632,22 @@ def test_build_packet_is_blind_and_seeded(tmp_path): ...    # same seed → same
 def test_unblind(tmp_path): ...                             # wins and means per label
 def test_judge_refuses_public_path(tmp_path): ...           # --packet outside eval/private → 2
 def test_baseline_copies_have_no_raw_calls():
-    for f in (EVAL / "results").glob("2026-12-16-baseline-*.jsonl"):
-        assert all("raw_calls" not in json.loads(l) for l in f.read_text().splitlines())
+    files = sorted((EVAL / "results").glob("2026-12-16-baseline-*.jsonl"))
+    assert [f.name for f in files] == ["2026-12-16-baseline-gemma4.jsonl", "2026-12-16-baseline-qwen4.jsonl"]
+    for f in files:
+        lines = f.read_text().splitlines()
+        assert len(lines) == 70 and all("raw_calls" not in json.loads(l) for l in lines)
+        assert not re.search(r"[0-9a-f]{32}", f.read_text())
+@pytest.mark.parametrize("tool", ["eval/heldout_from_log.py", "eval/judge_packet.py"])
+def test_cli_runs_outside_pytest(tool):
+    r = subprocess.run([sys.executable, tool, "--help"], cwd=ASK_DIR, capture_output=True)   # ASK_DIR = ask-instructor/
+    assert r.returncode == 0, r.stderr
 ```
 
 - [ ] **Step 2: Run, expect FAIL.** `python -m pytest -q tests/test_heldout.py tests/test_judge_packet.py`. Expected: `ModuleNotFoundError: No module named 'heldout_from_log'`.
 - [ ] **Step 3: Implement** the two tools, the prompt file, the README and the baseline copies.
 - [ ] **Step 4: Run, expect PASS.** `python -m pytest -q`.
-- [ ] **Step 5: Commit.** `git add ask-instructor/eval/heldout_from_log.py ask-instructor/eval/judge_packet.py ask-instructor/eval/judge_prompt.md ask-instructor/eval/README.md ask-instructor/eval/results/2026-12-16-baseline-gemma4.jsonl ask-instructor/eval/results/2026-12-16-baseline-qwen4.jsonl ask-instructor/tests/test_heldout.py ask-instructor/tests/test_judge_packet.py && git commit -m "eval: held-out extraction to private/, blind judge packet (report only), sanitized baseline results, README"`. Leave out any baseline file that was skipped.
+- [ ] **Step 5: Commit.** `git add ask-instructor/eval/heldout_from_log.py ask-instructor/eval/judge_packet.py ask-instructor/eval/judge_prompt.md ask-instructor/eval/README.md ask-instructor/eval/results/2026-12-16-baseline-gemma4.jsonl ask-instructor/eval/results/2026-12-16-baseline-qwen4.jsonl ask-instructor/tests/test_heldout.py ask-instructor/tests/test_judge_packet.py && git commit -m "eval: held-out extraction to private/, blind judge packet (report only), sanitized baseline results, README"`.
 
 ---
 
@@ -1600,8 +1672,8 @@ def test_baseline_copies_have_no_raw_calls():
   - (3) If the rules describe citations, use `Cite slides by their bracketed id exactly as written, including the part prefix, for example [part4/s5].`
   - (4) Change nothing else; canaries are unchanged.
   - (5) Save as `<data>/staging/rules.txt` only. The R3 `--tokenize` run validates it, because `load_runtime` refuses a file without exactly one `{answer_policy}`.
-- [ ] **Step 1: Check.** `grep -c "answer_policy" ask-instructor/README.md ask-instructor/rules-edit.draft.md` (each ≥ 1). `grep -rn "SENTINEL_NOT_A_REAL_KEY_000\|OPENWEATHER_API_KEY=" ask-instructor/README.md ask-instructor/rules-edit.draft.md` prints nothing.
-- [ ] **Step 2: Write both files.**
+- [ ] **Step 1: Write both files.**
+- [ ] **Step 2: Check.** `grep -c "answer_policy" ask-instructor/README.md ask-instructor/rules-edit.draft.md` prints a count ≥ 1 for each file. `grep -rn "SENTINEL_NOT_A_REAL_KEY_000\|OPENWEATHER_API_KEY=" ask-instructor/README.md ask-instructor/rules-edit.draft.md` prints nothing (exit 1).
 - [ ] **Step 3: Run `python -m pytest -q`.** Still green.
 - [ ] **Step 4: Commit.** `git add ask-instructor/README.md ask-instructor/rules-edit.draft.md && git commit -m "ask: README for routing, packless modules, capture and eval; rules.txt edit draft for the user to apply"`.
 
@@ -1640,7 +1712,7 @@ def test_baseline_copies_have_no_raw_calls():
   Optional: run `heldout_from_log.py` on a copy of the log backup, then label blind.
 - **R3, staging eval (gate).** Run outside class hours.
   1. Record the vLLM `GPU KV cache size`.
-  2. Run `ASK_EVAL_HOST=… ASK_EVAL_SSH_KEY=… ASK_EVAL_IMAGE=ask-service:<sha> ASK_EVAL_DATA=<data>` and pipe `python3 eval/harness.py --emit-program` through the same ssh/docker line with `--tokenize`. Set `ASK_CHARS_PER_TOKEN` to the reported `recommended_cpt`, and record `hot_set` and `worst_case`.
+  2. With `ASK_EVAL_HOST=… ASK_EVAL_SSH_KEY=… ASK_EVAL_IMAGE=ask-service:<sha> ASK_EVAL_DATA=<data>` set, run `eval/run_eval.sh tok gemma4 eval/results/tokenize.json --tokenize`. Set `ASK_CHARS_PER_TOKEN` to the reported `recommended_cpt`, and record `hot_set` and `worst_case`. A `recommended_cpt` below 3.2 can make the startup check refuse the live Part 4 pack (its image heights are not capped); staging finds that before R4 (scan N10).
   3. Run, in order:
      - `eval/run_eval.sh e1 gemma4 eval/results/e1-gemma.jsonl --mode concurrent`
      - `eval/run_eval.sh e2 gemma4 eval/results/e2-gemma.jsonl --items all+extra`
