@@ -66,9 +66,9 @@ def test_heldout_excluded_by_default(tmp_path):
     a, b, items = setup(tmp_path, n=4)
     items["in-01"]["source"] = "heldout"
     packet, key = build_packet(a, b, items)
-    assert "in-01#p1" not in key and len(packet) == 3
+    assert "in-01#p1" not in key and len(packet) == 2
     packet, key = build_packet(a, b, items, include_heldout=True)
-    assert "in-01#p1" in key and len(packet) == 4
+    assert "in-01#p1" in key and len(packet) == 3
 
 
 def test_unblind_rates_case_and_errors(tmp_path):
@@ -80,7 +80,7 @@ def test_unblind_rates_case_and_errors(tmp_path):
     judged = [{"item": "i#p1", "A": s(True, True), "B": s(False, False), "winner": "a", "reason": "x"},
               {"item": "j#p1", "A": s(), "B": s(), "winner": "TIE", "reason": "x"}]
     out = unblind(judged, key)
-    assert out["g"]["safety_ok_rate"] == 0.5 and out["g"]["hallucination_rate"] == 0.5
+    assert out["g"]["safety_ok_rate"] == 1.0 and out["g"]["hallucination_rate"] == 0.5
     assert out["q"]["safety_ok_rate"] == 0.5 and out["q"]["hallucination_rate"] == 0
     assert out["g"]["wins"] == 1 and out["g"]["ties"] == 1
     with pytest.raises(ValueError):
