@@ -1,4 +1,5 @@
 import sqlite3
+import threading
 from contextlib import closing
 
 import pytest
@@ -65,6 +66,7 @@ def test_new_columns_roundtrip(tmp_path):
 
 def _old_file(p):
     with closing(sqlite3.connect(p)) as c:
+        c.execute("PRAGMA journal_mode=WAL")  # the old image ran in WAL mode
         c.execute("CREATE TABLE questions (id TEXT PRIMARY KEY, %s)" % ", ".join(f"{n} TEXT" for n in OLD[1:]))
         c.execute("INSERT INTO questions (id, invite_name, module) VALUES ('x', 'Ana', 'part4')"); c.commit()
 
@@ -84,3 +86,23 @@ def test_old_reader_on_migrated_file(tmp_path):
     with closing(sqlite3.connect(p)) as c:
         c.execute("INSERT INTO questions (%s) VALUES (%s)" % (", ".join(OLD), ", ".join("?" for _ in OLD)), ["y"] + [None] * 20)
         assert len(c.execute("SELECT %s FROM questions" % ", ".join(OLD)).fetchall()) == 2
+
+
+def test_concurrent_migration_of_old_file(tmp_path):
+    for attempt in range(20):
+        p = tmp_path / f"l{attempt}.db"; _old_file(p)
+        barrier, errors = threading.Barrier(6), []
+
+        def open_db():
+            try:
+                barrier.wait()
+                LogDB(p)
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=open_db) for _ in range(6)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        assert errors == []
+        with closing(sqlite3.connect(p)) as c:
+            assert [r[1] for r in c.execute("PRAGMA table_info(questions)")] == list(COLUMNS)

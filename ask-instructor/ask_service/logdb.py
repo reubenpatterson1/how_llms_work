@@ -29,6 +29,7 @@ class LogDB:
         with self._lock, closing(self._connect()) as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("CREATE TABLE IF NOT EXISTS questions (%s)" % ", ".join(_column_sql(c) for c in COLUMNS))
+            conn.execute("BEGIN IMMEDIATE")  # serialize migrators across processes
             existing = {r[1] for r in conn.execute("PRAGMA table_info(questions)")}
             for name in COLUMNS:
                 if name not in existing:
