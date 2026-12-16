@@ -1,7 +1,7 @@
 import pytest
 import requests
 
-from ask_service.gemma import GemmaClient, GemmaError
+from ask_service.gemma import GemmaClient, GemmaError, GemmaTimeout
 
 
 class Resp:
@@ -78,3 +78,21 @@ def test_ready_cached():
     s.get_reply = RuntimeError("down")
     now[0] += 5.1
     assert c.ready() is False
+
+
+def test_non_200_carries_status():
+    with pytest.raises(GemmaError) as e:
+        GemmaClient("http://g/v1", "m", session=FakeSession(post_reply=Resp(400, {}))).chat({})
+    assert e.value.status == 400 and not isinstance(e.value, GemmaTimeout)
+
+
+def test_timeout_is_gemma_timeout():
+    with pytest.raises(GemmaTimeout) as e:
+        GemmaClient("http://g/v1", "m", session=FakeSession(post_reply=requests.Timeout("slow"))).chat({})
+    assert e.value.status is None
+
+
+def test_connection_error_is_plain_gemma_error():
+    with pytest.raises(GemmaError) as e:
+        GemmaClient("http://g/v1", "m", session=FakeSession(post_reply=requests.ConnectionError("down"))).chat({})
+    assert not isinstance(e.value, GemmaTimeout) and e.value.status is None

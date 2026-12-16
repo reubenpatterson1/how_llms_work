@@ -14,9 +14,25 @@ class Settings:
     widget_version: str
     second_image: bool
     stt: str
+    router: bool = True
+    router_timeout: float = 3.0
+    general: bool = True
+    context_tokens: int = 32768
+    chars_per_token: float = 3.2
+    image_tokens: int = 1600
+
+
+def _flag(env: Mapping[str, str], name: str) -> bool:
+    value = env.get(name, "1")
+    if value not in ("0", "1"):
+        raise ValueError(f"{name} must be 0 or 1, got {value!r}")
+    return value == "1"
 
 
 def from_env(env: Mapping[str, str] = os.environ) -> Settings:
+    router_timeout = float(env.get("ASK_ROUTER_TIMEOUT", "3.0"))
+    if router_timeout <= 0:
+        raise ValueError("ASK_ROUTER_TIMEOUT must be > 0")
     return Settings(
         data_dir=Path(env.get("ASK_DATA_DIR", "/data")),
         gemma_url=env.get("ASK_GEMMA_URL", "http://127.0.0.1:8000/v1"),
@@ -24,4 +40,10 @@ def from_env(env: Mapping[str, str] = os.environ) -> Settings:
         widget_version=env.get("ASK_WIDGET_VERSION", "1"),
         second_image=env.get("ASK_SECOND_IMAGE", "1") != "0",
         stt=env.get("ASK_STT", "whisper"),
+        router=_flag(env, "ASK_ROUTER"),
+        router_timeout=router_timeout,
+        general=_flag(env, "ASK_GENERAL"),
+        context_tokens=int(env.get("ASK_CONTEXT_TOKENS", "32768")),
+        chars_per_token=float(env.get("ASK_CHARS_PER_TOKEN", "3.2")),
+        image_tokens=int(env.get("ASK_IMAGE_TOKENS", "1600")),
     )

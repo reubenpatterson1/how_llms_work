@@ -1,4 +1,8 @@
-from ask_service.config import from_env
+from pathlib import Path
+
+import pytest
+
+from ask_service.config import Settings, from_env
 
 
 def test_defaults():
@@ -10,3 +14,24 @@ def test_defaults():
 def test_overrides():
     s = from_env({"ASK_SECOND_IMAGE": "0", "ASK_WIDGET_VERSION": "7", "ASK_STT": "off"})
     assert (s.second_image, s.widget_version, s.stt) == (False, "7", "off")
+
+
+def test_new_defaults():
+    s = from_env({})
+    assert (s.router, s.router_timeout, s.general, s.context_tokens, s.chars_per_token, s.image_tokens) == (True, 3.0, True, 32768, 3.2, 1600)
+    d = Settings(data_dir=Path("/d"), gemma_url="u", gemma_model="m", widget_version="1", second_image=True, stt="off")
+    assert (d.router, d.router_timeout, d.general, d.context_tokens, d.chars_per_token, d.image_tokens) == (True, 3.0, True, 32768, 3.2, 1600)
+
+
+def test_new_overrides():
+    s = from_env({"ASK_ROUTER": "0", "ASK_ROUTER_TIMEOUT": "2.5", "ASK_GENERAL": "0", "ASK_CONTEXT_TOKENS": "24576",
+                  "ASK_CHARS_PER_TOKEN": "2.9", "ASK_IMAGE_TOKENS": "1200"})
+    assert (s.router, s.router_timeout, s.general, s.context_tokens, s.chars_per_token, s.image_tokens) == (False, 2.5, False, 24576, 2.9, 1200)
+
+
+@pytest.mark.parametrize("env", [{"ASK_ROUTER": "yes"}, {"ASK_GENERAL": "2"}, {"ASK_ROUTER_TIMEOUT": "0"},
+                                 {"ASK_ROUTER_TIMEOUT": "-1"}, {"ASK_ROUTER_TIMEOUT": "x"}, {"ASK_CONTEXT_TOKENS": "32k"},
+                                 {"ASK_CHARS_PER_TOKEN": "abc"}, {"ASK_IMAGE_TOKENS": "1.5"}])
+def test_bad_values_raise(env):
+    with pytest.raises(ValueError):
+        from_env(env)
