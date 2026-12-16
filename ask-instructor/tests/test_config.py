@@ -30,7 +30,7 @@ def test_new_overrides():
 
 
 @pytest.mark.parametrize("env", [{"ASK_ROUTER": "yes"}, {"ASK_GENERAL": "2"}, {"ASK_ROUTER_TIMEOUT": "0"},
-                                 {"ASK_ROUTER_TIMEOUT": "-1"}, {"ASK_ROUTER_TIMEOUT": "x"}, {"ASK_CONTEXT_TOKENS": "32k"},
+                                 {"ASK_ROUTER_TIMEOUT": "-1"}, {"ASK_ROUTER_TIMEOUT": "nan"}, {"ASK_ROUTER_TIMEOUT": "inf"}, {"ASK_ROUTER_TIMEOUT": "x"}, {"ASK_CONTEXT_TOKENS": "32k"},
                                  {"ASK_CHARS_PER_TOKEN": "abc"}, {"ASK_IMAGE_TOKENS": "1.5"}])
 def test_bad_values_raise(env):
     with pytest.raises(ValueError):

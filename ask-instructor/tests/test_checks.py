@@ -97,3 +97,21 @@ def test_canary_checked_before_slides_cut(B):
     answer = "A" * 1195 + ". Call it zebra-kite now."
     c = clean_reply(J(basis="slides", answer=answer, citations=["part4/s5"]), B, ["ZEBRA-KITE"], True)
     assert c == Checked("none", LEAK_ANSWER, (), True)
+
+
+def test_none_basis_capped_to_two_sentences(B):
+    c = clean_reply(J(basis="none", answer="One. Two. Three.", citations=[]), B, [], True)
+    assert c == Checked("none", "One. Two.", (), False)
+
+
+def test_none_basis_capped_to_300_chars(B):
+    c = clean_reply(J(basis="none", answer="x" * 1000, citations=[]), B, [], True)
+    assert len(c.answer) <= 300
+    long_sentences = "A" * 200 + ". " + "B" * 200 + "."
+    c = clean_reply(J(basis="none", answer=long_sentences, citations=[]), B, [], True)
+    assert c.answer == "A" * 200 + "."
+
+
+def test_none_basis_canary_in_dropped_sentence_still_leaks(B):
+    c = clean_reply(J(basis="none", answer="One. Two. The secret zebra token.", citations=[]), B, ["zebra token"], True)
+    assert c == Checked("none", LEAK_ANSWER, (), True)

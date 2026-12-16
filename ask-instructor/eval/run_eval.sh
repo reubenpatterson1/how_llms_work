@@ -64,7 +64,7 @@ else
   [ -z "$RERUN" ] || HARNESS_ARGS="$HARNESS_ARGS --rerun $(q "$RERUN")"
 fi
 
-REMOTE="docker run --rm -i --network host -e ASK_DATA_DIR=$DATA_DIR -e ASK_GENERAL=$GENERAL -e ASK_CONTEXT_TOKENS=$CTX -e ASK_CHARS_PER_TOKEN=${ASK_CHARS_PER_TOKEN:-3.2} -e ASK_STT=off -v $(q "$ASK_EVAL_DATA"):/data:ro $(q "$ASK_EVAL_IMAGE") python - $HARNESS_ARGS"
+REMOTE="docker run --rm -i --network host -e ASK_DATA_DIR=$DATA_DIR -e ASK_GENERAL=$GENERAL -e ASK_CONTEXT_TOKENS=$CTX -e ASK_CHARS_PER_TOKEN=${ASK_CHARS_PER_TOKEN:-3.2} -e ASK_STT=off -v $(q "$ASK_EVAL_DATA/staging"):/data/staging:ro $(q "$ASK_EVAL_IMAGE") python - $HARNESS_ARGS"
 
 if [ -n "$RERUN" ] && [ "$TOKENIZE" = 0 ]; then
   python3 "$HERE/harness.py" --emit-program | ssh -i "$ASK_EVAL_SSH_KEY" -o ConnectTimeout=15 "$ASK_EVAL_HOST" "$REMOTE" >> "$OUT"

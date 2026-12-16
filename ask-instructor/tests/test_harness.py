@@ -313,10 +313,11 @@ def test_run_eval_sh_with_fake_ssh(tmp_path):
     argv = (tmp_path / "argv").read_text().splitlines()
     remote = argv[-1]
     assert argv[:5] == ["-i", "/k/key", "-o", "ConnectTimeout=15", "u@staging"]
-    for frag in ("-v DATA:/data:ro", "--network host", "-e ASK_DATA_DIR=/data/staging", "-e ASK_STT=off", "img:1 python -",
+    for frag in ("-v DATA/staging:/data/staging:ro", "--network host", "-e ASK_DATA_DIR=/data/staging", "-e ASK_STT=off", "img:1 python -",
                  "-e ASK_GENERAL=0", "-e ASK_CONTEXT_TOKENS=20000", "-e ASK_CHARS_PER_TOKEN=3.2", "--mode concurrent",
                  "--passes 1", "--label lbl", "--model gemma4"):
         assert frag in remote, frag
+    assert "-v DATA:/data:ro" not in remote and ":/data:ro" not in remote
     assert (tmp_path / "stdin").read_text().startswith("import json")
     assert out.read_text() == '{"event": "start"}\n'
     # refuses an existing out file; --rerun appends

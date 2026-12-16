@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,7 +32,7 @@ def _flag(env: Mapping[str, str], name: str) -> bool:
 
 def from_env(env: Mapping[str, str] = os.environ) -> Settings:
     router_timeout = float(env.get("ASK_ROUTER_TIMEOUT", "3.0"))
-    if router_timeout <= 0:
+    if not (math.isfinite(router_timeout) and router_timeout > 0):
         raise ValueError("ASK_ROUTER_TIMEOUT must be > 0")
     return Settings(
         data_dir=Path(env.get("ASK_DATA_DIR", "/data")),

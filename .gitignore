@@ -25,3 +25,6 @@ ask-instructor/build/
 ask-instructor/eval/private/
 ask-instructor/eval/results/*
 !ask-instructor/eval/results/2026-12-16-baseline-*.jsonl
+.claude/ask-all-parts-work/
+.claude/snapshots/
+ask-instructor/.claude/

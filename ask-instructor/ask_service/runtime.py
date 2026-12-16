@@ -101,7 +101,7 @@ def load_packless(path: Path, packs: Mapping[str, Pack]) -> dict[str, Packless]:
 def build_runtime(settings: Settings, rules_raw: str, canaries, packs: Mapping[str, Pack],
                   packless: Mapping[str, Packless]) -> Runtime:
     for name in ("chars_per_token", "context_tokens", "image_tokens"):
-        if getattr(settings, name) <= 0:
+        if not (math.isfinite(getattr(settings, name)) and getattr(settings, name) > 0):
             raise RuntimeError(f"{name} must be > 0, got {getattr(settings, name)!r}")
     rules = rules_text(rules_raw, settings.general)
     index = build_index(packs) if packs else ""

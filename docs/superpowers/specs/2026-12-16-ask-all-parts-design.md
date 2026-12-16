@@ -555,7 +555,7 @@ Set `ASK_GENERAL=0` and restart the container (about 30 s; same image). This swi
    - Split into sentences with `(?<=[.!?])\s+` and keep the first 3. If longer than 600 characters, cut at the last `.!?` within 600, or hard-cut.
    - If nothing is left, return `None` (retry).
    - The answer is `"The slides don't cover that, but in general: " + text`. Citations are `()`.
-5. **`none`**: citations are `()`; cut the answer to 1200 characters.
+5. **`none`**: citations are `()`; after the canary check, keep the first 2 sentences and cut to 300 characters at the last `.!?` within 300, or hard-cut.
 
 `parse_pick` resolves through `resolve_citation` over the planned blocks. It rejects the learner's slide (compared by module **and** id) and clamps the stage.
 

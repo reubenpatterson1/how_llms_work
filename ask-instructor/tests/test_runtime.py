@@ -91,3 +91,10 @@ def test_load_runtime(tmp_path, built_pack, built_pack3, settings, caplog):
     assert rt.canaries == ("A", "B") and set(rt.packless) == {"part5"}
     msg = " ".join(r.getMessage() for r in caplog.records)
     assert "loaded 2 packs" in msg and "1 packless" in msg
+
+
+@pytest.mark.parametrize("field", ["chars_per_token", "context_tokens", "image_tokens"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_build_runtime_rejects_non_finite_settings(settings, P, field, value):
+    with pytest.raises(RuntimeError, match=field):
+        build_runtime(replace(settings, **{field: value}), RULES, (), {"part4": P}, {})

@@ -65,7 +65,7 @@ Every route except `/healthz` needs the shared key in the `X-Ask-Key` header and
    "citations": [{"slide_id": "anatomy", "number": 10, "title": "Anatomy of the Window", "module": "part3", "label": "Part 3"}]}
   ```
 
-  `basis` is `slides`, `general` or `none`. `slide_id` in a citation is the bare slide id; `module` and `label` say which part it belongs to. A slide in the module's no-ask list returns `not_here` (403).
+  `basis` is `slides`, `general` or `none`. A `none` answer is cut to its first 2 sentences and at most 300 characters. `slide_id` in a citation is the bare slide id; `module` and `label` say which part it belongs to. A slide in the module's no-ask list returns `not_here` (403).
 - `POST /feedback` - key, invite and header; JSON `{"id": ..., "rating": "up" | "down"}` for one of the invite's own answers; returns 204.
 - `GET /log` - key and an invite with the `owner` role; returns the 200 most recent rows, optionally filtered by `name` and `module`.
 
@@ -135,3 +135,7 @@ docker run -d --name ask-service --gpus all --network host -v <data>:/data --res
 A single gunicorn worker is required because limits and short-lived state are kept in memory.
 
 PyAV is pinned below 18 in `requirements-gpu.txt` because faster-whisper 1.x passes `metadata_errors` to `av.open`, which newer PyAV rejects; the image build checks this.
+
+## Rollback
+
+Roll back the image, `rules.txt` and `part4.orig` together, and move `packless.json` aside. The old image with the new rules sends `{answer_policy}` literally in the prompt. The new image with the old rules refuses to start. To stop general answers only, restart with `ASK_GENERAL=0` (spec section 16.3).

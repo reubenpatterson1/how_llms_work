@@ -11,6 +11,8 @@ MAX_CITATIONS = 3
 LEAD_IN = "The slides don't cover that, but in general: "
 LEAK_ANSWER = "I can only help with questions about the course slides."
 MAX_GENERAL_SENTENCES = 3
+MAX_NONE_SENTENCES = 2
+MAX_NONE_CHARS = 300
 MAX_GENERAL_CHARS = 600
 BASES = ("slides", "general", "none")
 
@@ -129,4 +131,11 @@ def clean_reply(content: str, blocks: Sequence[PartBlock], canaries: Sequence[st
                 if key not in kept:
                     kept.append(key)
         kept = kept[:MAX_CITATIONS]
+    if basis == "none":
+        answer = " ".join(re.split(r"(?<=[.!?])\s+", answer)[:MAX_NONE_SENTENCES])
+        if len(answer) > MAX_NONE_CHARS:
+            head = answer[:MAX_NONE_CHARS]
+            end = max(head.rfind("."), head.rfind("!"), head.rfind("?"))
+            answer = head[:end + 1] if end >= 0 else head
+        return Checked("none", answer, (), False)
     return Checked(basis, _cut(answer), tuple(kept), False)
