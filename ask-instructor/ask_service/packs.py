@@ -39,7 +39,6 @@ class Pack:
     commit: str
     slides: tuple[Slide, ...]
     terms: tuple[str, ...]
-    sources_text: str
     title: str = ""
     aliases: tuple[str, ...] = ()
 
@@ -60,11 +59,33 @@ class Pack:
     def no_ask(self) -> list[str]:
         return [s.id for s in self.slides if not s.ask]
 
+    def sources(self, include_no_ask: bool) -> str:
+        return render_sources([s for s in self.slides if include_no_ask or s.ask], self.module)
 
-def render_sources(slides: Sequence[Slide]) -> str:
+
+@dataclass(frozen=True)
+class PartBlock:
+    pack: Pack
+    include_no_ask: bool
+
+    @property
+    def module(self) -> str:
+        return self.pack.module
+
+    def slide(self, slide_id: str) -> Slide | None:
+        slide = self.pack.slide(slide_id)
+        if slide is None or (not slide.ask and not self.include_no_ask):
+            return None
+        return slide
+
+    def text(self) -> str:
+        return f"=== {self.pack.heading} ({self.pack.module}) ===\n\n" + self.pack.sources(self.include_no_ask)
+
+
+def render_sources(slides: Sequence[Slide], module: str) -> str:
     blocks = []
     for s in slides:
-        lines = [f"[{s.id}] Slide {s.number}: {s.title}"]
+        lines = [f"[{module}/{s.id}] Slide {s.number}: {s.title}"]
         if len(s.stages) == 1:
             lines.append(s.stages[0].text)
         else:
@@ -128,8 +149,7 @@ def load_pack(folder: Path) -> Pack:
                 if line.strip() and not line.strip().startswith("#"))
         slides = tuple(slides)
         return Pack(module=module, label=label, commit=commit, slides=slides,
-                    terms=terms, sources_text=render_sources(slides),
-                    title=title, aliases=tuple(aliases))
+                    terms=terms, title=title, aliases=tuple(aliases))
     except PackError:
         raise
     except (OSError, ValueError) as e:
