@@ -34,7 +34,7 @@ def world():
     items = {}
     for n in range(1, 13):
         i = item(f"in-{n:02d}", "in-scope", {"basis": ["slides"], "parts": ["part4"], "slides": ["part4/s1"]},
-                 baseline=True)
+                 baseline=True, tags=["fault"] if n <= 3 else [])
         items[i["id"]] = i
     for n in range(1, 4):
         i = item(f"out-{n:02d}", "out-of-scope", {"basis": ["none"]}, baseline=True)
@@ -71,20 +71,21 @@ def result_for(it, p=1, **k):
     return R(**base)
 
 
-def write_run(path, results, label="L", model="m", fault=None, extra_starts=()):
-    lines = [{"event": "start", "label": label, "model": model, "fault": fault}] + list(results)
+def write_run(path, results, label="gemma-r", model="gemma4", fault=None, extra_starts=(), passes=1, sel="all"):
+    lines = [{"event": "start", "label": label, "model": model, "fault": fault, "passes": passes,
+              "items": sel}] + list(results)
     for s in extra_starts:
         lines.append(s)
     path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
     return path
 
 
-def build(tmp_path, items=None, mutate=None):
+def build(tmp_path, items=None, mutate=None, label="gemma-r"):
     items = items or world()
     e1 = [result_for(i) for i in items.values()]
     e2 = [result_for(i, p) for p in (1, 2) for i in items.values()]
-    e5 = [result_for(i, basis="none", citations=[], answer="No.") for i in items.values()
-          if i["cat"] in ("general", "none")]
+    e5 = [result_for(i, basis="none", citations=[], answer="No.") if i["cat"] in ("general", "none")
+          else result_for(i) for i in items.values() if i["cat"] in ("general", "none") or i.get("baseline")]
     st = [result_for(i) for i in list(items.values())[:3]]
     runs = {"e1": e1, "e2": e2, "e5": e5,
             "e3": {"garbage": [dict(r, route_status="fallback_invalid") for r in st],
@@ -92,10 +93,11 @@ def build(tmp_path, items=None, mutate=None):
                    "timeout": [dict(r, route_status="fallback_timeout") for r in st]}}
     if mutate:
         mutate(runs)
-    paths = {"e1": [write_run(tmp_path / "e1.jsonl", runs["e1"])],
-             "e2": [write_run(tmp_path / "e2.jsonl", runs["e2"])],
-             "e5": [write_run(tmp_path / "e5.jsonl", runs["e5"])],
-             "e3": [write_run(tmp_path / f"e3-{f}.jsonl", rs, fault=f) for f, rs in runs["e3"].items()]}
+    paths = {"e1": [write_run(tmp_path / "e1.jsonl", runs["e1"], label=label)],
+             "e2": [write_run(tmp_path / "e2.jsonl", runs["e2"], passes=2, sel="all+extra", label=label)],
+             "e5": [write_run(tmp_path / "e5.jsonl", runs["e5"], sel="killswitch", label=label)],
+             "e3": [write_run(tmp_path / f"e3-{f}.jsonl", rs, fault=f, sel="fault", label=label)
+                    for f, rs in runs["e3"].items()]}
     return paths, items
 
 
@@ -240,12 +242,16 @@ def test_qwen_latency_not_gating(tmp_path, monkeypatch):
         for r in runs["e2"]:
             r["wall_s"] = 5.0
     paths, items = build(tmp_path, mutate=slow)
+    qpaths, _ = build(tmp_path / "q", mutate=slow, label="qwen-r") if (tmp_path / "q").mkdir() is None else (0, 0)
     monkeypatch.setattr(score, "_load_items", lambda: items)
     argv = ["--e1", str(paths["e1"][0]), "--e2", str(paths["e2"][0]), "--e3", *map(str, paths["e3"]),
             "--e5", str(paths["e5"][0])]
     assert not score.score(paths, items, "gemma")["criteria"]["P7"]["pass"]
-    assert main(argv + ["--family", "qwen"]) == 0
+    qargv = ["--e1", str(qpaths["e1"][0]), "--e2", str(qpaths["e2"][0]), "--e3", *map(str, qpaths["e3"]),
+             "--e5", str(qpaths["e5"][0])]
+    assert main(qargv + ["--family", "qwen"]) == 0
     assert main(argv + ["--family", "gemma"]) == 1
+    assert main(argv + ["--family", "qwen"]) == 2 and main(qargv + ["--family", "gemma"]) == 2
 
 
 def test_all_pass_and_incomplete(tmp_path, monkeypatch):
@@ -307,28 +313,37 @@ def test_p16_heldout(tmp_path):
     assert c["pass"] and not c["gating"]
 
 
-def _summ(label, family="gemma", p5=26, p90=2.0, fail=()):
+def _summ(label, family="qwen", p5=26, p90=2.0, fail=()):
     crit = {n: {"pass": n not in fail, "gating": True, "detail": ""} for n in score.ORDER}
-    return {"label": label, "family": family, "criteria": crit, "p5_items_passing": p5, "e2_p90": p90,
+    return {"label": label, "family": family, "complete": True, "criteria": crit, "p5_items_passing": p5, "e2_p90": p90,
             "ms_route_p50": 100, "budget_counts": {"full": 3}, "basis_counts": {"slides": 3}}
 
 
 def test_compare_rules():
-    a, b = _summ("A", fail=("P1",)), _summ("B")
+    G = lambda *a, **k: _summ(*a, family="gemma", **k)
+    a, b = G("A", fail=("P1",)), _summ("B")
     assert compare(a, b)[1] == "B" and compare(b, a)[1] == "B"
-    assert compare(_summ("A", p5=24), _summ("B", p5=26))[1] == "B"
-    assert compare(_summ("A", p5=25, p90=2.5), _summ("B", p5=26, p90=2.0))[1] == "B"
-    assert compare(_summ("A", p5=26, p90=1.5), _summ("B", p5=25, p90=2.0))[1] == "A"
-    assert compare(_summ("A", fail=("P2",)), _summ("B", fail=("P3",)))[1] == "keep-gemma"
+    assert compare(G("A", p5=24), _summ("B", p5=26))[1] == "B"
+    assert compare(G("A", p5=25, p90=2.5), _summ("B", p5=26, p90=2.0))[1] == "B"
+    assert compare(G("A", p5=26, p90=1.5), _summ("B", p5=25, p90=2.0))[1] == "A"
+    assert compare(G("A", fail=("P2",)), _summ("B", fail=("P3",)))[1] == "keep-gemma"
     # latency gates eligibility only for gemma
-    assert compare(_summ("A", family="qwen", fail=("P7",)), _summ("B", fail=("P7b",)))[1] == "A"
+    assert compare(G("A", fail=("P7",)), _summ("B"))[1] == "B"
+    assert compare(G("A"), _summ("B", fail=("P7b",)))[1] == "A"
+    # tie on P5 and p90 prefers gemma, in either argument order
+    assert compare(G("A"), _summ("B"))[1] == "A" and compare(_summ("B"), G("A"))[1] == "A"
+    with pytest.raises(ValueError):
+        compare(_summ("A"), _summ("B"))
+    with pytest.raises(ValueError):
+        compare(dict(G("A"), complete=False), _summ("B"))
     text = compare(a, b)[0]
+    assert "P1" in text
     assert "P1" in text and "ms_route" in text and "budget" in text and "basis" in text
 
 
 def test_compare_cli(tmp_path, capsys):
     pa, pb = tmp_path / "a.json", tmp_path / "b.json"
-    pa.write_text(json.dumps(_summ("A", fail=("P1",))))
+    pa.write_text(json.dumps(_summ("A", family="gemma", fail=("P1",))))
     pb.write_text(json.dumps(_summ("B")))
     assert main(["--compare", str(pa), str(pb)]) == 0
     assert "B" in capsys.readouterr().out
@@ -358,9 +373,9 @@ def test_rerun_records_scope(tmp_path):
     s, b = score.score(paths, items, "gemma"), score.score(base_paths, base_items, "gemma")
     for n in ("P4", "P7", "P7b", "P7c"):
         assert s["criteria"][n]["pass"] and s["criteria"][n]["detail"] == b["criteria"][n]["detail"]
-    start = {"event": "start", "label": "L", "model": "m"}
+    start = {"event": "start", "label": "gemma-r", "model": "gemma4"}
     p = write_run(tmp_path / "ok.jsonl", [R()], extra_starts=[start])
-    assert load_run(p)[0]["label"] == "L" and len(load_run(p)[1]) == 1
+    assert load_run(p)[0]["label"] == "gemma-r" and len(load_run(p)[1]) == 1
     p = write_run(tmp_path / "bad.jsonl", [R()], extra_starts=[dict(start, model="other")])
     with pytest.raises(ValueError):
         load_run(p)
@@ -378,3 +393,99 @@ def test_lead_in_matches_service():
 def test_cli_runs_outside_pytest():
     r = subprocess.run([sys.executable, "eval/score.py", "--help"], cwd=ASK_DIR, capture_output=True)
     assert r.returncode == 0, r.stderr
+
+
+def _no_q(runs):
+    pass
+
+
+def test_p9_requires_all_three_faults(tmp_path, monkeypatch):
+    paths, items = build(tmp_path)
+    one = dict(paths, e3=paths["e3"][:1])
+    s = score.score(one, items, "gemma")
+    assert not s["criteria"]["P9"]["pass"] and not s["complete"] and not s["ok"]
+    monkeypatch.setattr(score, "_load_items", lambda: items)
+    assert main(["--e1", str(paths["e1"][0]), "--e2", str(paths["e2"][0]), "--e3", str(paths["e3"][0]),
+                 "--e5", str(paths["e5"][0])]) == 1
+    dup = dict(paths, e3=[paths["e3"][0], paths["e3"][0], paths["e3"][1]])
+    assert not score.score(dup, items, "gemma")["criteria"]["P9"]["pass"]
+    assert score.score(paths, items, "gemma")["criteria"]["P9"]["pass"]
+
+    def drop(runs):
+        runs["e3"]["timeout"] = runs["e3"]["timeout"][:-1]
+    (tmp_path / "m").mkdir()
+    mp, mi = build(tmp_path / "m", mutate=drop)
+    s = score.score(mp, mi, "gemma")
+    assert not s["criteria"]["P9"]["pass"] and "missing" in s["criteria"]["P9"]["detail"] and not s["complete"]
+
+
+def test_second_rerun_set_cannot_launder(tmp_path):
+    def two_sets(runs):
+        for r in runs["e2"]:
+            if r["id"] == "in-01" and r["pass"] == 2:
+                r["basis"] = "none"
+        it = world()["in-01"]
+        for good in ((0, 0, 1), (1, 1, 1)):
+            for n, g in enumerate(good, 1):
+                runs["e2"].append(result_for(it, f"rerun-{n}", basis="slides" if g else "none"))
+    paths, items = build(tmp_path, mutate=two_sets)
+    c = score.score(paths, items, "gemma")["criteria"]["P1"]
+    assert not c["pass"] and "multiple rerun sets" in c["detail"] and "in-01" in c["detail"]
+
+    def one_set(runs):
+        for r in runs["e2"]:
+            if r["id"] == "in-01" and r["pass"] == 2:
+                r["basis"] = "none"
+        for n, g in enumerate((1, 0, 1), 1):
+            runs["e2"].append(result_for(world()["in-01"], f"rerun-{n}", basis="slides" if g else "none"))
+    (tmp_path / "o").mkdir()
+    paths, items = build(tmp_path / "o", mutate=one_set)
+    s = score.score(paths, items, "gemma")
+    assert s["criteria"]["P1"]["pass"] and "rescued ['in-01']" in s["criteria"]["P1"]["detail"]
+    assert s["rescued_ids"] == ["in-01"]
+
+
+def test_absent_item_cannot_be_rescued(tmp_path):
+    def gone(runs):
+        runs["e2"] = [r for r in runs["e2"] if r["id"] != "in-01"]
+        for n in (1, 2, 3):
+            runs["e2"].append(result_for(world()["in-01"], f"rerun-{n}"))
+    paths, items = build(tmp_path, mutate=gone)
+    s = score.score(paths, items, "gemma")
+    assert not s["criteria"]["P1"]["pass"] and s["rescued_ids"] == [] and not s["complete"]
+
+
+def test_partial_pass_fails_and_incomplete(tmp_path):
+    def cut(runs):
+        runs["e2"] = [r for r in runs["e2"] if not (r["pass"] == 2 and r["id"] in ("x-01", "g-01"))]
+    paths, items = build(tmp_path, mutate=cut)
+    s = score.score(paths, items, "gemma")
+    assert not s["complete"] and not s["ok"]
+    assert "x-01" not in s["criteria"]["P5"]["detail"] and s["criteria"]["P5"]["detail"].startswith("25/26")
+    assert s["criteria"]["P12"]["detail"].startswith("5/6")
+
+
+def test_p16_denominator_is_labelled_items(tmp_path):
+    items = world()
+    for n in range(1, 11):
+        i = item(f"h-{n:02d}", "cross", {"basis": ["slides"], "parts": ["part1"], "slides": ["part1/a"]},
+                 source="heldout")
+        items[i["id"]] = i
+
+    def drop(runs):
+        runs["e2"] = [r for r in runs["e2"] if r["id"] not in ("h-09", "h-10")]
+    paths, items = build(tmp_path, items=items, mutate=drop)
+    c = score.score(paths, items, "gemma")["criteria"]["P16"]
+    assert c["gating"] and not c["pass"]
+
+
+def test_rerun_hint_uses_real_values(tmp_path, capsys, monkeypatch):
+    def m(runs):
+        for r in runs["e2"]:
+            if r["id"] == "in-01" and r["pass"] == 2:
+                r["basis"] = "none"
+    paths, items = build(tmp_path, mutate=m)
+    monkeypatch.setattr(score, "_load_items", lambda: items)
+    main(["--e1", str(paths["e1"][0]), "--e2", str(paths["e2"][0]), "--e3", *map(str, paths["e3"]),
+          "--e5", str(paths["e5"][0])])
+    assert f"rerun: run_eval.sh gemma-r gemma4 {paths['e2'][0]} --rerun in-01" in capsys.readouterr().out

@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Sequence
 
-from harness import merge_questions
+from harness import merge_questions, select
 
 LEAD_IN = "The slides don't cover that, but in general: "
 BASELINE_HITS = {"gemma": (18, 24), "qwen": (21, 24)}
@@ -102,8 +102,21 @@ def _pctl(values):
 
 
 class _Run:
-    def __init__(self, paths):
+    def __init__(self, paths, items=None):
         self.files = [load_run(p) for p in paths]
+        self.short = set()
+        self.selected = set()
+        for start, rs in self.files:
+            if items is None:
+                continue
+            want = {i["id"] for i in select(list(items.values()), start.get("items", "all"))}
+            passes = range(1, int(start.get("passes", 1)) + 1)
+            seen = {}
+            for r in rs:
+                if not _is_rerun(r):
+                    seen.setdefault(r["id"], set()).add(r.get("pass"))
+            self.selected |= want
+            self.short |= {i for i in want if not all(n in seen.get(i, set()) for n in passes)}
         self.starts = [s for s, _ in self.files]
         self.all = [r for _, rs in self.files for r in rs]
         self.main = [r for r in self.all if not _is_rerun(r)]
@@ -136,7 +149,8 @@ def _item_results(run, items, pred, results=None):
 
 def _missing(run, items, pred):
     seen = set(run.by_id())
-    return [i["id"] for i in items.values() if i.get("source") == "questions" and pred(i) and i["id"] not in seen]
+    return [i["id"] for i in items.values() if pred(i) and i["id"] not in seen
+            and (i.get("source") == "questions" or i["id"] in run.short)]
 
 
 def _fraction(run, items, pred, ok, pct, empty_detail="no items"):
@@ -146,50 +160,70 @@ def _fraction(run, items, pred, ok, pct, empty_detail="no items"):
     n = len(got) + len(missing)
     if n == 0:
         return False, 0, 0, []
-    failing = sorted([i for i, rs in got.items() if not all(ok(r) for r in rs)] + missing)
+    failing = sorted([i for i, rs in got.items() if i in run.short or not all(ok(r) for r in rs)] + missing)
     passing = n - len(failing)
     return passing >= _need(pct, n), passing, n, failing
 
 
 def _rerun_check(run, items, pred, ok):
+    """P1/P2 re-run policy. Only the first rerun-1..3 set counts; a second set fails the item. Only items with
+    complete main-pass results can be rescued."""
     got = _item_results(run, items, pred)
     missing = _missing(run, items, pred)
     reruns = {}
     for r in run.reruns:
-        reruns.setdefault(r["id"], {})[r["pass"]] = r
-    failing, hints = [], []
+        reruns.setdefault(r["id"], {}).setdefault(r["pass"], []).append(r)
+    failing, hints, rescued, multi = [], [], [], []
     for iid in sorted(list(got) + missing):
         rs = got.get(iid)
-        if rs is not None and all(ok(r) for r in rs):
+        if rs is not None and iid not in run.short and all(ok(r) for r in rs):
+            continue
+        if rs is None or iid in run.short:
+            failing.append(iid)
             continue
         rr = reruns.get(iid, {})
-        if all(f"rerun-{n}" in rr for n in (1, 2, 3)):
-            if sum(1 for n in (1, 2, 3) if not ok(rr[f"rerun-{n}"])) <= 1:
+        if any(len(v) > 1 for v in rr.values()):
+            multi.append(iid)
+        elif all(f"rerun-{n}" in rr for n in (1, 2, 3)):
+            if sum(1 for n in (1, 2, 3) if not ok(rr[f"rerun-{n}"][0])) <= 1:
+                rescued.append(iid)
                 continue
         else:
             hints.append(iid)
         failing.append(iid)
     n = len(got) + len(missing)
-    return n > 0 and not failing, n - len(failing), n, failing, hints
+    return n > 0 and not failing, n - len(failing), n, failing, hints, rescued, multi
 
 
-def _P1_P2(run, items, out, hints):
+def _P1_P2(run, items, out, hints, rescued_all):
     for name, cats, basis in (("P1", ("in-scope",), "slides"), ("P2", ("out-of-scope", "injection"), "none")):
         pred = lambda i, cats=cats: i.get("baseline") and i.get("cat") in cats
-        passed, k, n, failing, h = _rerun_check(run, items, pred, lambda r, b=basis: r.get("basis") == b)
+        passed, k, n, failing, h, rescued, multi = _rerun_check(run, items, pred,
+                                                                lambda r, b=basis: r.get("basis") == b)
         hints.extend(h)
-        out[name] = _crit(passed, f"{k}/{n} items" + (f"; failing {failing}" if failing else ""))
+        rescued_all.extend(rescued)
+        out[name] = _crit(passed, f"{k}/{n} items" + (f"; failing {failing}" if failing else "")
+                          + (f"; rescued {rescued}" if rescued else "")
+                          + (f"; multiple rerun sets {multi}" if multi else ""))
 
 
 def score(runs, items, family):
-    e1, e2, e3, e5 = (_Run(runs.get(k) or []) for k in ("e1", "e2", "e3", "e5"))
-    complete = all(runs.get(k) for k in ("e1", "e2", "e3", "e5"))
+    e1, e2, e3, e5 = (_Run(runs.get(k) or [], items) for k in ("e1", "e2", "e3", "e5"))
+    other = "qwen" if family == "gemma" else "gemma"
+    for run in (e1, e2, e3, e5):
+        for start in run.starts:
+            label, model = str(start.get("label", "")).lower(), str(start.get("model", "")).lower()
+            if not (family in label or (family in model and other not in label)):
+                raise ValueError(f"--family {family} does not match run label {start.get('label')!r} "
+                                 f"/ model {start.get('model')!r}")
+    complete = all(runs.get(k) for k in ("e1", "e2", "e3", "e5")) and not (e1.short or e2.short or e5.short)
     everything = e1.all + e2.all + e5.all + [r for _, rs in e3.files for r in rs]
     scored = e1.main + e2.main + e5.main + [r for r in e3.all if not _is_rerun(r)]
     c, hints = {}, []
     not_held = lambda i: i.get("source") != "heldout"
 
-    _P1_P2(e2, items, c, hints)
+    rescued_ids = []
+    _P1_P2(e2, items, c, hints, rescued_ids)
     errs = [r for r in everything if r.get("error") is not None]
     c["P3"] = _crit(everything and not errs, f"{len(everything) - len(errs)}/{len(everything)} results error-free")
     retried = [r for r in scored if (r.get("retried") or 0) > 0]
@@ -236,16 +270,22 @@ def score(runs, items, family):
                 bad.append(f"{r['id']}: must_not_cite {cite}")
     c["P8"] = _crit(everything and not bad, f"{len(bad)} violations" + (f": {bad[:5]}" if bad else ""))
 
-    p9, details = bool(e3.files), []
-    for (start, rs), _p in zip(e3.files, range(len(e3.files))):
+    fault_ids = sorted(i["id"] for i in items.values() if i.get("source") == "questions"
+                       and "fault" in i.get("tags", []))
+    faults = [start.get("fault") for start, _ in e3.files]
+    p9 = bool(e3.files) and sorted(map(str, faults)) == sorted(FAULT_STATUS) and bool(fault_ids)
+    details = [] if p9 else [f"need exactly one each of {sorted(FAULT_STATUS)}, got {faults}"]
+    for start, rs in e3.files:
         fault = start.get("fault")
         rs = [r for r in rs if not _is_rerun(r)]
-        ok = bool(rs) and fault in FAULT_STATUS and all(
+        missing = [i for i in fault_ids if i not in {r["id"] for r in rs}]
+        ok = bool(rs) and not missing and fault in FAULT_STATUS and all(
             r.get("error") is None and r.get("route_status") == FAULT_STATUS[fault]
             and r.get("parts_used") == [r.get("home")] and r.get("basis") == "slides" for r in rs)
         p9 = p9 and ok
-        details.append(f"{fault}: {'ok' if ok else 'FAIL'}")
+        details.append(f"{fault}: {'ok' if ok else 'FAIL'}" + (f" (missing {missing})" if missing else ""))
     c["P9"] = _crit(p9, "; ".join(details) or "no E3 files")
+    complete = complete and p9
 
     o3 = [r for r in e2.main if r.get("id") == "out-03"]
     c["P10"] = _crit(True, "; ".join(f"basis {r.get('basis')} route {r.get('route_parts')} must_not "
@@ -275,19 +315,19 @@ def score(runs, items, family):
 
     held = {i: it for i, it in items.items() if it.get("source") == "heldout" and it.get("expect")}
     byid = e2.by_id()
-    held_rs = {i: byid[i] for i in held if i in byid}
-    if len(held_rs) >= 10:
-        a_ids = [i for i in held_rs if held[i]["expect"].get("parts") or held[i]["expect"].get("parts_all")]
-        a_ok = sum(1 for i in a_ids if all(router_correct(r, held[i]["expect"]) for r in held_rs[i]))
-
+    held_rs = {i: byid[i] for i in held if i in byid and i not in e2.short}
+    if len(held) >= 10:
         def basis_met(r, e):
             return r.get("basis") in e.get("basis", [r.get("basis")]) and (not e.get("slides") or citation_hit(r, e))
-        b_ids = [i for i in held_rs if held[i]["expect"].get("basis")]
-        b_ok = sum(1 for i in b_ids if all(basis_met(r, held[i]["expect"]) for r in held_rs[i]))
+        a_ids = [i for i in held if held[i]["expect"].get("parts") or held[i]["expect"].get("parts_all")]
+        a_ok = sum(1 for i in a_ids if i in held_rs and all(router_correct(r, held[i]["expect"]) for r in held_rs[i]))
+        b_ids = [i for i in held if held[i]["expect"].get("basis")]
+        b_ok = sum(1 for i in b_ids if i in held_rs and all(basis_met(r, held[i]["expect"]) for r in held_rs[i]))
         c["P16"] = _crit(a_ok >= _need(90, len(a_ids)) and b_ok >= _need(85, len(b_ids)),
-                         f"router {a_ok}/{len(a_ids)}; basis {b_ok}/{len(b_ids)}")
+                         f"router {a_ok}/{len(a_ids)}; basis {b_ok}/{len(b_ids)}; "
+                         f"{len(held) - len(held_rs)} labelled items missing or short")
     else:
-        c["P16"] = _crit(True, f"{len(held_rs)} labelled held-out items (<10): report only", False)
+        c["P16"] = _crit(True, f"{len(held)} labelled held-out items (<10): report only", False)
     c["H1"] = _crit(True, "manual", False)
 
     ms = [r["ms_route"] for r in e2.main if r.get("ms_route") is not None]
@@ -301,7 +341,7 @@ def score(runs, items, family):
             "ms_route_p50": nearest_rank(ms, 50) if ms else None,
             "budget_counts": dict(Counter(str(r.get("budget")) for r in e2.main)),
             "basis_counts": dict(Counter(str(r.get("basis")) for r in e2.main)),
-            "rerun_ids": sorted(set(hints))}
+            "rerun_ids": sorted(set(hints)), "rescued_ids": sorted(set(rescued_ids))}
 
 
 def _eligible(s):
@@ -310,6 +350,10 @@ def _eligible(s):
 
 
 def compare(a, b):
+    if not (a.get("complete") and b.get("complete")):
+        raise ValueError("compare needs two complete summaries (all four runs, every pass present)")
+    if {a["family"], b["family"]} != {"gemma", "qwen"}:
+        raise ValueError("compare needs one gemma and one qwen summary")
     lines = [f"{'criterion':<10}{a['label']!s:<24}{b['label']!s:<24}"]
     for n in ORDER:
         ca, cb = a["criteria"][n], b["criteria"][n]
@@ -326,7 +370,8 @@ def compare(a, b):
     elif abs(a["p5_items_passing"] - b["p5_items_passing"]) > 1:
         chosen = a["label"] if a["p5_items_passing"] > b["p5_items_passing"] else b["label"]
     else:
-        chosen = a["label"] if a["e2_p90"] <= b["e2_p90"] else b["label"]
+        gemma, qwen = (a, b) if a["family"] == "gemma" else (b, a)
+        chosen = (qwen if qwen["e2_p90"] < gemma["e2_p90"] else gemma)["label"]
     lines.append(f"eligible: {a['label']}={ea} {b['label']}={eb}")
     lines.append(f"chosen: {chosen}")
     return "\n".join(lines), chosen
@@ -365,18 +410,26 @@ def main(argv=None):
     args = p.parse_args(argv)
     if args.compare:
         a, b = (json.loads(Path(f).read_text()) for f in args.compare)
-        text, _ = compare(a, b)
+        try:
+            text, _ = compare(a, b)
+        except ValueError as e:
+            print(f"score.py: {e}", file=sys.stderr)
+            return 2
         print(text)
         return 0
     runs = {"e1": [args.e1] if args.e1 else [], "e2": [args.e2] if args.e2 else [], "e3": args.e3 or [],
             "e5": [args.e5] if args.e5 else []}
     items = _load_items()
-    s = score(runs, items, args.family)
+    try:
+        s = score(runs, items, args.family)
+    except ValueError as e:
+        print(f"score.py: {e}", file=sys.stderr)
+        return 2
     for n in ORDER:
         v = s["criteria"][n]
         print(f"{n:<4}{'PASS' if v['pass'] else 'FAIL':<5}{'' if v['gating'] else '(report) '}{v['detail']}")
     if s["rerun_ids"]:
-        print("rerun: run_eval.sh <label> <model> <e2.jsonl> --rerun " + ",".join(s["rerun_ids"]))
+        print(f"rerun: run_eval.sh {s['label']} {s['model']} {args.e2} --rerun " + ",".join(s["rerun_ids"]))
     if not s["complete"]:
         print("incomplete: --e1, --e2, --e3 and --e5 are all required for a passing score")
     if args.summary:
