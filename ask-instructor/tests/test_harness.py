@@ -419,6 +419,41 @@ def test_run_eval_sh_quotes_image_and_data(tmp_path):
     assert r.returncode == 0 and "img:1\\;\\ touch\\ z" in (tmp_path / "argv").read_text()
 
 
+def run_eval_model_env(tmp_path, name, **extra):
+    env = eval_env(tmp_path, make_fake_ssh(tmp_path))
+    env.pop("ASK_EVAL_MODEL_URL", None)
+    env.pop("ASK_EVAL_MODEL_NAME", None)
+    env.update(extra)
+    return subprocess.run(["bash", str(EVAL / "run_eval.sh"), "l", "m", str(tmp_path / name)], env=env, capture_output=True, text=True)
+
+
+def test_run_eval_sh_model_env_unset(tmp_path):
+    r = run_eval_model_env(tmp_path, "o")
+    assert r.returncode == 0, r.stderr
+    remote = (tmp_path / "argv").read_text().splitlines()[-1]
+    assert "ASK_GEMMA_URL" not in remote and "ASK_GEMMA_MODEL" not in remote
+
+
+def test_run_eval_sh_model_env_valid(tmp_path):
+    r = run_eval_model_env(tmp_path, "o", ASK_EVAL_MODEL_URL="http://127.0.0.1:8002/v1", ASK_EVAL_MODEL_NAME="qwen4")
+    assert r.returncode == 0, r.stderr
+    remote = (tmp_path / "argv").read_text().splitlines()[-1]
+    assert "-e ASK_GEMMA_URL=http://127.0.0.1:8002/v1" in remote and "-e ASK_GEMMA_MODEL=qwen4" in remote
+
+
+@pytest.mark.parametrize("url", ["http://example.com:8002/v1", "http://127.0.0.1:8002/v1;touch x", "http://127.0.0.1:8002",
+                                 "http://127.0.0.1:8002/v1/x", "http://localhost:8002/v1"])
+def test_run_eval_sh_model_url_rejected(tmp_path, url):
+    r = run_eval_model_env(tmp_path, "o", ASK_EVAL_MODEL_URL=url)
+    assert r.returncode == 2 and not (tmp_path / "argv").exists()
+
+
+@pytest.mark.parametrize("name", ["qwen4;x", "a b", "$(id)"])
+def test_run_eval_sh_model_name_rejected(tmp_path, name):
+    r = run_eval_model_env(tmp_path, "o", ASK_EVAL_MODEL_URL="http://127.0.0.1:8002/v1", ASK_EVAL_MODEL_NAME=name)
+    assert r.returncode == 2 and not (tmp_path / "argv").exists()
+
+
 def test_run_eval_sh_tokenize_refuses_existing_out(tmp_path):
     out = tmp_path / "tok.json"
     out.write_text("keep")

@@ -4,6 +4,7 @@
 # Pipes the harness (with the question list embedded) into a fresh container of the NEW image on the staging host.
 # Staging only: the data dir must be /data/staging or below; the data volume is mounted read-only.
 # Needs ASK_EVAL_HOST, ASK_EVAL_SSH_KEY, ASK_EVAL_IMAGE, ASK_EVAL_DATA. ASK_CHARS_PER_TOKEN is passed through.
+# Optional: ASK_EVAL_MODEL_URL (loopback http://127.0.0.1:<port>/v1 only) and ASK_EVAL_MODEL_NAME set ASK_GEMMA_URL / ASK_GEMMA_MODEL in the container.
 # The remote shell must be bash: values are quoted with printf %q.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -47,6 +48,13 @@ case "$CTX" in ''|*[!0-9]*) echo "run_eval.sh: --context-tokens must be a number
 case "${ASK_CHARS_PER_TOKEN:-3.2}" in
   ''|*[!0-9.]*) echo "run_eval.sh: ASK_CHARS_PER_TOKEN must match [0-9.]+" >&2; exit 2 ;;
 esac
+MODEL_URL="${ASK_EVAL_MODEL_URL:-}"; MODEL_NAME="${ASK_EVAL_MODEL_NAME:-}"
+if [ -n "$MODEL_URL" ] && ! [[ "$MODEL_URL" =~ ^http://127\.0\.0\.1:[0-9]{2,5}/v1$ ]]; then
+  echo "run_eval.sh: ASK_EVAL_MODEL_URL must match ^http://127\\.0\\.0\\.1:[0-9]{2,5}/v1\$ (loopback only)" >&2; exit 2
+fi
+if [ -n "$MODEL_NAME" ] && ! [[ "$MODEL_NAME" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+  echo "run_eval.sh: ASK_EVAL_MODEL_NAME must match ^[A-Za-z0-9_.-]+\$" >&2; exit 2
+fi
 if { [ -z "$RERUN" ] || [ "$TOKENIZE" = 1 ]; } && [ -e "$OUT" ]; then
   echo "run_eval.sh: $OUT already exists; refusing to overwrite (use --rerun to append)" >&2; exit 2
 fi
@@ -64,7 +72,11 @@ else
   [ -z "$RERUN" ] || HARNESS_ARGS="$HARNESS_ARGS --rerun $(q "$RERUN")"
 fi
 
-REMOTE="docker run --rm -i --network host -e ASK_DATA_DIR=$DATA_DIR -e ASK_GENERAL=$GENERAL -e ASK_CONTEXT_TOKENS=$CTX -e ASK_CHARS_PER_TOKEN=${ASK_CHARS_PER_TOKEN:-3.2} -e ASK_STT=off -v $(q "$ASK_EVAL_DATA/staging"):/data/staging:ro $(q "$ASK_EVAL_IMAGE") python - $HARNESS_ARGS"
+MODEL_ENV=""
+[ -z "$MODEL_URL" ] || MODEL_ENV="$MODEL_ENV -e ASK_GEMMA_URL=$(q "$MODEL_URL")"
+[ -z "$MODEL_NAME" ] || MODEL_ENV="$MODEL_ENV -e ASK_GEMMA_MODEL=$(q "$MODEL_NAME")"
+
+REMOTE="docker run --rm -i --network host -e ASK_DATA_DIR=$DATA_DIR -e ASK_GENERAL=$GENERAL -e ASK_CONTEXT_TOKENS=$CTX -e ASK_CHARS_PER_TOKEN=${ASK_CHARS_PER_TOKEN:-3.2} -e ASK_STT=off$MODEL_ENV -v $(q "$ASK_EVAL_DATA/staging"):/data/staging:ro $(q "$ASK_EVAL_IMAGE") python - $HARNESS_ARGS"
 
 if [ -n "$RERUN" ] && [ "$TOKENIZE" = 0 ]; then
   python3 "$HERE/harness.py" --emit-program | ssh -i "$ASK_EVAL_SSH_KEY" -o ConnectTimeout=15 "$ASK_EVAL_HOST" "$REMOTE" >> "$OUT"
