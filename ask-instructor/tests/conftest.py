@@ -11,6 +11,7 @@ from ask_service.invites import InviteStore
 from ask_service.limits import Limiter
 from ask_service.logdb import LogDB
 from ask_service.packs import load_pack
+from ask_service.runtime import Packless, build_runtime
 from ask_service.stt import Heard
 
 SLIDES = [
@@ -125,6 +126,27 @@ class FakeTranscriber:
 
 
 K = "k" * 32
+
+RULES = "Rules for {label}.\n{answer_policy}\n"
+
+
+@pytest.fixture
+def settings(tmp_path):
+    data = tmp_path / "data"
+    data.mkdir()
+    return Settings(data_dir=data, gemma_url="http://g/v1", gemma_model="gemma4",
+                    widget_version="1", second_image=True, stt="off")
+
+
+@pytest.fixture
+def runtime(settings, P):
+    return build_runtime(settings, RULES, (), {"part4": P}, {})
+
+
+@pytest.fixture
+def runtime2(settings, P, P3):
+    return build_runtime(settings, RULES, (), {"part3": P3, "part4": P},
+                         {"part5": Packless("part5", "Part 5", "Testing & CI/CD with LLMs", "part4", ("quiz",))})
 
 
 @pytest.fixture
