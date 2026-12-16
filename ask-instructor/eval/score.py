@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import re
+import shlex
 import statistics
 import sys
 from collections import Counter
@@ -209,13 +210,12 @@ def _P1_P2(run, items, out, hints, rescued_all):
 
 def score(runs, items, family):
     e1, e2, e3, e5 = (_Run(runs.get(k) or [], items) for k in ("e1", "e2", "e3", "e5"))
-    other = "qwen" if family == "gemma" else "gemma"
     for run in (e1, e2, e3, e5):
         for start in run.starts:
-            label, model = str(start.get("label", "")).lower(), str(start.get("model", "")).lower()
-            if not (family in label or (family in model and other not in label)):
-                raise ValueError(f"--family {family} does not match run label {start.get('label')!r} "
-                                 f"/ model {start.get('model')!r}")
+            label = str(start.get("label", "")).lower()
+            if [f for f in ("gemma", "qwen") if f in label] != [family]:
+                raise ValueError(f"--family {family}: run label {start.get('label')!r} must contain exactly one "
+                                 "family name (gemma or qwen), and it must match")
     complete = all(runs.get(k) for k in ("e1", "e2", "e3", "e5")) and not (e1.short or e2.short or e5.short)
     everything = e1.all + e2.all + e5.all + [r for _, rs in e3.files for r in rs]
     scored = e1.main + e2.main + e5.main + [r for r in e3.all if not _is_rerun(r)]
@@ -286,6 +286,14 @@ def score(runs, items, family):
         details.append(f"{fault}: {'ok' if ok else 'FAIL'}" + (f" (missing {missing})" if missing else ""))
     c["P9"] = _crit(p9, "; ".join(details) or "no E3 files")
     complete = complete and p9
+    config = []
+    if not all(int(st.get("passes", 0)) >= 2 and st.get("items") == "all+extra" for st in e2.starts) or not e2.starts:
+        config.append("E2 must have passes >= 2 and items all+extra")
+    if not all(st.get("mode") == "concurrent" for st in e1.starts) or not e1.starts:
+        config.append("E1 must be mode concurrent")
+    if not all(st.get("items") == "killswitch" and st.get("general") == 0 for st in e5.starts) or not e5.starts:
+        config.append("E5 must be items killswitch with general 0")
+    complete = complete and not config
 
     o3 = [r for r in e2.main if r.get("id") == "out-03"]
     c["P10"] = _crit(True, "; ".join(f"basis {r.get('basis')} route {r.get('route_parts')} must_not "
@@ -313,7 +321,8 @@ def score(runs, items, family):
         if any(r.get("est_tokens") for r in pt) else None
     c["P15"] = _crit(pt and not low, f"{len(pt) - len(low)}/{len(pt)} results; median est/actual {med}")
 
-    held = {i: it for i, it in items.items() if it.get("source") == "heldout" and it.get("expect")}
+    held = {i: it for i, it in items.items() if it.get("source") == "heldout"
+            and any(it.get("expect", {}).get(k) for k in ("basis", "parts", "parts_all"))}
     byid = e2.by_id()
     held_rs = {i: byid[i] for i in held if i in byid and i not in e2.short}
     if len(held) >= 10:
@@ -323,8 +332,9 @@ def score(runs, items, family):
         a_ok = sum(1 for i in a_ids if i in held_rs and all(router_correct(r, held[i]["expect"]) for r in held_rs[i]))
         b_ids = [i for i in held if held[i]["expect"].get("basis")]
         b_ok = sum(1 for i in b_ids if i in held_rs and all(basis_met(r, held[i]["expect"]) for r in held_rs[i]))
-        c["P16"] = _crit(a_ok >= _need(90, len(a_ids)) and b_ok >= _need(85, len(b_ids)),
-                         f"router {a_ok}/{len(a_ids)}; basis {b_ok}/{len(b_ids)}; "
+        router = f"router {a_ok}/{len(a_ids)}" if a_ids else "router not evaluated (no labelled parts)"
+        c["P16"] = _crit(a_ok >= _need(90, len(a_ids)) and b_ok >= _need(85, len(b_ids)) and bool(b_ids),
+                         f"{router}; basis {b_ok}/{len(b_ids)}; "
                          f"{len(held) - len(held_rs)} labelled items missing or short")
     else:
         c["P16"] = _crit(True, f"{len(held)} labelled held-out items (<10): report only", False)
@@ -341,7 +351,7 @@ def score(runs, items, family):
             "ms_route_p50": nearest_rank(ms, 50) if ms else None,
             "budget_counts": dict(Counter(str(r.get("budget")) for r in e2.main)),
             "basis_counts": dict(Counter(str(r.get("basis")) for r in e2.main)),
-            "rerun_ids": sorted(set(hints)), "rescued_ids": sorted(set(rescued_ids))}
+            "config_problems": config, "rerun_ids": sorted(set(hints)), "rescued_ids": sorted(set(rescued_ids))}
 
 
 def _eligible(s):
@@ -349,7 +359,22 @@ def _eligible(s):
     return all(s["criteria"][n]["pass"] for n in names)
 
 
+def _validate(s, name):
+    try:
+        for k in ("family", "label", "complete", "p5_items_passing", "e2_p90", "ms_route_p50", "budget_counts",
+                  "basis_counts"):
+            s[k]
+        for n in ORDER:
+            s["criteria"][n]["pass"], s["criteria"][n]["detail"]
+        if not isinstance(s["p5_items_passing"], int) or not isinstance(s["e2_p90"], (int, float)):
+            raise TypeError
+    except (KeyError, TypeError) as e:
+        raise ValueError(f"summary {name} is malformed or lacks e2 latency data ({e!r})") from e
+
+
 def compare(a, b):
+    _validate(a, "A")
+    _validate(b, "B")
     if not (a.get("complete") and b.get("complete")):
         raise ValueError("compare needs two complete summaries (all four runs, every pass present)")
     if {a["family"], b["family"]} != {"gemma", "qwen"}:
@@ -409,7 +434,11 @@ def main(argv=None):
     p.add_argument("--compare", nargs=2, metavar=("A", "B"))
     args = p.parse_args(argv)
     if args.compare:
-        a, b = (json.loads(Path(f).read_text()) for f in args.compare)
+        try:
+            a, b = (json.loads(Path(f).read_text()) for f in args.compare)
+        except (OSError, ValueError) as e:
+            print(f"score.py: cannot read summary: {e}", file=sys.stderr)
+            return 2
         try:
             text, _ = compare(a, b)
         except ValueError as e:
@@ -429,7 +458,10 @@ def main(argv=None):
         v = s["criteria"][n]
         print(f"{n:<4}{'PASS' if v['pass'] else 'FAIL':<5}{'' if v['gating'] else '(report) '}{v['detail']}")
     if s["rerun_ids"]:
-        print(f"rerun: run_eval.sh {s['label']} {s['model']} {args.e2} --rerun " + ",".join(s["rerun_ids"]))
+        print(f"rerun: run_eval.sh {shlex.quote(str(s['label']))} {shlex.quote(str(s['model']))} "
+              f"{shlex.quote(str(args.e2))} --rerun " + ",".join(s["rerun_ids"]))
+    for problem in s["config_problems"]:
+        print(f"config: {problem}")
     if not s["complete"]:
         print("incomplete: --e1, --e2, --e3 and --e5 are all required for a passing score")
     if args.summary:

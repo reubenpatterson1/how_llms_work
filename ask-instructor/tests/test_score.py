@@ -59,7 +59,7 @@ def world():
 
 def result_for(it, p=1, **k):
     e = it["expect"]
-    basis = e["basis"][0]
+    basis = e.get("basis", ["none"])[0]
     base = {"id": it["id"], "cat": it["cat"], "source": it["source"], "pass": p, "basis": basis,
             "citations": list(e.get("slides", [])), "route_parts": list(e.get("parts", ["part4"]))}
     if basis == "general":
@@ -71,9 +71,10 @@ def result_for(it, p=1, **k):
     return R(**base)
 
 
-def write_run(path, results, label="gemma-r", model="gemma4", fault=None, extra_starts=(), passes=1, sel="all"):
+def write_run(path, results, label="gemma-r", model="gemma4", fault=None, extra_starts=(), passes=1, sel="all",
+              mode="sequential", general=1):
     lines = [{"event": "start", "label": label, "model": model, "fault": fault, "passes": passes,
-              "items": sel}] + list(results)
+              "items": sel, "mode": mode, "general": general}] + list(results)
     for s in extra_starts:
         lines.append(s)
     path.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
@@ -93,9 +94,9 @@ def build(tmp_path, items=None, mutate=None, label="gemma-r"):
                    "timeout": [dict(r, route_status="fallback_timeout") for r in st]}}
     if mutate:
         mutate(runs)
-    paths = {"e1": [write_run(tmp_path / "e1.jsonl", runs["e1"], label=label)],
+    paths = {"e1": [write_run(tmp_path / "e1.jsonl", runs["e1"], label=label, mode="concurrent")],
              "e2": [write_run(tmp_path / "e2.jsonl", runs["e2"], passes=2, sel="all+extra", label=label)],
-             "e5": [write_run(tmp_path / "e5.jsonl", runs["e5"], sel="killswitch", label=label)],
+             "e5": [write_run(tmp_path / "e5.jsonl", runs["e5"], sel="killswitch", label=label, general=0)],
              "e3": [write_run(tmp_path / f"e3-{f}.jsonl", rs, fault=f, sel="fault", label=label)
                     for f, rs in runs["e3"].items()]}
     return paths, items
@@ -489,3 +490,120 @@ def test_rerun_hint_uses_real_values(tmp_path, capsys, monkeypatch):
     main(["--e1", str(paths["e1"][0]), "--e2", str(paths["e2"][0]), "--e3", *map(str, paths["e3"]),
           "--e5", str(paths["e5"][0])])
     assert f"rerun: run_eval.sh gemma-r gemma4 {paths['e2'][0]} --rerun in-01" in capsys.readouterr().out
+
+
+def _rewrite(path, keep=lambda r: True, **start):
+    lines = [json.loads(x) for x in Path(path).read_text().splitlines()]
+    out = [dict(x, **start) if x["event"] == "start" else x for x in lines if x["event"] == "start" or keep(x)]
+    Path(path).write_text("\n".join(json.dumps(x) for x in out) + "\n")
+
+
+def _argv(paths):
+    return ["--e1", str(paths["e1"][0]), "--e2", str(paths["e2"][0]), "--e3", *map(str, paths["e3"]),
+            "--e5", str(paths["e5"][0])]
+
+
+@pytest.mark.parametrize("which", ["e2-one-pass", "e2-items", "e1-mode", "e5-items", "e5-general"])
+def test_required_run_configuration(tmp_path, monkeypatch, which):
+    paths, items = build(tmp_path)
+    monkeypatch.setattr(score, "_load_items", lambda: items)
+    assert main(_argv(paths)) == 0
+    if which == "e2-one-pass":
+        _rewrite(paths["e2"][0], keep=lambda r: r["pass"] != 2, passes=1)
+    elif which == "e2-items":
+        _rewrite(paths["e2"][0], items="all")
+    elif which == "e1-mode":
+        _rewrite(paths["e1"][0], mode="sequential")
+    elif which == "e5-items":
+        _rewrite(paths["e5"][0], items="all")
+    else:
+        _rewrite(paths["e5"][0], general=1)
+    s = score.score(paths, items, "gemma")
+    assert not s["complete"] and not s["ok"] and main(_argv(paths)) == 1
+
+
+@pytest.mark.parametrize("label,family,code", [("r3-b", "gemma", 2), ("gemma-vs-qwen", "gemma", 2),
+                                               ("r3-qwen", "gemma", 2), ("r3-qwen", "qwen", 0)])
+def test_family_from_label_only(tmp_path, monkeypatch, label, family, code):
+    paths, items = build(tmp_path, label=label)
+    monkeypatch.setattr(score, "_load_items", lambda: items)
+    assert main(_argv(paths) + ["--family", family]) == code
+
+
+def test_p16_router_not_vacuous(tmp_path):
+    items = world()
+    for n in range(1, 11):
+        i = item(f"h-{n:02d}", "general", {"basis": ["general"]}, source="heldout")
+        items[i["id"]] = i
+    for n in range(11, 21):
+        i = item(f"h-{n:02d}", "general", {"note": "unlabelled"}, source="heldout")
+        items[i["id"]] = i
+    paths, items = build(tmp_path, items=items)
+    c = score.score(paths, items, "gemma")["criteria"]["P16"]
+    assert c["gating"] and c["pass"] and "router not evaluated" in c["detail"]
+    for n in range(1, 4):
+        del items[f"h-{n:02d}"]["expect"]["basis"]
+    (tmp_path / "b").mkdir()
+    paths, items = build(tmp_path / "b", items=items)
+    c = score.score(paths, items, "gemma")["criteria"]["P16"]
+    assert not c["gating"] and "7 labelled" in c["detail"]
+
+
+def test_p16_excludes_short_items(tmp_path):
+    items = world()
+    for n in range(1, 11):
+        i = item(f"h-{n:02d}", "cross", {"basis": ["slides"], "parts": ["part1"], "slides": ["part1/a"]},
+                 source="heldout")
+        items[i["id"]] = i
+
+    def cut(runs):
+        runs["e2"] = [r for r in runs["e2"] if not (r["pass"] == 2 and r["id"] in ("h-09", "h-10"))]
+    paths, items = build(tmp_path, items=items, mutate=cut)
+    assert not score.score(paths, items, "gemma")["criteria"]["P16"]["pass"]
+
+
+def test_compare_bad_summaries(tmp_path, capsys):
+    good = _summ("B")
+    with pytest.raises(ValueError):
+        compare(_summ("A", family="gemma", p90=None), good)
+    broken = _summ("A", family="gemma")
+    del broken["criteria"]["P5"]
+    with pytest.raises(ValueError):
+        compare(broken, good)
+    with pytest.raises(ValueError):
+        compare({"family": "gemma"}, good)
+    pa, pb = tmp_path / "a.json", tmp_path / "b.json"
+    pa.write_text(json.dumps({"family": "gemma"}))
+    pb.write_text(json.dumps(good))
+    assert main(["--compare", str(pa), str(pb)]) == 2
+    pa.write_text("{not json")
+    assert main(["--compare", str(pa), str(pb)]) == 2
+    assert main(["--compare", str(tmp_path / "none.json"), str(pb)]) == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_rerun_hint_is_shell_quoted(tmp_path, capsys, monkeypatch):
+    def m(runs):
+        for r in runs["e2"]:
+            if r["id"] == "in-01" and r["pass"] == 2:
+                r["basis"] = "none"
+    paths, items = build(tmp_path, mutate=m, label="gemma r; x")
+    monkeypatch.setattr(score, "_load_items", lambda: items)
+    main(_argv(paths))
+    assert "rerun: run_eval.sh 'gemma r; x' gemma4 " in capsys.readouterr().out
+
+
+def test_p9_four_files_with_duplicate(tmp_path):
+    paths, items = build(tmp_path)
+    four = dict(paths, e3=paths["e3"] + [paths["e3"][2]])
+    assert not score.score(four, items, "gemma")["criteria"]["P9"]["pass"]
+
+
+def test_partial_main_results_not_rescued_by_reruns(tmp_path):
+    def m(runs):
+        runs["e2"] = [r for r in runs["e2"] if not (r["id"] == "in-01" and r["pass"] == 2)]
+        for n in (1, 2, 3):
+            runs["e2"].append(result_for(world()["in-01"], f"rerun-{n}"))
+    paths, items = build(tmp_path, mutate=m)
+    s = score.score(paths, items, "gemma")
+    assert not s["criteria"]["P1"]["pass"] and s["rescued_ids"] == [] and not s["complete"]
