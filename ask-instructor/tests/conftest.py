@@ -118,12 +118,14 @@ class FakeTranscriber:
     def __init__(self):
         self.raises = None
         self.calls = 0
+        self.terms = None
 
     def warm(self):
         pass
 
     def transcribe(self, audio, terms):
         self.calls += 1
+        self.terms = terms
         if self.raises is not None:
             raise self.raises
         return Heard("Why two waves?", 6.0)
@@ -153,18 +155,29 @@ def runtime2(settings, P, P3):
                          {"part5": Packless("part5", "Part 5", "Testing & CI/CD with LLMs", "part4", ("quiz",))})
 
 
-@pytest.fixture
-def deps(tmp_path, P):
-    data = tmp_path / "data"
-    data.mkdir()
+def _make_deps(settings, runtime):
+    data = settings.data_dir
     (data / "invites.tsv").write_text("TESTER\tAna\ttester\nOWNER\tOwner\towner\n")
-    settings = Settings(data_dir=data, gemma_url="http://g/v1", gemma_model="gemma4",
-                        widget_version="1", second_image=True, stt="off")
-    return Deps(settings=settings, packs={"part4": P}, systems={"part4": "SYS"}, canaries=(),
-                invites=InviteStore(data / "invites.tsv"), limiter=Limiter(), gemma=FakeGemma([]),
-                transcriber=FakeTranscriber(), logdb=LogDB(data / "log.sqlite3"), key=K)
+    return Deps(settings=settings, runtime=runtime, invites=InviteStore(data / "invites.tsv"),
+                limiter=Limiter(), gemma=FakeGemma([]), transcriber=FakeTranscriber(),
+                logdb=LogDB(data / "log.sqlite3"), key=K)
+
+
+@pytest.fixture
+def deps(settings, runtime):
+    return _make_deps(settings, runtime)
+
+
+@pytest.fixture
+def deps2(settings, runtime2):
+    return _make_deps(settings, runtime2)
 
 
 @pytest.fixture
 def client(deps):
     return create_app(deps).test_client()
+
+
+@pytest.fixture
+def client2(deps2):
+    return create_app(deps2).test_client()
