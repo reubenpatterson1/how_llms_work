@@ -85,3 +85,15 @@ def test_parse_pick(B, P, P3):
     for bad in [J(slide_id="part4/s5", stage=1), J(slide_id="s0a", stage=1), J(slide_id="part4/s18", stage=1),
                 J(slide_id="part3/assessment", stage=1), J(slide_id="", stage=0), "nope"]:
         assert parse_pick(bad, B, ("part4", s5)) is None
+
+
+def test_canary_checked_before_general_sentence_cap(B):
+    answer = "One is fine. Two is fine. Three is fine. Call it zebra-kite now."
+    c = clean_reply(J(basis="general", answer=answer, citations=[]), B, ["ZEBRA-KITE"], True)
+    assert c == Checked("none", LEAK_ANSWER, (), True)
+
+
+def test_canary_checked_before_slides_cut(B):
+    answer = "A" * 1195 + ". Call it zebra-kite now."
+    c = clean_reply(J(basis="slides", answer=answer, citations=["part4/s5"]), B, ["ZEBRA-KITE"], True)
+    assert c == Checked("none", LEAK_ANSWER, (), True)
