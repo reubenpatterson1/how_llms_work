@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -20,20 +21,24 @@ SLIDES = [
 ]
 
 
-@pytest.fixture
-def captures_dir(tmp_path):
-    root = tmp_path / "captures"
-    root.mkdir()
+def make_captures(root, module, label, slides, no_ask=(), title="", aliases=()):
+    root = Path(root)
+    root.mkdir(parents=True)
     (root / "capture.json").write_text(json.dumps({
         "commit": "abc123",
         "captured_at": "2026-01-01T00:00:00Z",
-        "slides": [s[0] for s in SLIDES],
+        "slides": [s[0] for s in slides],
+        "module": module,
+        "label": label,
+        "title": title,
+        "aliases": list(aliases),
+        "no_ask": list(no_ask),
     }))
-    for i, (sid, title, stages, text) in enumerate(SLIDES):
+    for i, (sid, stitle, stages, text) in enumerate(slides):
         d = root / sid
         d.mkdir()
         (d / "meta.json").write_text(json.dumps({
-            "slide_id": sid, "index": i, "title": title, "stages": stages,
+            "slide_id": sid, "index": i, "title": stitle, "stages": stages,
             "scale": 2, "width": 1920, "heights": [1080] * stages,
         }))
         (d / "text.txt").write_text(text)
@@ -43,9 +48,14 @@ def captures_dir(tmp_path):
 
 
 @pytest.fixture
+def captures_dir(tmp_path):
+    return make_captures(tmp_path / "captures", "part4", "Module 4", SLIDES, no_ask=["s18"])
+
+
+@pytest.fixture
 def built_pack(captures_dir, tmp_path):
     out = tmp_path / "packs" / "part4"
-    build_pack(captures_dir, out, "part4", "Module 4", no_ask=["s18"])
+    build_pack(captures_dir, out)
     return out
 
 
