@@ -22,3 +22,6 @@ architect/test_results.json
 deploy-landing/ask-instructor/greeting.mp4
 deploy-landing/ask-instructor/greeting.jpg
 ask-instructor/build/
+ask-instructor/eval/private/
+ask-instructor/eval/results/*
+!ask-instructor/eval/results/2026-12-16-baseline-*.jsonl
