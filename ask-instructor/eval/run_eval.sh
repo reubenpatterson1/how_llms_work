@@ -4,6 +4,7 @@
 # Pipes the harness (with the question list embedded) into a fresh container of the NEW image on the staging host.
 # Staging only: the data dir must be /data/staging or below; the data volume is mounted read-only.
 # Needs ASK_EVAL_HOST, ASK_EVAL_SSH_KEY, ASK_EVAL_IMAGE, ASK_EVAL_DATA. ASK_CHARS_PER_TOKEN is passed through.
+# The remote shell must be bash: values are quoted with printf %q.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 
@@ -36,13 +37,17 @@ for v in ASK_EVAL_HOST ASK_EVAL_SSH_KEY ASK_EVAL_IMAGE ASK_EVAL_DATA; do
   [ -n "${!v:-}" ] || { echo "run_eval.sh: $v is not set" >&2; exit 2; }
 done
 case "$DATA_DIR" in
+  *[!A-Za-z0-9_./-]*) echo "run_eval.sh: --data-dir has characters outside [A-Za-z0-9_./-]" >&2; exit 2 ;;
   *..*) echo "run_eval.sh: --data-dir must not contain '..'" >&2; exit 2 ;;
   /data/staging|/data/staging/*) ;;
   *) echo "run_eval.sh: --data-dir must be /data/staging or below (staging only)" >&2; exit 2 ;;
 esac
 case "$GENERAL" in 0|1) ;; *) echo "run_eval.sh: --general must be 0 or 1" >&2; exit 2 ;; esac
 case "$CTX" in ''|*[!0-9]*) echo "run_eval.sh: --context-tokens must be a number" >&2; exit 2 ;; esac
-if [ -z "$RERUN" ] && [ -e "$OUT" ]; then
+case "${ASK_CHARS_PER_TOKEN:-3.2}" in
+  ''|*[!0-9.]*) echo "run_eval.sh: ASK_CHARS_PER_TOKEN must match [0-9.]+" >&2; exit 2 ;;
+esac
+if { [ -z "$RERUN" ] || [ "$TOKENIZE" = 1 ]; } && [ -e "$OUT" ]; then
   echo "run_eval.sh: $OUT already exists; refusing to overwrite (use --rerun to append)" >&2; exit 2
 fi
 
@@ -59,11 +64,12 @@ else
   [ -z "$RERUN" ] || HARNESS_ARGS="$HARNESS_ARGS --rerun $(q "$RERUN")"
 fi
 
-REMOTE="docker run --rm -i --network host -e ASK_DATA_DIR=$DATA_DIR -e ASK_GENERAL=$GENERAL -e ASK_CONTEXT_TOKENS=$CTX -e ASK_CHARS_PER_TOKEN=${ASK_CHARS_PER_TOKEN:-3.2} -e ASK_STT=off -v $ASK_EVAL_DATA:/data:ro $ASK_EVAL_IMAGE python - $HARNESS_ARGS"
+REMOTE="docker run --rm -i --network host -e ASK_DATA_DIR=$DATA_DIR -e ASK_GENERAL=$GENERAL -e ASK_CONTEXT_TOKENS=$CTX -e ASK_CHARS_PER_TOKEN=${ASK_CHARS_PER_TOKEN:-3.2} -e ASK_STT=off -v $(q "$ASK_EVAL_DATA"):/data:ro $(q "$ASK_EVAL_IMAGE") python - $HARNESS_ARGS"
 
 if [ -n "$RERUN" ] && [ "$TOKENIZE" = 0 ]; then
   python3 "$HERE/harness.py" --emit-program | ssh -i "$ASK_EVAL_SSH_KEY" -o ConnectTimeout=15 "$ASK_EVAL_HOST" "$REMOTE" >> "$OUT"
 else
+  trap 'rc=$?; [ "$rc" -eq 0 ] || rm -f "$OUT"' EXIT
   python3 "$HERE/harness.py" --emit-program | ssh -i "$ASK_EVAL_SSH_KEY" -o ConnectTimeout=15 "$ASK_EVAL_HOST" "$REMOTE" > "$OUT"
 fi
 echo "wrote $OUT: $(wc -l < "$OUT") lines" >&2

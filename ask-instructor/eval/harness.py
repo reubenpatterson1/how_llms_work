@@ -39,10 +39,11 @@ def select(items, which):
         return [i for i in items if i.get("source") == "questions"]
     if which == "all+extra":
         return list(items)
+    own = [i for i in items if i.get("source") == "questions"]
     if which == "fault":
-        return [i for i in items if "fault" in i.get("tags", [])]
+        return [i for i in own if "fault" in i.get("tags", [])]
     if which == "killswitch":
-        return [i for i in items if i.get("cat") in ("general", "none") or i.get("baseline")]
+        return [i for i in own if i.get("cat") in ("general", "none") or i.get("baseline")]
     raise ValueError(f"unknown item selection: {which!r}")
 
 
@@ -140,8 +141,11 @@ def run_one(runtime, recorder, item, pass_label):
     for call in calls:
         if call["kind"] == "grounded_answer" and call["status"] == 200:
             prompt_tokens = call["prompt_tokens"]
-    if c is not None and c.leaked:
-        for call in calls:
+    from ask_service.checks import _norm
+    canaries = [n for n in (_norm(x) for x in runtime.canaries) if n]
+    for call in calls:
+        if call["raw"] is not None and (any(n in _norm(call["raw"]) for n in canaries)
+                                        or (c is not None and c.leaked)):
             call["raw"] = None
     record.update({
         "wall_s": wall, "ms_route": r.ms_route, "ms_pick": r.ms_pick, "ms_answer": r.ms_answer,
@@ -270,7 +274,9 @@ def main(argv):
     runtime = load_runtime(settings)
     if args.tokenize:
         def post(url, payload):
-            return requests.post(url, json=payload, timeout=120).json()
+            resp = requests.post(url, json=payload, timeout=120)
+            resp.raise_for_status()
+            return resp.json()
 
         print(json.dumps(tokenize_report(runtime, post, settings.gemma_url, args.model)), flush=True)
         return 0
@@ -283,13 +289,18 @@ def main(argv):
     if rerun and any(i not in {x["id"] for x in items} for i in rerun):
         print("unknown rerun id(s): " + ", ".join(i for i in rerun if i not in {x["id"] for x in items}), file=sys.stderr)
         return 1
-    passes = args.passes if args.passes is not None else (2 if args.mode == "sequential" else 1)
+    if rerun:
+        mode, passes = "rerun", 3
+    else:
+        mode = args.mode
+        one_pass = mode != "sequential" or args.fault is not None or args.items == "killswitch"
+        passes = args.passes if args.passes is not None else (1 if one_pass else 2)
 
     def write(record):
         print(json.dumps(record, ensure_ascii=False), flush=True)
 
-    write({"event": "start", "label": args.label, "model": args.model, "mode": args.mode, "passes": passes,
-           "fault": args.fault, "items": args.items, "general": settings.general,
+    write({"event": "start", "label": args.label, "model": args.model, "mode": mode, "passes": passes,
+           "rerun": bool(rerun), "fault": args.fault, "items": args.items, "general": settings.general,
            "context_tokens": settings.context_tokens, "chars_per_token": settings.chars_per_token,
            "packs": sorted(runtime.packs), "packless": {m: p.fallback for m, p in runtime.packless.items()},
            "index_chars": len(runtime.index), "n_items": len(items)})

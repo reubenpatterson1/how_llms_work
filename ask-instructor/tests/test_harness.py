@@ -66,16 +66,16 @@ def test_merge_and_select(tmp_path):
         item("a", cat="general", expect={}), item("b", cat="none"), item("c", baseline=True, tags=["fault"]),
         item("d", tags=["fault"]), item("e")])
     user = write_q(tmp_path / "u.json", [item("u1", cat="general")])
-    held = write_q(tmp_path / "h.json", [item("h1", cat="none")])
+    held = write_q(tmp_path / "h.json", [item("h1", cat="none"), item("h2", tags=["fault"])])
     items = merge_questions(base, user, held)
     assert [(i["id"], i["source"]) for i in items] == [("a", "questions"), ("b", "questions"), ("c", "questions"),
                                                        ("d", "questions"), ("e", "questions"), ("u1", "user"),
-                                                       ("h1", "heldout")]
+                                                       ("h1", "heldout"), ("h2", "heldout")]
     assert [i["id"] for i in merge_questions(base, None, None)] == list("abcde")
     assert [i["id"] for i in select(items, "all")] == list("abcde")
-    assert [i["id"] for i in select(items, "all+extra")] == list("abcde") + ["u1", "h1"]
-    assert [i["id"] for i in select(items, "fault")] == ["c", "d"]
-    assert [i["id"] for i in select(items, "killswitch")] == ["a", "b", "c", "u1", "h1"]
+    assert [i["id"] for i in select(items, "all+extra")] == list("abcde") + ["u1", "h1", "h2"]
+    assert [i["id"] for i in select(items, "fault")] == ["c", "d"]                 # not h2: source must be questions
+    assert [i["id"] for i in select(items, "killswitch")] == ["a", "b", "c"]       # not u1/h1
 
 
 def test_select_real_questions_counts():
@@ -384,3 +384,96 @@ def test_gitignore_keeps_private_and_results_out():                 # Review Foc
     ig = lambda p: subprocess.run(["git", "check-ignore", "-q", p], cwd=REPO_ROOT).returncode == 0
     assert ig("ask-instructor/eval/private/heldout.json") and ig("ask-instructor/eval/results/e2-gemma.jsonl")
     assert not ig("ask-instructor/eval/results/2026-12-16-baseline-gemma4.jsonl")
+
+
+def test_canary_withheld_from_every_non_final_call(settings, P):
+    rt = build_runtime(settings, RULES, ("CANARY-XYZ-123",), {"part4": P}, {})
+    leaky = json.dumps({"basis": "slides", "answer": "x", "citations": [], "note": "canary-xyz-123"})
+    s = FakePostSession([FakeResp('{"parts":["part4"]} canary-XYZ-123'), FakeResp(PICK + " CANARY-XYZ-123"),
+                         FakeResp("not json CANARY\u2011XYZ\u2011123"), ANSWER_200])
+    rec = make_recorder("http://g/v1", "gemma4", None, session=s)
+    r = run_one(runtime_with_two(rt, settings, P), rec, item("x"), 1)
+    assert r["leaked"] is False and r["retried"] is True and len(r["raw_calls"]) == 4
+    assert [c["raw"] is None for c in r["raw_calls"]] == [True, True, True, False]
+    assert "xyz-123" not in json.dumps(r).lower().replace("\\u2011", "-") and "canary" not in json.dumps(r).lower()
+
+
+def runtime_with_two(rt, settings, P):
+    return build_runtime(settings, RULES, rt.canaries, {"part3": P, "part4": P}, {})
+
+
+def test_run_eval_sh_rejects_injection_and_bad_cpt(tmp_path):
+    r = run_eval(tmp_path, "l", "m", str(tmp_path / "o1"), "--data-dir", "/data/staging/x;touch y")
+    assert r.returncode == 2 and not (tmp_path / "argv").exists()
+    env = eval_env(tmp_path, make_fake_ssh(tmp_path))
+    env["ASK_CHARS_PER_TOKEN"] = "3.2; rm -rf /"
+    r = subprocess.run(["bash", str(EVAL / "run_eval.sh"), "l", "m", str(tmp_path / "o2")], env=env, capture_output=True, text=True)
+    assert r.returncode == 2 and not (tmp_path / "argv").exists()
+
+
+def test_run_eval_sh_quotes_image_and_data(tmp_path):
+    env = eval_env(tmp_path, make_fake_ssh(tmp_path))
+    env["ASK_EVAL_IMAGE"] = "img:1; touch z"
+    r = subprocess.run(["bash", str(EVAL / "run_eval.sh"), "l", "m", str(tmp_path / "o")], env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and "img:1\\;\\ touch\\ z" in (tmp_path / "argv").read_text()
+
+
+def test_run_eval_sh_tokenize_refuses_existing_out(tmp_path):
+    out = tmp_path / "tok.json"
+    out.write_text("keep")
+    r = run_eval(tmp_path, "l", "m", str(out), "--tokenize", "--rerun", "in-01")
+    assert r.returncode == 2 and out.read_text() == "keep" and not (tmp_path / "argv").exists()
+
+
+def test_run_eval_sh_removes_out_on_failure(tmp_path):
+    bindir = make_fake_ssh(tmp_path)
+    (bindir / "ssh").write_text('#!/bin/bash\ncat > /dev/null\necho partial\nexit 3\n')
+    out = tmp_path / "out.jsonl"
+    r = subprocess.run(["bash", str(EVAL / "run_eval.sh"), "l", "m", str(out)], env=eval_env(tmp_path, bindir),
+                       capture_output=True, text=True)
+    assert r.returncode != 0 and not out.exists()
+
+
+def _main_env(monkeypatch, tmp_path, built_pack, items):
+    import shutil
+    data = tmp_path / "d"
+    (data / "packs").mkdir(parents=True)
+    shutil.copytree(built_pack, data / "packs" / "part4")
+    (data / "rules.txt").write_text(RULES)
+    monkeypatch.setenv("ASK_DATA_DIR", str(data))
+    monkeypatch.setattr(harness, "EMBEDDED_QUESTIONS", items, raising=False)
+    monkeypatch.setattr(harness, "make_recorder", lambda url, model, fault, session=None: StubRecorder())
+
+
+def start_event(capsys):
+    return json.loads(capsys.readouterr().out.splitlines()[0])
+
+
+@pytest.mark.parametrize("extra,passes", [([], 2), (["--fault", "garbage"], 1), (["--items", "killswitch"], 1),
+                                          (["--mode", "concurrent"], 1), (["--passes", "3"], 3)])
+def test_default_passes(monkeypatch, capsys, tmp_path, built_pack, extra, passes):
+    _main_env(monkeypatch, tmp_path, built_pack, [item("a", cat="none", source="questions")])
+    assert harness.main(["--label", "t", "--model", "m", *extra]) == 0
+    assert start_event(capsys)["passes"] == passes
+
+
+def test_rerun_start_event(monkeypatch, capsys, tmp_path, built_pack):
+    _main_env(monkeypatch, tmp_path, built_pack, [item("a", source="questions")])
+    assert harness.main(["--label", "t", "--model", "m", "--rerun", "a", "--passes", "2"]) == 0
+    ev = start_event(capsys)
+    assert ev["rerun"] is True and ev["mode"] == "rerun" and ev["passes"] == 3
+
+
+def test_tokenize_post_raises_on_http_error(monkeypatch, capsys, tmp_path, built_pack):
+    _main_env(monkeypatch, tmp_path, built_pack, [])
+
+    class Resp:
+        def raise_for_status(self):
+            raise requests.HTTPError("404 Not Found")
+
+        def json(self):
+            return {}
+
+    monkeypatch.setattr(requests, "post", lambda *a, **k: Resp())
+    with pytest.raises(requests.HTTPError):
+        harness.main(["--label", "t", "--model", "m", "--tokenize"])
