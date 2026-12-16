@@ -7,6 +7,7 @@
     "test:watch": "vitest",
     "test:e2e": "playwright test",
     "test:part4": "playwright test --config tests/part4/playwright.part4.config.js",
+    "test:part5": "playwright test --config tests/part5/playwright.part5.config.js",
     "test:decks": "playwright test --config tests/decks/playwright.decks.config.js"
   },
   "devDependencies": {

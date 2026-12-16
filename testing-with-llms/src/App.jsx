@@ -536,12 +536,31 @@ export default function App() {
 
   useEffect(() => {
     const handler = (e) => {
+      const t = e.composedPath ? e.composedPath()[0] : e.target;
+      if (e.target && e.target.closest && e.target.closest("#llm-ask-host")) return;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
       if (e.key === "ArrowRight" || e.key === "ArrowDown") go(1);
       if (e.key === "ArrowLeft" || e.key === "ArrowUp") go(-1);
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
   }, [go]);
+
+  // Ask the instructor: keep this hook, the key guard below and the loader in index.html through the deck rewrite.
+  useEffect(() => {
+    const info = { id: SLIDES[idx].id, index: idx, total: SLIDES.length };
+    window.__LLM_SLIDE__ = info;
+    window.dispatchEvent(new CustomEvent('llm:slide-change', { detail: info }));
+  }, [idx]);
+
+  useEffect(() => {
+    const onGoto = (e) => {
+      const i = SLIDES.findIndex((s) => s.id === (e.detail && e.detail.id));
+      if (i >= 0) setIdx(i);
+    };
+    window.addEventListener('llm:goto-slide', onGoto);
+    return () => window.removeEventListener('llm:goto-slide', onGoto);
+  }, []);
 
   useEffect(() => {
     const isLastSlide = idx === SLIDES.length - 1;

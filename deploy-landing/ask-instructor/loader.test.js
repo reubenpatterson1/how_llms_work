@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const snippetHtml = readFileSync(resolve(here, 'loader.snippet.html'), 'utf8')
-const indexHtml = readFileSync(resolve(here, '../../module4/index.html'), 'utf8')
 const body = snippetHtml.slice(
   snippetHtml.indexOf('<script>') + '<script>'.length,
   snippetHtml.lastIndexOf('</script>'),
@@ -58,7 +57,8 @@ afterEach(() => {
 })
 
 describe('ask-instructor loader snippet', () => {
-  it('module4/index.html carries the snippet after the flow-through loader', () => {
+  it.each([['module4/index.html'], ['testing-with-llms/index.html']])('%s carries the snippet after the flow-through loader', (file) => {
+    const indexHtml = readFileSync(resolve(here, '../../' + file), 'utf8')
     const lines = indexHtml.split('\n')
     let pos = lines.findIndex((l) => l.includes('flow-through.js'))
     expect(pos).toBeGreaterThanOrEqual(0)
