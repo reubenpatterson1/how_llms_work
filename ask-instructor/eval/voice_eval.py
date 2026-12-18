@@ -99,7 +99,8 @@ def summarize(records):
     ready = [r["ms_first_chunk"] <= r["reveal_ms"] for r in timed]
     secs = sum(sum(r["chunk_seconds"]) for r in timed)
     render = sum(sum(r["chunk_render_ms"]) for r in timed) / 1000
-    rtf = round(secs / render, 3) if render else None
+    rtf_raw = secs / render if render else None
+    rtf = round(rtf_raw, 3) if render else None
     gaps = []
     for r in timed:
         k = len(r["chunk_ready_ms"])
@@ -111,9 +112,10 @@ def summarize(records):
           "ms_first_chunk_p50": pct(first, 0.5), "ms_first_chunk_p90": pct(first, 0.9),
           "ready_by_reveal_pct": _share(ready), "rtf": rtf, "joins": len(gaps), "joins_ok_pct": joins_ok,
           "max_chunk_chars": max((c for r in timed for c in r["chunk_chars"]), default=None)}
-    v1["pass"] = bool(timed and rtf is not None and v1["ms_rewrite_p50"] <= 1200 and v1["ms_rewrite_p95"] <= 2000
+    v1["pass"] = bool(timed and rtf_raw is not None and v1["ms_rewrite_p50"] <= 1200 and v1["ms_rewrite_p95"] <= 2000
                       and v1["ms_first_chunk_p50"] <= 2500 and v1["ms_first_chunk_p90"] <= 3500
-                      and v1["ready_by_reveal_pct"] >= 90 and rtf >= 2.5 and (joins_ok is None or joins_ok >= 95))
+                      and 100 * sum(ready) >= 90 * len(ready) and rtf_raw >= 2.5
+                      and 100 * sum(g <= 300 for g in gaps) >= 95 * len(gaps))
     body = [r for r in voice if r.get("body_words") is not None]
     v2 = {"n": len(body), "pass": bool(body) and all(r["body_words"] <= 60 for r in body),
           "retry_rate": _rate(sum(bool(r.get("retried")) for r in body), len(body)),
@@ -125,7 +127,7 @@ def summarize(records):
     v3 = {"n": len(seeded), "recall": recall,
           "clean_pass_rate": _rate(sum(s is None for s in cats.get("clean", [])), len(cats.get("clean", []))),
           "semantic_flip_catch_rate": recall.get("semantic_flip"),
-          "pass": bool(seeded) and all(recall.get(c) == 1.0 for c in DETERMINISTIC)}
+          "pass": bool(seeded) and all(c in cats and all(s is not None for s in cats[c]) for c in DETERMINISTIC)}
     return {"V1": v1, "V2": v2, "V3_seeded": v3}
 
 
@@ -165,8 +167,8 @@ def _read_records(paths):
 def write_packet(packet_path, input_path, answers_path):
     voice = [r for r in _read_records([input_path]) if r.get("event") == "voice"]
     written = {a["id"]: a["answer"] for a in _program_answers(answers_path)}
-    rejected = [r for r in voice if r.get("status") != "ok"]
-    passed = [r for r in voice if r.get("status") == "ok"]
+    rejected = [r for r in voice if str(r.get("status")).startswith("check_")]
+    passed = [r for r in voice if r.get("status") in ("ok", "partial")]
     chosen = random.Random(PACKET_SEED).sample(passed, min(PACKET_PASSED, len(passed)))
     lines = ["# Voice review packet (private; do not share)", "", "## Rejected", ""]
     for r in rejected:
@@ -209,6 +211,8 @@ def main(argv):
         if not packet.is_relative_to((here / "private").resolve()):
             print("voice_eval: --packet must be under eval/private/", file=sys.stderr)
             raise SystemExit(2)
+        if not args.answers:
+            parser.error("--packet needs --answers")
         if not args.summarize_input:
             parser.error("--packet needs --summarize-input")
         write_packet(packet, args.summarize_input, args.answers)
