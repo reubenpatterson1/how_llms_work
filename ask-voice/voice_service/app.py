@@ -44,12 +44,14 @@ def create_app(engine, voices: dict[str, Voice], key: str, ready: threading.Even
         sent = request.headers.get("X-Voice-Key", "")
         if not hmac.compare_digest(sent.encode(), key.encode()):
             return reply(401, "unauthorized")
-        raw = request.get_data()
         body = None
-        if len(raw) <= MAX_BODY:
+        raw = b""
+        if request.content_length is None or request.content_length <= MAX_BODY:
+            raw = request.stream.read(MAX_BODY + 1)
+        if len(raw) and len(raw) <= MAX_BODY:
             try:
                 body = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 body = None
         text = body.get("text") if isinstance(body, dict) else None
         chars = len(text) if isinstance(text, str) else 0
@@ -112,8 +114,8 @@ def build(env: Mapping[str, str], engine=None, device_count=None, spawn=None, on
         try:
             engine.load()
             ready.set()
-        except Exception:
-            log.error("model load failed")
+        except Exception as e:
+            log.error("model load failed: %s", type(e).__name__)
             (on_load_error or (lambda: os._exit(3)))()
 
     (spawn or _thread)(loader)
