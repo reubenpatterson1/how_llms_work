@@ -1,0 +1,19 @@
+[Unit]
+Description=ask-voice speech service (Ask the instructor, Phase 2)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=ec2-user
+WorkingDirectory=/mnt/qwen/tts/current
+Environment=CUDA_DEVICE_ORDER=PCI_BUS_ID
+Environment=CUDA_VISIBLE_DEVICES=@GPU@ HF_HOME=/mnt/qwen/hf-tts HF_HUB_OFFLINE=1 VOICE_DIR=/mnt/qwen/tts/voices VOICE_KEY_FILE=/mnt/qwen/tts/secrets/voice.key VOICE_BIND=@BIND@ VOICE_MODEL_REVISION=@REVISION@ PYTHONUNBUFFERED=1
+ExecStart=/mnt/qwen/tts/venv-svc/bin/gunicorn --workers 1 --threads 2 --timeout 60 --certfile /mnt/qwen/tts/tls/cert.pem --keyfile /mnt/qwen/tts/tls/key.pem --bind ${VOICE_BIND} voice_service.wsgi:app
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
