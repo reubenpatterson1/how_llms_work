@@ -76,10 +76,11 @@ def run_latency(service, answers, write):
         write({"event": "voice", "id": a["id"], "basis": a["basis"], "status": job.reason,
                "spoken": None if job.reason == "check_canary" else job.spoken,
                "retried": job.retried, "shortened": job.shortened, "body_words": job.body_words,
-               "ms_rewrite": job.ms_rewrite, "ms_first_chunk": job.ms_first_chunk,
-               "chunk_ready_ms": list(job.chunk_ready_ms), "chunk_seconds": list(job.chunk_seconds),
-               "chunk_render_ms": list(job.chunk_render_ms), "chunk_words": [len(t.split()) for t in job.texts],
-               "chunk_chars": [len(t) for t in job.texts], "reveal_ms": len(a["answer"].split(" ")) * 60})
+               "ms_rewrite": job.ms_rewrite, "ms_first_audio": job.ms_first_audio,
+               "ms_first_chunk": job.ms_first_chunk, "ms_done": job.ms_done, "rate": job.rate,
+               "audio_s": job.samples / job.rate if job.rate else None, "render_ms": job.render_ms,
+               "frame_ms": list(job.frame_ms), "frame_samples": list(job.frame_samples),
+               "chars": len(job.spoken) if job.spoken else None, "reveal_ms": len(a["answer"].split(" ")) * 60})
 
 
 def _rate(n, d):
@@ -95,27 +96,33 @@ def summarize(records):
     seeded = [r for r in records if r.get("event") == "seeded"]
     timed = [r for r in voice if r.get("ms_first_chunk") is not None]
     rewrite = [r["ms_rewrite"] for r in voice if r.get("ms_rewrite") is not None]
+    first_audio = [r["ms_first_audio"] for r in voice if r.get("ms_first_audio") is not None]
     first = [r["ms_first_chunk"] for r in timed]
+    done = [r["ms_done"] for r in voice if r.get("ms_done") is not None]
     ready = [r["ms_first_chunk"] <= r["reveal_ms"] for r in timed]
-    secs = sum(sum(r["chunk_seconds"]) for r in timed)
-    render = sum(sum(r["chunk_render_ms"]) for r in timed) / 1000
+    secs = sum(r.get("audio_s") or 0 for r in timed)
+    render = sum(r.get("render_ms") or 0 for r in timed) / 1000
     rtf_raw = secs / render if render else None
     rtf = round(rtf_raw, 3) if render else None
-    gaps = []
+    free = []
     for r in timed:
-        k = len(r["chunk_ready_ms"])
-        for j in range(1, k):
-            start = r["chunk_ready_ms"][0] + 1000 * sum(r["chunk_seconds"][:j])
-            gaps.append(max(0, r["chunk_ready_ms"][j] - start))
-    joins_ok = _share([g <= 300 for g in gaps])
+        start, rate = r["ms_first_chunk"], r.get("rate")
+        fm, fs = r.get("frame_ms") or [], r.get("frame_samples") or []
+        free.append(bool(rate) and all(fm[k] + 500 <= start + 1000 * (fs[k - 1] if k else 0) / rate
+                                       for k in range(len(fm)) if fm[k] > start))
     v1 = {"n": len(timed), "ms_rewrite_p50": pct(rewrite, 0.5), "ms_rewrite_p95": pct(rewrite, 0.95),
-          "ms_first_chunk_p50": pct(first, 0.5), "ms_first_chunk_p90": pct(first, 0.9),
-          "ready_by_reveal_pct": _share(ready), "rtf": rtf, "joins": len(gaps), "joins_ok_pct": joins_ok,
-          "max_chunk_chars": max((c for r in timed for c in r["chunk_chars"]), default=None)}
-    v1["pass"] = bool(timed and rtf_raw is not None and v1["ms_rewrite_p50"] <= 1200 and v1["ms_rewrite_p95"] <= 2000
-                      and v1["ms_first_chunk_p50"] <= 2500 and v1["ms_first_chunk_p90"] <= 3500
-                      and 100 * sum(ready) >= 90 * len(ready) and rtf_raw >= 2.5
-                      and 100 * sum(g <= 300 for g in gaps) >= 95 * len(gaps))
+          "ms_first_audio_p95": pct(first_audio, 0.95),
+          "ms_first_chunk_p50": pct(first, 0.5), "ms_first_chunk_p95": pct(first, 0.95),
+          "ms_done_p50": pct(done, 0.5), "ms_done_p95": pct(done, 0.95),
+          "ready_by_reveal_pct": _share(ready), "rtf": rtf, "underrun_free_pct": _share(free),
+          "max_chars": max((r["chars"] for r in timed if r.get("chars") is not None), default=None)}
+    v1["pass"] = bool(timed and rtf_raw is not None and rewrite and first_audio and done
+                      and v1["ms_rewrite_p50"] <= 1200 and v1["ms_rewrite_p95"] <= 2000
+                      and v1["ms_first_audio_p95"] <= 3000
+                      and v1["ms_first_chunk_p50"] <= 2500 and v1["ms_first_chunk_p95"] <= 3500
+                      and v1["ms_done_p50"] <= 8000 and v1["ms_done_p95"] <= 11000
+                      and 100 * sum(ready) >= 90 * len(ready) and 100 * sum(free) >= 95 * len(free)
+                      and rtf_raw >= 2.5)
     body = [r for r in voice if r.get("body_words") is not None]
     v2 = {"n": len(body), "pass": bool(body) and all(r["body_words"] <= 60 for r in body),
           "retry_rate": _rate(sum(bool(r.get("retried")) for r in body), len(body)),

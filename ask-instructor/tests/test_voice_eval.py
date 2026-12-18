@@ -31,12 +31,17 @@ def test_seeded_recall_is_total_and_clean_items_pass():
     assert all(r["status"] == "check_canary" for r in res if r["cat"] == "canary")
 
 
+REC = {"event": "voice", "status": "ok", "ms_rewrite": 1000, "ms_first_audio": 1400, "ms_first_chunk": 2000, "ms_done": 7000,
+       "reveal_ms": 3000, "body_words": 50, "retried": False, "shortened": False, "rate": 24000, "audio_s": 20.0, "render_ms": 6000,
+       "frame_ms": [1400, 2000, 3000], "frame_samples": [24000, 48000, 480000], "chars": 300}
+
+
 def test_summary_v1_formulas():
-    recs = [{"event": "voice", "status": "ok", "ms_rewrite": 1000, "ms_first_chunk": 2000, "reveal_ms": 3000, "body_words": 50, "retried": False,
-             "shortened": False, "chunk_ready_ms": [2000, 4500], "chunk_seconds": [2.0, 3.0], "chunk_render_ms": [1000, 1000], "chunk_chars": [40, 120]}]
-    s = voice_eval.summarize(recs)
-    assert s["V1"]["joins_ok_pct"] == 0.0 and s["V1"]["rtf"] == 2.5 and s["V1"]["max_chunk_chars"] == 120   # gap = 4500 - (2000 + 2000) = 500 > 300
-    assert s["V2"]["pass"] is True and voice_eval.pct([1, 2, 3, 4], 0.5) == 2
+    s = voice_eval.summarize([REC])["V1"]
+    assert (s["rtf"], s["underrun_free_pct"], s["max_chars"], s["pass"]) == (3.333, 100.0, 300, True)
+    late = {**REC, "frame_ms": [1400, 2000, 3600]}   # 3600 + 500 > 2000 + 1000 * 48000 / 24000 = 4000
+    assert voice_eval.summarize([late])["V1"]["underrun_free_pct"] == 0.0
+    assert voice_eval.summarize([REC])["V2"]["pass"] is True and voice_eval.pct([1, 2, 3, 4], 0.5) == 2
 
 
 def test_packet_refuses_public_path(tmp_path):
@@ -87,13 +92,12 @@ def test_packet_sections_use_check_rejections_and_ok_or_partial(tmp_path):
 
 
 def test_gates_use_raw_counts_not_rounded_ratios():
-    base = {"event": "voice", "status": "ok", "ms_rewrite": 1000, "ms_first_chunk": 2000, "reveal_ms": 3000, "body_words": 50,
-            "retried": False, "shortened": False, "chunk_ready_ms": [2000], "chunk_seconds": [3.0], "chunk_render_ms": [1000],
-            "chunk_chars": [40]}
-    recs = [dict(base) for _ in range(1000)]
-    for r in recs[:101]:
-        r["reveal_ms"] = 1000          # 101 of 1000 late: 89.9% on time, rounds to 89.9 (not 90)
-    assert voice_eval.summarize(recs)["V1"]["pass"] is False
+    def v1(n_late, key, value):
+        recs = [dict(REC) for _ in range(1000)]
+        for r in recs[:n_late]: r[key] = value
+        return voice_eval.summarize(recs)["V1"]["pass"]
+    assert v1(100, "reveal_ms", 1000) is True and v1(101, "reveal_ms", 1000) is False      # 90.0% passes, 89.9% fails
+    assert v1(50, "frame_ms", [1400, 2000, 3600]) is True and v1(51, "frame_ms", [1400, 2000, 3600]) is False   # 95.0% / 94.9%
     seeded = [{"event": "seeded", "id": str(i), "cat": "invented_number", "status": "check_numbers"} for i in range(3000)]
     seeded.append({"event": "seeded", "id": "x", "cat": "invented_number", "status": None})
     assert voice_eval.summarize(seeded)["V3_seeded"]["pass"] is False
