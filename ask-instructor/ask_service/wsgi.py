@@ -37,6 +37,7 @@ def build_deps(settings: Settings) -> Deps:
 logging.basicConfig(level=logging.INFO)
 _deps = build_deps(from_env())
 app = create_app(_deps)
+# Never run gunicorn with --preload: the voice pool and render threads would not survive the fork.
 if _deps.voice is not None:
     _deps.voice.start()
 threading.Thread(target=_deps.transcriber.warm, daemon=True).start()

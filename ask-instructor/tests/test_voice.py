@@ -444,3 +444,18 @@ def test_log_write_error_does_not_escape(runtime, tmp_path, monkeypatch, caplog)
     assert "OperationalError" in caplog.text and "secret" not in caplog.text
     j2 = v.submit(ANA, row(db), SL)   # supersede loop path: j2 is pending, no exception either
     assert v.status(j2, "Ana", 1)["state"] in ("pending", "off")
+
+
+def test_start_is_idempotent(runtime, tmp_path, monkeypatch):
+    import ask_service.voice as voice_mod
+    started = []
+    class FakeThread:
+        def __init__(self, *a, **kw): pass
+        def start(self): started.append(1)
+    monkeypatch.setattr(voice_mod.threading, "Thread", FakeThread)
+    v = VoiceService("1", FakeGemma([GOOD]), FakeSpeech(), runtime, LogDB(tmp_path / "l.db"), "gemma4")
+    v.start(); pool = v._pool; v.start()
+    try:
+        assert v._pool is pool and started == [1]
+    finally:
+        pool.shutdown(wait=True)

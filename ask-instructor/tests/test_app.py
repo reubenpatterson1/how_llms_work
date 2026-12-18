@@ -432,9 +432,17 @@ def test_speech_routes(deps):
     r = c.get(f"/speech?id={sid}", headers=H); assert (r.status_code, r.get_json(), r.headers["Cache-Control"]) == (200, READY, "no-store")
     r = c.get(f"/speech?id={sid}&from=0", headers=H); assert (r.status_code, r.mimetype, r.data) == (200, "application/octet-stream", b"PCMDATA!")
     r = c.get(f"/speech?id={sid}&from=4", headers=H); assert (r.status_code, r.data) == (200, b"")
-    for q in [f"id={sid}&from=5", f"id={sid}&from=-1", f"id={sid}&from=x", f"id={sid}&from=01", f"id={sid}&from=", "id=nope", "id=nope&from=0"]:
+    for q in [f"id={sid}&from=5", f"id={sid}&from=-1", f"id={sid}&from=x", f"id={sid}&from=01", f"id={sid}&from=", "id=nope", "id=nope&from=0",
+              f"id={sid}&from=%D9%A1", f"id={sid}&from=%2B1", f"id={sid}&from=0%0A"]:
         r = c.get(f"/speech?{q}", headers=H); assert (r.status_code, r.get_json()) == (404, {"error": "gone"}), q
     r = c.get(f"/speech?id={sid}", headers={**H, "X-Ask-Invite": "OWNER"}); assert r.status_code == 404
+    r = c.get(f"/speech?id={sid}&from=0", headers={**H, "X-Ask-Invite": "OWNER"}); assert (r.status_code, r.get_json()) == (404, {"error": "gone"})
+    r = c.get(f"/speech?id={sid}&from=0", headers=H)
+    assert (r.headers["Cache-Control"], r.headers["Content-Length"]) == ("no-store", "8")
+    for hdrs in ({"X-Ask-Key": K}, {"X-Ask-Key": K, "X-Ask-Invite": "nope"}):
+        r = c.get(f"/speech?id={sid}", headers=hdrs); assert (r.status_code, r.get_json()) == (404, {"error": "gone"})
+    for n in (13, 5000):
+        r = c.get(f"/speech?id={sid}&from={'1' * n}", headers=H); assert (r.status_code, r.get_json()) == (404, {"error": "gone"}), n
     deps.voice = None; assert create_app(deps).test_client().get(f"/speech?id={sid}", headers=H).status_code == 404
 
 
@@ -442,3 +450,89 @@ def test_speech_p_marks_first_play_and_slices_never_mark(deps):
     fv = FakeVoice(); c = with_voice(deps, fv); sid = "s" * 32
     for q in ["", "&p=1", "&p=2", "&p=yes", "&from=0&p=1"]: c.get(f"/speech?id={sid}{q}", headers=H)
     assert [x for x in fv.calls if x[0] in ("status", "slice")] == [("status", None), ("status", 1), ("status", 2), ("status", None), ("slice", 0)]
+
+
+def test_answer_requested_false_when_voice_missing_or_false(deps):
+    fv = FakeVoice(decide="not_requested"); c = with_voice(deps, fv)
+    for body in (BODY, {**BODY, "voice": False}):
+        deps.gemma.replies = [PICK, OK]; assert c.post("/answer", headers=H, json=body).status_code == 200
+    assert [x[2] for x in fv.calls if x[0] == "decide"] == [False, False]
+
+
+class RaisingVoice(FakeVoice):
+    def __init__(self, **raising):
+        super().__init__(); self.raising = raising
+    def _maybe(self, name):
+        if name in self.raising: raise RuntimeError("secret")
+    def available_for(self, inv): self._maybe("available_for"); return True
+    def decide(self, inv, requested, checked): self._maybe("decide"); return super().decide(inv, requested, checked)
+    def submit(self, inv, row_id, checked): self._maybe("submit"); return super().submit(inv, row_id, checked)
+
+
+V1 = {"id", "in_scope", "basis", "answer", "citations"}
+
+
+def test_me_survives_voice_exception(deps, caplog):
+    c = with_voice(deps, RaisingVoice(available_for=1))
+    with caplog.at_level(logging.WARNING, logger="ask_service"):
+        r = c.get("/me?module=part4", headers=H)
+    assert (r.status_code, r.get_json()["voice"]) == (200, False) and "secret" not in caplog.text
+
+
+def test_answer_survives_decide_exception(deps, caplog):
+    c = with_voice(deps, RaisingVoice(decide=1)); deps.gemma.replies = [PICK, OK]
+    with caplog.at_level(logging.WARNING, logger="ask_service"):
+        r = c.post("/answer", headers=H, json={**BODY, "voice": True})
+    assert r.status_code == 200 and set(r.get_json()) == V1 and "secret" not in caplog.text
+    assert deps.logdb.recent()[0]["voice_status"] == "unhealthy"
+
+
+def test_answer_survives_submit_exception(deps, caplog):
+    c = with_voice(deps, RaisingVoice(submit=1)); deps.gemma.replies = [PICK, OK]
+    with caplog.at_level(logging.WARNING, logger="ask_service"):
+        r = c.post("/answer", headers=H, json={**BODY, "voice": True})
+    assert r.status_code == 200 and set(r.get_json()) == V1 and "secret" not in caplog.text
+    assert deps.logdb.recent()[0]["voice_status"] == "busy"
+
+
+def _voice_data_dir(tmp_path, built_pack, monkeypatch, key=True):
+    data = tmp_path / "datadir"
+    shutil.copytree(built_pack, data / "packs" / "part4")
+    (data / "rules.txt").write_text("Rules for {label}.\n{answer_policy}\n")
+    (data / "service.key").write_text("k" * 32 + "\n")
+    (data / "voice").mkdir()
+    (data / "voice" / "cert.pem").write_text("not a real cert\n")
+    if key:
+        (data / "voice.key").write_text("SENTINEL_NOT_A_REAL_KEY_000".ljust(40, "0") + "\n")
+    for k, v in {"ASK_DATA_DIR": str(data), "ASK_STT": "off", "ASK_VOICE": "1",
+                 "ASK_VOICE_URL": "https://127.0.0.1:8450"}.items():
+        monkeypatch.setenv(k, v)
+
+
+def test_wsgi_builds_and_starts_voice_once(tmp_path, built_pack, monkeypatch):
+    from ask_service.voice import VoiceService
+    starts = []
+    monkeypatch.setattr(VoiceService, "start", lambda self: starts.append(self))
+    _voice_data_dir(tmp_path, built_pack, monkeypatch)
+    sys.modules.pop("ask_service.wsgi", None)
+    try:
+        wsgi = importlib.import_module("ask_service.wsgi")
+        assert wsgi._deps.voice is not None and starts == [wsgi._deps.voice]
+    finally:
+        sys.modules.pop("ask_service.wsgi", None)
+
+
+def test_wsgi_without_voice_key_still_imports(tmp_path, built_pack, monkeypatch):
+    _voice_data_dir(tmp_path, built_pack, monkeypatch, key=False)
+    sys.modules.pop("ask_service.wsgi", None)
+    try:
+        wsgi = importlib.import_module("ask_service.wsgi")
+        assert wsgi._deps.voice is None
+    finally:
+        sys.modules.pop("ask_service.wsgi", None)
+
+
+def test_dockerfile_cmd_never_preloads_or_reloads():
+    from pathlib import Path
+    cmd = [l for l in (Path(__file__).parent.parent / "Dockerfile").read_text().splitlines() if l.startswith("CMD")]
+    assert len(cmd) == 1 and "--preload" not in cmd[0] and "--reload" not in cmd[0]

@@ -130,12 +130,18 @@ def create_app(deps: Deps) -> Flask:
         if inv is None or (pack is None and entry is None):
             return jsonify({"allowed": False})
         label, no_ask = (pack.label, pack.no_ask()) if pack is not None else (entry.label, list(entry.no_ask))
+        voice_ok = False
+        if deps.voice is not None:
+            try:
+                voice_ok = bool(deps.voice.available_for(inv))
+            except Exception as exc:
+                log.warning("voice available_for failed: %s", type(exc).__name__)
         return jsonify({"allowed": True, "ready": deps.gemma.ready(),
                         "widget": f"/ask-instructor/widget.js?v={deps.settings.widget_version}",
                         "label": label, "no_ask": no_ask,
                         "cross_part": bool(deps.settings.router and len(rt.packs) > 1),
                         "has_pack": pack is not None,
-                        "voice": bool(deps.voice is not None and deps.voice.available_for(inv))})
+                        "voice": voice_ok})
 
     @app.post("/transcribe")
     def transcribe():
@@ -282,7 +288,14 @@ def create_app(deps: Deps) -> Flask:
                         retried=result.retried, **route_fields)
         checked = result.checked
         extra_slide = f"{result.extra[0]}/{result.extra[1]}:{result.extra[2]}" if result.extra is not None else None
-        voice_status = deps.voice.decide(inv, requested, checked) if deps.voice is not None else "off_setting"
+        if deps.voice is None:
+            voice_status = "off_setting"
+        else:
+            try:
+                voice_status = deps.voice.decide(inv, requested, checked)
+            except Exception as exc:
+                log.warning("voice decide failed: %s", type(exc).__name__)
+                voice_status = "unhealthy"
         row_id = deps.logdb.add(**fields, voice_status=voice_status, answer=checked.answer, in_scope=checked.in_scope,
                                 basis=checked.basis, citations=list(checked.citations),
                                 extra_slide=extra_slide, ms_pick=result.ms_pick,
@@ -300,9 +313,16 @@ def create_app(deps: Deps) -> Flask:
         response = {"id": row_id, "in_scope": checked.in_scope, "basis": checked.basis,
                     "answer": checked.answer, "citations": citations}
         if voice_status is None:
-            speech_id = deps.voice.submit(inv, row_id, checked)
+            try:
+                speech_id = deps.voice.submit(inv, row_id, checked)
+            except Exception as exc:
+                log.warning("voice submit failed: %s", type(exc).__name__)
+                speech_id = None
             if speech_id is None:
-                deps.logdb.update_voice(row_id, voice_status="busy")
+                try:
+                    deps.logdb.update_voice(row_id, voice_status="busy")
+                except Exception as exc:
+                    log.warning("voice log update failed: %s", type(exc).__name__)
             else:
                 response["speech_id"] = speech_id
         return jsonify(response)
@@ -317,7 +337,7 @@ def create_app(deps: Deps) -> Flask:
         speech_id = request.args.get("id", "")
         start = request.args.get("from")
         if start is not None:
-            if not re.fullmatch(r"(0|[1-9][0-9]*)", start):
+            if not re.fullmatch(r"(0|[1-9][0-9]{0,11})", start):
                 return _error("gone", 404)
             pcm = deps.voice.slice(speech_id, inv.name, int(start))
             if pcm is None:

@@ -508,6 +508,8 @@ class VoiceService:
                 time.sleep(0.1)
 
     def start(self) -> None:
+        if self._pool is not None:
+            return
         self._pool = ThreadPoolExecutor(REWRITE_WORKERS)
         threading.Thread(target=self._render_loop, daemon=True).start()
         self.speech.healthy()
