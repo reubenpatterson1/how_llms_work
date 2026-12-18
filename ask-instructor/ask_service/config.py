@@ -37,6 +37,12 @@ def from_env(env: Mapping[str, str] = os.environ) -> Settings:
     router_timeout = float(env.get("ASK_ROUTER_TIMEOUT", "3.0"))
     if not (math.isfinite(router_timeout) and router_timeout > 0):
         raise ValueError("ASK_ROUTER_TIMEOUT must be > 0")
+    voice = env.get("ASK_VOICE", "0")
+    if voice not in ("0", "owner", "1"):
+        raise ValueError(f"ASK_VOICE must be 0, owner or 1, got {voice!r}")
+    voice_judge = env.get("ASK_VOICE_JUDGE", "0")
+    if voice_judge not in ("0", "1"):
+        raise ValueError(f"ASK_VOICE_JUDGE must be 0 or 1, got {voice_judge!r}")
     return Settings(
         data_dir=Path(env.get("ASK_DATA_DIR", "/data")),
         gemma_url=env.get("ASK_GEMMA_URL", "http://127.0.0.1:8000/v1"),
@@ -50,4 +56,7 @@ def from_env(env: Mapping[str, str] = os.environ) -> Settings:
         context_tokens=int(env.get("ASK_CONTEXT_TOKENS", "32768")),
         chars_per_token=float(env.get("ASK_CHARS_PER_TOKEN", "3.2")),
         image_tokens=int(env.get("ASK_IMAGE_TOKENS", "1600")),
+        voice=voice,
+        voice_url=env.get("ASK_VOICE_URL", "").strip(),
+        voice_judge=voice_judge == "1",
     )

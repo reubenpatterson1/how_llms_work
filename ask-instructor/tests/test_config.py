@@ -35,3 +35,16 @@ def test_new_overrides():
 def test_bad_values_raise(env):
     with pytest.raises(ValueError):
         from_env(env)
+
+
+def test_voice_settings():
+    s = from_env({}); assert (s.voice, s.voice_url, s.voice_judge) == ("0", "", False)
+    s = from_env({"ASK_VOICE": "owner", "ASK_VOICE_URL": " https://10.0.0.5:8450 ", "ASK_VOICE_JUDGE": "1", "ASK_WIDGET_VERSION": "3"})
+    assert (s.voice, s.voice_url, s.voice_judge, s.widget_version) == ("owner", "https://10.0.0.5:8450", True, "3")
+    d = Settings(data_dir=Path("/d"), gemma_url="u", gemma_model="m", widget_version="1", second_image=True, stt="off")
+    assert (d.voice, d.voice_url, d.voice_judge) == ("0", "", False)
+
+
+@pytest.mark.parametrize("env", [{"ASK_VOICE": "2"}, {"ASK_VOICE": "yes"}, {"ASK_VOICE": "OWNER"}, {"ASK_VOICE_JUDGE": "x"}])
+def test_bad_voice_values_raise(env):
+    with pytest.raises(ValueError): from_env(env)

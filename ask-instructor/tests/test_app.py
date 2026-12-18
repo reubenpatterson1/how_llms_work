@@ -6,8 +6,10 @@ import shutil
 import sys
 from dataclasses import replace
 
+import pytest
 from flask import Flask
 
+from ask_service.app import create_app
 from ask_service.checks import LEAD_IN
 from ask_service.config import from_env
 from ask_service.gemma import GemmaError
@@ -35,7 +37,7 @@ def test_key_required(client):
 def test_me(client):
     j = client.get("/me?module=part4", headers=H).get_json()
     assert j == {"allowed": True, "ready": True, "widget": "/ask-instructor/widget.js?v=1",
-                 "label": "Module 4", "no_ask": ["s18"], "cross_part": False, "has_pack": True}
+                 "label": "Module 4", "no_ask": ["s18"], "cross_part": False, "has_pack": True, "voice": False}
     assert client.get("/me?module=part4", headers={**H, "X-Ask-Invite": "nope"}).get_json() == {"allowed": False}
     assert client.get("/me?module=part9", headers=H).get_json() == {"allowed": False}
 
@@ -329,7 +331,7 @@ def test_answer_response_keeps_v1_fields(client, deps):
 
 def test_me_packless(client2):
     assert client2.get("/me?module=part5", headers=H).get_json() == {"allowed": True, "ready": True,
-        "widget": "/ask-instructor/widget.js?v=1", "label": "Part 5", "no_ask": ["quiz"], "cross_part": True, "has_pack": False}
+        "widget": "/ask-instructor/widget.js?v=1", "label": "Part 5", "no_ask": ["quiz"], "cross_part": True, "has_pack": False, "voice": False}
     assert client2.get("/me?module=part4", headers=H).get_json()["cross_part"] is True
 
 
@@ -372,3 +374,71 @@ def test_failed_answer_logs_route_fields(client2, deps2):
 
 def test_answer_unknown_module(client2):
     assert client2.post("/answer", headers=H, json={**BODY, "module": "part9"}).status_code == 400
+
+
+READY = {"state": "ready", "samples": 4, "rate": 24000, "audio_ms": 0, "done": True}
+
+
+class FakeVoice:
+    def __init__(self, decide=None, sid="s" * 32, avail=True): self.d, self.sid, self.avail, self.calls = decide, sid, avail, []
+    def available_for(self, inv): return self.avail
+    def decide(self, inv, requested, checked): self.calls.append(("decide", inv.name, requested, checked.basis)); return self.d
+    def submit(self, inv, row_id, checked):
+        self.calls.append(("submit", row_id, self.limiter.start(inv.code, counted=False))); self.limiter.finish(inv.code); return self.sid
+    def status(self, sid, name, played=None):
+        self.calls.append(("status", played)); return READY if (sid, name) == (self.sid, "Ana") else None
+    def slice(self, sid, name, start):
+        self.calls.append(("slice", start)); return b"PCMDATA!"[2 * start:] if (sid, name) == (self.sid, "Ana") and start <= 4 else None
+
+
+def with_voice(deps, fv): fv.limiter = deps.limiter; deps.voice = fv; return create_app(deps).test_client()
+
+
+def test_me_voice_flag(deps):
+    assert with_voice(deps, FakeVoice()).get("/me?module=part4", headers=H).get_json()["voice"] is True
+    deps.voice = None; assert create_app(deps).test_client().get("/me?module=part4", headers=H).get_json()["voice"] is False
+
+
+@pytest.mark.parametrize("bad", [1, "true", None, {}])
+def test_answer_voice_must_be_bool(client, bad):
+    assert client.post("/answer", headers=H, json={**BODY, "voice": bad}).status_code == 400
+
+
+def test_answer_without_voice_service_logs_off_setting(client, deps):
+    deps.gemma.replies = [PICK, OK]; j = client.post("/answer", headers=H, json={**BODY, "voice": True}).get_json()
+    assert "speech_id" not in j and deps.logdb.recent()[0]["voice_status"] == "off_setting"
+
+
+def test_answer_queues_after_limiter_and_returns_speech_id(deps):
+    fv = FakeVoice(); c = with_voice(deps, fv); deps.gemma.replies = [PICK, OK]
+    j = c.post("/answer", headers=H, json={**BODY, "voice": True}).get_json()
+    assert j["speech_id"] == "s" * 32 and set(j) == {"id", "in_scope", "basis", "answer", "citations", "speech_id"}
+    assert fv.calls[0] == ("decide", "Ana", True, "slides") and fv.calls[1] == ("submit", j["id"], None)
+    assert deps.logdb.recent()[0]["voice_status"] is None
+
+
+def test_answer_ineligible_and_busy(deps):
+    c = with_voice(deps, FakeVoice(decide="not_requested")); deps.gemma.replies = [PICK, OK]
+    j = c.post("/answer", headers=H, json=BODY).get_json()
+    assert "speech_id" not in j and deps.logdb.recent()[0]["voice_status"] == "not_requested"
+    c = with_voice(deps, FakeVoice(sid=None)); deps.gemma.replies = [PICK, OK]
+    assert "speech_id" not in c.post("/answer", headers=H, json={**BODY, "voice": True}).get_json()
+    assert deps.logdb.recent()[0]["voice_status"] == "busy"
+
+
+def test_speech_routes(deps):
+    fv = FakeVoice(); c = with_voice(deps, fv); sid = "s" * 32
+    assert c.get(f"/speech?id={sid}", headers={"X-Ask-Invite": "TESTER"}).status_code == 401
+    r = c.get(f"/speech?id={sid}", headers=H); assert (r.status_code, r.get_json(), r.headers["Cache-Control"]) == (200, READY, "no-store")
+    r = c.get(f"/speech?id={sid}&from=0", headers=H); assert (r.status_code, r.mimetype, r.data) == (200, "application/octet-stream", b"PCMDATA!")
+    r = c.get(f"/speech?id={sid}&from=4", headers=H); assert (r.status_code, r.data) == (200, b"")
+    for q in [f"id={sid}&from=5", f"id={sid}&from=-1", f"id={sid}&from=x", f"id={sid}&from=01", f"id={sid}&from=", "id=nope", "id=nope&from=0"]:
+        r = c.get(f"/speech?{q}", headers=H); assert (r.status_code, r.get_json()) == (404, {"error": "gone"}), q
+    r = c.get(f"/speech?id={sid}", headers={**H, "X-Ask-Invite": "OWNER"}); assert r.status_code == 404
+    deps.voice = None; assert create_app(deps).test_client().get(f"/speech?id={sid}", headers=H).status_code == 404
+
+
+def test_speech_p_marks_first_play_and_slices_never_mark(deps):
+    fv = FakeVoice(); c = with_voice(deps, fv); sid = "s" * 32
+    for q in ["", "&p=1", "&p=2", "&p=yes", "&from=0&p=1"]: c.get(f"/speech?id={sid}{q}", headers=H)
+    assert [x for x in fv.calls if x[0] in ("status", "slice")] == [("status", None), ("status", 1), ("status", 2), ("status", None), ("slice", 0)]
