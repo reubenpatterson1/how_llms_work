@@ -153,12 +153,13 @@ def test_install_gpu_guard_fails_closed(tmp_path, out, rc):
     env = fake_env(tmp_path); env["FAKE_GPU_OUT"] = out; env["FAKE_GPU_RC"] = rc
     r, o = run_tty(["bash", INSTALL, *ARGS(tmp_path)], [], env)
     assert r == 2 and not (tmp_path / "root" / "releases").exists()
+    assert ("cannot query GPU" if rc == "1" else "unexpected nvidia-smi output") in o
 
 
 def test_install_gpu_guard_refuses_missing_nvidia_smi(tmp_path):
-    env = fake_env(tmp_path); env["PATH"] = "/usr/bin:/bin"
+    env = fake_env(tmp_path); (tmp_path / "fakebin" / "nvidia-smi").unlink()
     r, o = run_tty(["bash", INSTALL, *ARGS(tmp_path)], [], env)
-    assert r == 2 and not (tmp_path / "root" / "releases").exists()
+    assert r == 2 and not (tmp_path / "root" / "releases").exists() and "cannot query GPU" in o
 
 
 def test_install_accepts_private_bind(tmp_path):
