@@ -52,7 +52,7 @@ OLD = ("id", "ts", "invite_name", "learner", "module", "source", "slide_id", "st
 
 
 def test_column_order_is_append_only():
-    assert COLUMNS[:21] == OLD and COLUMNS[21:] == ("basis", "route_status", "route_parts", "parts_used", "budget", "shrinks", "ms_route")
+    assert COLUMNS[:21] == OLD and COLUMNS[21:28] == ("basis", "route_status", "route_parts", "parts_used", "budget", "shrinks", "ms_route")
 
 
 def test_new_columns_roundtrip(tmp_path):
@@ -106,3 +106,35 @@ def test_concurrent_migration_of_old_file(tmp_path):
         assert errors == []
         with closing(sqlite3.connect(p)) as c:
             assert [r[1] for r in c.execute("PRAGMA table_info(questions)")] == list(COLUMNS)
+
+
+PHASE1 = COLUMNS[:28]
+VOICE = ("spoken", "voice_status", "voice_retried", "voice_shortened", "ms_rewrite", "ms_first_chunk", "voice_played")
+
+def test_voice_columns_appended():
+    assert COLUMNS[28:] == VOICE and PHASE1[-1] == "ms_route" and len(COLUMNS) == 35
+
+def test_voice_migration_idempotent(tmp_path):
+    p = tmp_path / "l.db"
+    with closing(sqlite3.connect(p)) as c:
+        c.execute("CREATE TABLE questions (id TEXT PRIMARY KEY, %s)" % ", ".join(f"{n} TEXT" for n in PHASE1[1:]))
+        c.execute("INSERT INTO questions (id, invite_name) VALUES ('x', 'Ana')"); c.commit()
+    LogDB(p); db = LogDB(p)
+    with closing(sqlite3.connect(p)) as c:
+        assert [r[1] for r in c.execute("PRAGMA table_info(questions)")] == list(COLUMNS)
+    r = db.recent()[0]; assert (r["invite_name"], r["spoken"], r["voice_played"]) == ("Ana", None, None)
+
+def test_update_voice(tmp_path):
+    db = LogDB(tmp_path / "l.db"); a = db.add(invite_name="Ana", module="part4", voice_status=None)
+    assert db.update_voice(a, spoken="Hi there.", voice_status="ok", voice_retried=True, voice_shortened=False, ms_rewrite=900, ms_first_chunk=2100) is True
+    assert db.update_voice(a, voice_played=1) is True
+    r = db.recent()[0]
+    assert (r["spoken"], r["voice_status"], r["voice_retried"], r["voice_shortened"], r["ms_rewrite"], r["ms_first_chunk"], r["voice_played"]) == (
+        "Hi there.", "ok", True, False, 900, 2100, True)
+    assert db.update_voice("nope", voice_status="ok") is False
+    b = db.add(invite_name="Bo", module="part4", voice_status="off_setting"); assert db.recent()[0]["voice_status"] == "off_setting"
+
+@pytest.mark.parametrize("bad", [{"answer": "x"}, {"rating": "up"}, {"id": "x"}, {}])
+def test_update_voice_rejects_other_columns(tmp_path, bad):
+    db = LogDB(tmp_path / "l.db"); a = db.add(invite_name="Ana", module="part4")
+    with pytest.raises(TypeError): db.update_voice(a, **bad)
