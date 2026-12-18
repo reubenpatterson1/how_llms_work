@@ -279,6 +279,8 @@ class VoiceService:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._pool: ThreadPoolExecutor | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
 
     def _schedule_pool(self, fn) -> None:
         self._pool.submit(fn)
@@ -500,7 +502,7 @@ class VoiceService:
             return bytes(job.pcm[2 * start:2 * job.samples])
 
     def _render_loop(self) -> None:
-        while True:
+        while not self._stop.is_set():
             try:
                 self.render_next(timeout=1.0)
             except Exception as exc:
@@ -511,8 +513,19 @@ class VoiceService:
         if self._pool is not None:
             return
         self._pool = ThreadPoolExecutor(REWRITE_WORKERS)
-        threading.Thread(target=self._render_loop, daemon=True).start()
+        self._thread = threading.Thread(target=self._render_loop, daemon=True)
+        self._thread.start()
         self.speech.healthy()
+
+    def stop(self, timeout: float = 5.0) -> bool:
+        """Stop the render loop (used by the eval harness); True if its thread has ended."""
+        self._stop.set()
+        with self._lock:
+            self._cond.notify_all()
+        if self._thread is not None:
+            self._thread.join(timeout)
+            return not self._thread.is_alive()
+        return True
 
 
 def build_voice(settings, runtime, gemma, logdb, key_path: Path | None = None,

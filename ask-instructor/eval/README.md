@@ -92,16 +92,33 @@ It selects Part 4 questions that were out of scope and had no error, newest firs
 
 ## Voice
 
-`voice_eval.py` drives the committed ask app in-process (throwaway invites, log and service key; never `<data>/invites.tsv`, `service.key` or the live log) and `run_voice_eval.sh` pipes it into a container of the new image on staging. Extra needs: `ASK_VOICE_URL=https://<ipv4>:8450`, `<data>/voice.key` and `<data>/voice/cert.pem` (mounted read-only as separate files). Run order (B4):
+`voice_eval.py` drives the committed ask app in-process (throwaway invites, log and service key; never `<data>/invites.tsv`, `service.key` or the live log) and `run_voice_eval.sh` pipes it into a container of the new image on staging. Extra needs: `ASK_VOICE_URL=https://<ipv4>:8450`, `<data>/voice.key` and `<data>/voice/cert.pem` (mounted read-only as separate files).
+
+Run outside class hours: the container shares the live model server (it uses the default `ASK_GEMMA_URL`). `load` accepts `--learners 1..12` and `--duration` above 0 and at most 900 seconds; anything else exits 2.
+
+Run order (plan B4 step 3):
 
 ```
-eval/run_voice_eval.sh v-lat eval/results/v-latency.jsonl --mode latency --answers eval/results/e2-gemma.jsonl
-eval/run_voice_eval.sh v-seed eval/results/v-seeded.jsonl --mode seeded --judge
-eval/run_voice_eval.sh v-flt eval/results/v-fault-503.jsonl --mode faults --fault 503   # also stopped, slow, stall, garbage, rewrite_timeout, check
-eval/run_voice_eval.sh v-load eval/results/v-load.jsonl --mode load --learners 8 --voice on --duration 60   # then --voice off
-eval/run_voice_eval.sh v-kill eval/results/v-kill.jsonl --mode killswitch --voice-mode 0   # then 1 with the speech service stopped
-eval/run_voice_eval.sh v-leak eval/results/v-leak.jsonl --mode leak
-python3 eval/voice_eval.py --summarize eval/results/v-latency.jsonl eval/results/v-seeded.jsonl
+eval/run_voice_eval.sh lat eval/results/voice-latency.jsonl --mode latency --answers eval/results/e2-voice.jsonl
+eval/run_voice_eval.sh seeded eval/results/voice-seeded.jsonl --mode seeded            # add --judge once
+python3 eval/voice_eval.py --summarize-input eval/results/voice-latency.jsonl --answers eval/results/e2-voice.jsonl --packet eval/private/voice-review.md
+eval/run_voice_eval.sh flt eval/results/voice-fault-503.jsonl --mode faults --fault 503   # also stopped, slow, stall, garbage, rewrite_timeout, check
+eval/run_voice_eval.sh load8 eval/results/voice-load8.jsonl --mode load --learners 8 --voice on --duration 300   # then --learners 12
+```
+
+V7 (Phase 1 gates while voice is under load): run Phase 1 `eval/run_eval.sh e1 ... --mode concurrent` and `e2 ...` while this runs in parallel, then score as the Phase 1 runbook says (P7 and P7b within +10% of a voice-off run in the same session; use `--voice off` for that run):
+
+```
+eval/run_voice_eval.sh v7 eval/results/voice-v7-load.jsonl --mode load --learners 12 --voice on --duration 900
+eval/run_voice_eval.sh leak eval/results/voice-leak.jsonl --mode leak
+```
+
+V6 (kill switches): note the time, run `--mode killswitch --voice-mode 0`, check on the node that `journalctl -u ask-voice --since "<time>" | grep -c "render status="` and `grep -c "stream status="` print 0. Then the user stops the speech service (`sudo systemctl stop ask-voice`), runs `--mode killswitch --voice-mode 1` (expect `me_voice` false, no `speech_id`, statuses `unhealthy`), and starts it again:
+
+```
+eval/run_voice_eval.sh kill0 eval/results/voice-kill0.jsonl --mode killswitch --voice-mode 0
+eval/run_voice_eval.sh kill1 eval/results/voice-kill1.jsonl --mode killswitch --voice-mode 1
+python3 eval/voice_eval.py --summarize eval/results/voice-*.jsonl
 ```
 
 Fault runs record the text replies with voice off, then replay them with voice on, so `same_text` compares identical text. Load reports `busy_pct` and first-chunk p50/p95 (reported, not gated, V5). The leak run prints only booleans, never the canary.

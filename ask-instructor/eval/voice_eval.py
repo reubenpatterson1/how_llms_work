@@ -30,6 +30,8 @@ POLL_DEADLINE_S = 20
 LOAD_SEED = 20261216
 KILLSWITCH_QUESTIONS = 10
 N_INVITES = 12
+MAX_LEARNERS = N_INVITES
+MAX_DURATION_S = 900
 TEST_VOICE_URL = "https://127.0.0.1:9"
 HEADERS_BASE = {"X-Requested-With": "ask-instructor"}
 
@@ -175,8 +177,10 @@ def emit_program(eval_dir, answers_path):
     eval_dir = Path(eval_dir)
     user = eval_dir / "user_questions.json"
     items = harness.merge_questions(eval_dir / "questions.json", user if user.is_file() else None, None)
+    seeded = json.loads((eval_dir / "voice_seeded.json").read_text())["items"]
     return ("import json\nEMBEDDED_QUESTIONS = json.loads(" + repr(json.dumps(items)) + ")\n"
             + "EMBEDDED_ANSWERS = json.loads(" + repr(json.dumps(_program_answers(answers_path))) + ")\n"
+            + "EMBEDDED_SEEDED = json.loads(" + repr(json.dumps(seeded)) + ")\n"
             + Path(__file__).read_text())
 
 
@@ -317,7 +321,7 @@ class _SpeechFault:
 
 
 def app_under_test(settings, runtime, gemma, speech_wrap=None, gemma_wrap=None, voice_mode="1", key_path=None,
-                   cert_path=None, tmp=None):
+                   cert_path=None, *, tmp):
     """Build the real app in-process on throwaway state: temp invites, temp log, random service key."""
     import dataclasses
 
@@ -328,7 +332,7 @@ def app_under_test(settings, runtime, gemma, speech_wrap=None, gemma_wrap=None, 
     from ask_service.stt import OffTranscriber
     from ask_service.voice import build_voice
 
-    base = Path(tmp) if tmp is not None else Path(tempfile.mkdtemp(prefix="voice_eval_"))
+    base = Path(tmp)
     base.mkdir(parents=True, exist_ok=True)
     invites = base / "invites.tsv"
     codes = {}
@@ -391,8 +395,10 @@ def _log_row(deps, invite_name, row_id):
 
 
 def _close(deps):
-    if deps.voice is not None and deps.voice._pool is not None:
-        deps.voice._pool.shutdown(wait=True)
+    if deps.voice is not None:
+        deps.voice.stop(timeout=10)
+        if deps.voice._pool is not None:
+            deps.voice._pool.shutdown(wait=True)
 
 
 def _wraps(speech, gemma_for_wrap, fault=None, stall_s=15.5):
@@ -422,13 +428,13 @@ def run_faults(runtime, items, fault, gemma, speech, out, tmp, stall_s=15.5, key
             off, ms_off = _post_answer(client, deps, code, item, False)
             switch.target = ReplayGemma(gemma, recorder.recorded)
             on, ms_on = _post_answer(client, deps, code, item, True)
-            off_body, on_body = off.get_json(), on.get_json()
-            speech_id = on_body.get("speech_id") if on.status_code == 200 else None
+            off_body, on_body = off.get_json(silent=True) or {}, on.get_json(silent=True) or {}
+            speech_id = on_body.get("speech_id")
             final_state = _poll_speech(client, deps, code, speech_id)
-            row = _log_row(deps, name, on_body.get("id")) if on.status_code == 200 else {}
+            row = _log_row(deps, name, on_body.get("id")) if on_body.get("id") else {}
             record = {"event": "fault", "id": item["id"], "fault": fault,
                       "same_text": off.status_code == on.status_code == 200
-                      and all(off_body[k] == on_body[k] for k in ("answer", "basis", "citations", "in_scope")),
+                      and all(off_body.get(k) == on_body.get(k) for k in ("answer", "basis", "citations", "in_scope")),
                       "same_schema": set(off_body) == set(on_body) - {"speech_id"},
                       "ms_answer_off": ms_off, "ms_answer_on": ms_on, "speech_id": speech_id,
                       "final_state": final_state, "voice_status": row.get("voice_status")}
@@ -437,6 +443,19 @@ def run_faults(runtime, items, fault, gemma, speech, out, tmp, stall_s=15.5, key
     finally:
         _close(deps)
     return records
+
+
+def _load_summary(results, voice):
+    times = [r["ms_answer"] for r in results]
+    busy = sum(r["voice_status"] == "busy" for r in results)
+    by_status = {}
+    for r in results:
+        by_status[r["voice_status"]] = by_status.get(r["voice_status"], 0) + 1
+    first = [r["ms_first_chunk"] for r in results if r["ms_first_chunk"] is not None]
+    return {"event": "load_summary", "p50": pct(times, 0.5), "p90": pct(times, 0.9), "max": max(times, default=None),
+            "n_5xx": sum(r["status_code"] >= 500 for r in results), "by_status": by_status,
+            "busy_pct": round(100 * busy / len(results), 1) if voice and results else 0.0,
+            "first_chunk_p50": pct(first, 0.5), "first_chunk_p95": pct(first, 0.95)}
 
 
 def run_load(runtime, items, learners, voice, duration, gemma, speech, out, tmp, key_path=None, cert_path=None):
@@ -458,7 +477,7 @@ def run_load(runtime, items, learners, voice, duration, gemma, speech, out, tmp,
             item = order[n % len(order)]
             n += 1
             resp, ms = _post_answer(mine, deps, code, item, voice)
-            body = resp.get_json() if resp.status_code == 200 else {}
+            body = resp.get_json(silent=True) or {}
             speech_id = body.get("speech_id")
             final_state = _poll_speech(mine, deps, code, speech_id)
             row = _log_row(deps, name, body.get("id")) if body.get("id") else {}
@@ -479,16 +498,7 @@ def run_load(runtime, items, learners, voice, duration, gemma, speech, out, tmp,
             raise RuntimeError("a load learner thread did not finish")
     finally:
         _close(deps)
-    times = [r["ms_answer"] for r in results]
-    busy = sum(r["voice_status"] == "busy" for r in results)
-    by_status = {}
-    for r in results:
-        by_status[r["voice_status"]] = by_status.get(r["voice_status"], 0) + 1
-    first = [r["ms_first_chunk"] for r in results if r["ms_first_chunk"] is not None]
-    summary = {"event": "load_summary", "p50": pct(times, 0.5), "p90": pct(times, 0.9), "max": max(times, default=None),
-               "n_5xx": sum(r["status_code"] >= 500 for r in results), "by_status": by_status,
-               "busy_pct": round(100 * busy / len(results), 1) if voice and results else 0.0,
-               "first_chunk_p50": pct(first, 0.5), "first_chunk_p95": pct(first, 0.95)}
+    summary = _load_summary(results, voice)
     out(summary)
     return summary
 
@@ -499,11 +509,14 @@ def run_killswitch(runtime, items, gemma, tmp, voice_mode, speech=None, key_path
                                          None, voice_mode, key_path, cert_path, tmp=tmp)
     name, code = next(iter(codes.items()))
     try:
+        refresh = getattr(deps.voice.speech, "refresh", None) if deps.voice is not None else None
+        if refresh is not None:
+            refresh()
         me = client.get("/me?module=" + items[0]["module"], headers=_headers(deps, code)).get_json()
         statuses, any_speech = [], False
         for n in range(KILLSWITCH_QUESTIONS):
             resp, _ms = _post_answer(client, deps, code, items[n % len(items)], True)
-            body = resp.get_json() if resp.status_code == 200 else {}
+            body = resp.get_json(silent=True) or {}
             any_speech = any_speech or "speech_id" in body
             statuses.append(_log_row(deps, name, body.get("id")).get("voice_status") if body.get("id") else None)
     finally:
@@ -525,7 +538,7 @@ def run_leak(runtime, items, gemma, speech, out, tmp, key_path=None, cert_path=N
     name, code = next(iter(codes.items()))
     try:
         resp, _ms = _post_answer(client, deps, code, items[0], True)
-        body = resp.get_json() if resp.status_code == 200 else {}
+        body = resp.get_json(silent=True) or {}
         row = _log_row(deps, name, body.get("id")) if body.get("id") else {}
     finally:
         _close(deps)
@@ -575,8 +588,13 @@ def _run_through_app(args, parser):
 
     if args.mode == "faults" and not args.fault:
         parser.error("--mode faults needs --fault")
-    if args.mode == "load" and (not args.learners or not args.duration):
-        parser.error("--mode load needs --learners and --duration")
+    if args.mode == "load":
+        if args.learners is None or args.duration is None:
+            parser.error("--mode load needs --learners and --duration")
+        if not 1 <= args.learners <= MAX_LEARNERS:
+            parser.error("--learners must be between 1 and %d" % MAX_LEARNERS)
+        if not 0 < args.duration <= MAX_DURATION_S:
+            parser.error("--duration must be greater than 0 and at most %d seconds" % MAX_DURATION_S)
     settings = from_env()
     if args.mode == "faults" and args.fault == "stopped":
         settings = dataclasses.replace(settings, voice_url=TEST_VOICE_URL)
@@ -622,7 +640,6 @@ def main(argv):
         print(json.dumps(summarize(_read_records(args.summarize)), indent=1))
         return 0
     if args.mode == "seeded":
-        here = Path(__file__).resolve().parent
         judge = None
         if args.judge:
             from ask_service.config import from_env
@@ -638,7 +655,11 @@ def main(argv):
                 except Exception:
                     return None
 
-        run_seeded(json.loads((here / "voice_seeded.json").read_text())["items"], _write, judge)
+        if "EMBEDDED_SEEDED" in globals():
+            seeded = globals()["EMBEDDED_SEEDED"]
+        else:
+            seeded = json.loads((Path(__file__).resolve().parent / "voice_seeded.json").read_text())["items"]
+        run_seeded(seeded, _write, judge)
         return 0
     if args.mode == "latency":
         from ask_service.config import from_env
@@ -649,8 +670,9 @@ def main(argv):
         settings = from_env()
         runtime = load_runtime(settings)
         gemma = GemmaClient(settings.gemma_url, settings.gemma_model)
-        key = (Path(settings.data_dir) / "voice.key").read_text().strip()
-        speech = SpeechClient(settings.voice_url, key, Path(settings.data_dir) / "voice" / "cert.pem")
+        key_path = Path(args.voice_key) if args.voice_key else Path(settings.data_dir) / "voice.key"
+        cert_path = Path(args.voice_cert) if args.voice_cert else Path(settings.data_dir) / "voice" / "cert.pem"
+        speech = SpeechClient(settings.voice_url, key_path.read_text().strip(), cert_path)
         service = VoiceService("1", gemma, speech, runtime, MemLog(), settings.gemma_model,
                                judge=settings.voice_judge, schedule=lambda f: f())
         run_latency(service, globals().get("EMBEDDED_ANSWERS", []), _write)

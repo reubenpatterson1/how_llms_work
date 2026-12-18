@@ -459,3 +459,11 @@ def test_start_is_idempotent(runtime, tmp_path, monkeypatch):
         assert v._pool is pool and started == [1]
     finally:
         pool.shutdown(wait=True)
+
+
+def test_stop_hook_ends_render_thread(runtime, tmp_path):
+    v = VoiceService("1", FakeGemma([]), FakeSpeech(), runtime, LogDB(tmp_path / "l.db"), "gemma4")
+    v.start()
+    assert v._thread.is_alive()
+    assert v.stop(timeout=5) is True and not v._thread.is_alive()
+    v._pool.shutdown(wait=True)
