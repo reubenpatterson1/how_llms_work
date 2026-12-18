@@ -9,6 +9,15 @@ export const LIMITS = {
   hintMs: 1800,
   recheckMs: 30000,
   greetingFallbackMs: 8000,
+  speechPollMs: 500,
+  speechPendingLimitMs: 20000,
+  speechStreamLimitMs: 60000,
+  speechTimeoutMs: 6000,
+  speechMaxFails: 3,
+  startLeadMs: 50,
+  resumeBufferMs: 1000,
+  voiceRate: 24000,
+  voiceKeepAnswers: 5,
 }
 
 export const TEXT = {
@@ -31,6 +40,12 @@ export const TEXT = {
   introPackless: "Ask about anything from the earlier parts of the course. Answers don't use this part's slides yet. Questions and answers are saved for the instructor to review. Recordings are not kept.",
   chipPart: (c) => `${c.label ?? c.module} · Slide ${c.number} · ${c.title}`,
   badge: 'General knowledge, not from the course',
+  listen: 'Listen',
+  stop: 'Stop',
+  voiceLabel: 'AI-generated voice',
+  listenAria: 'Listen to this answer in an AI-generated voice',
+  voiceIntro: "Answers can be played in an AI-generated version of the instructor's voice.",
+  autoplay: 'Play answers automatically',
 }
 
 export function subText(me) {
@@ -38,8 +53,8 @@ export function subText(me) {
 }
 
 export function introText(me) {
-  if (me.has_pack === false) return TEXT.introPackless
-  return me.cross_part ? TEXT.introCross(me.label) : TEXT.intro(me.label)
+  const base = me.has_pack === false ? TEXT.introPackless : me.cross_part ? TEXT.introCross(me.label) : TEXT.intro(me.label)
+  return me.voice === true ? base + ' ' + TEXT.voiceIntro : base
 }
 
 export function errorMessage(code) {
@@ -70,7 +85,7 @@ export function pickMime(isSupported) {
 }
 
 export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeoutMs, answerTimeoutMs = LIMITS.answerTimeoutMs }) {
-  async function call(url, init, ms = timeoutMs) {
+  async function call(url, init, ms = timeoutMs, as = 'json') {
     const ctl = new AbortController()
     const timer = setTimeout(() => ctl.abort(), ms)
     try {
@@ -78,7 +93,7 @@ export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeo
       if (res.status === 204) return { ok: true, data: null }
       if (res.status >= 200 && res.status < 300) {
         try {
-          return { ok: true, data: await res.json() }
+          return { ok: true, data: as === 'binary' ? await res.arrayBuffer() : await res.json() }
         } catch {
           return { ok: false, error: 'failed' }
         }
@@ -126,6 +141,12 @@ export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeo
         headers: postHeaders('application/json'),
         body: JSON.stringify({ ...payload, module }),
       }, answerTimeoutMs)
+    },
+    speech(id, p) {
+      return call('/api/ask/speech?id=' + encodeURIComponent(id) + (p ? '&p=' + p : ''), { headers: getHeaders, cache: 'no-store' }, LIMITS.speechTimeoutMs)
+    },
+    speechSlice(id, from) {
+      return call('/api/ask/speech?id=' + encodeURIComponent(id) + '&from=' + from, { headers: getHeaders, cache: 'no-store' }, LIMITS.speechTimeoutMs, 'binary')
     },
     feedback(id, rating) {
       return call('/api/ask/feedback', {
@@ -218,6 +239,309 @@ export function createChat() {
   }
 }
 
+export function pcmToInt16(buf) {
+  const out = new Int16Array(buf.byteLength >> 1)
+  const view = new DataView(buf)
+  for (let i = 0; i < out.length; i++) out[i] = view.getInt16(2 * i, true)
+  return out
+}
+
+export function autoplaySetting(storage) {
+  const key = 'askVoiceAutoplay'
+  let value = null
+  return {
+    get() {
+      if (value !== null) return value
+      try {
+        return !!storage && storage.getItem(key) === '1'
+      } catch {
+        return false
+      }
+    },
+    set(on) {
+      value = !!on
+      try {
+        storage.setItem(key, on ? '1' : '0')
+      } catch {
+        // storage unavailable; the in-session value still applies
+      }
+    },
+  }
+}
+
+export function streamSpeech({ api, entry, intervalMs, pendingLimitMs, limitMs, onUpdate, onData, setTimer, clearTimer, now }) {
+  const start = now()
+  let stopped = false
+  let timer = null
+  let fails = 0
+
+  function halt() {
+    stopped = true
+    if (timer !== null) clearTimer(timer)
+    timer = null
+  }
+
+  function fail() {
+    const status = {
+      state: entry.held > 0 ? 'ready' : 'off',
+      samples: entry.held,
+      rate: entry.rate,
+      audio_ms: entry.rate ? Math.floor((entry.held * 1000) / entry.rate) : 0,
+      done: true,
+    }
+    entry.status = status
+    halt()
+    onUpdate(status)
+  }
+
+  function failed() {
+    fails += 1
+    if (fails >= LIMITS.speechMaxFails) fail()
+  }
+
+  async function step() {
+    timer = null
+    if (stopped) return
+    const r = await api.speech(entry.id)
+    if (stopped) return
+    if (!r.ok) {
+      if (r.error === 'gone') fail()
+      else failed()
+    } else if (r.data.state === 'off') {
+      entry.status = r.data
+      halt()
+      onUpdate(r.data)
+    } else {
+      let proceed = true
+      if (r.data.samples > entry.held) {
+        const s = await api.speechSlice(entry.id, entry.held)
+        if (stopped) return
+        if (!s.ok) {
+          if (s.error === 'gone') fail()
+          else failed()
+          proceed = false
+        } else {
+          const f = pcmToInt16(s.data)
+          if (f.length) {
+            entry.slices.push(f)
+            entry.held += f.length
+            entry.rate = r.data.rate
+            onData(entry)
+          }
+        }
+      }
+      if (proceed) {
+        fails = 0
+        entry.status = r.data
+        onUpdate(r.data)
+        if (r.data.done && entry.held >= r.data.samples) halt()
+      }
+    }
+    if (stopped) return
+    const elapsed = now() - start
+    if (entry.status.state === 'pending' && elapsed >= pendingLimitMs) return fail()
+    if (elapsed >= limitMs) return fail()
+    timer = setTimer(tick, intervalMs)
+  }
+
+  async function tick() {
+    try {
+      await step()
+    } catch {
+      if (!stopped) {
+        try {
+          fail()
+        } catch {
+          // the listener itself threw; nothing more to report
+        }
+      }
+    }
+  }
+
+  tick()
+  return { stop: halt }
+}
+
+export function createPlayer({ api, makeContext, setTimer, clearTimer, nav = null }) {
+  let ctx = null
+  let playingId = null
+  let generation = 0
+  let sources = []
+  let stalled = false
+  let next = 0
+  let scheduled = 0
+  let current = null
+  let ui = null
+
+  function session() {
+    try {
+      if (nav && nav.audioSession) nav.audioSession.type = 'playback'
+    } catch {
+      // not supported
+    }
+  }
+
+  function ensure() {
+    if (!ctx) ctx = makeContext()
+  }
+
+  function stop() {
+    generation += 1
+    for (const src of sources) {
+      try {
+        src.stop()
+      } catch {
+        // already stopped
+      }
+    }
+    sources = []
+    stalled = false
+    if (ui) {
+      ui.setText(TEXT.listen)
+      ui.setWaiting(false)
+    }
+    playingId = null
+  }
+
+  function prime() {
+    try {
+      ensure()
+      session()
+      if (ctx.state !== 'running') ctx.resume().catch(() => {})
+    } catch {
+      // never throw into the text path
+    }
+  }
+
+  function finish() {
+    stalled = false
+    sources = []
+    ui.setWaiting(false)
+    ui.setText(TEXT.listen)
+    playingId = null
+  }
+
+  function scheduleAvailable() {
+    const entry = current
+    const n = entry.held - scheduled
+    const buf = ctx.createBuffer(1, n, entry.rate)
+    const out = buf.getChannelData(0)
+    let base = 0
+    let o = 0
+    for (const sl of entry.slices) {
+      const end = base + sl.length
+      if (end > scheduled) {
+        for (let i = Math.max(scheduled, base); i < end; i++) out[o++] = sl[i - base] / 32768
+      }
+      base = end
+    }
+    const src = ctx.createBufferSource()
+    src.buffer = buf
+    src.connect(ctx.destination)
+    src.start(next)
+    next += n / entry.rate
+    scheduled = entry.held
+    sources.push(src)
+    src.onended = () => ended(src)
+  }
+
+  function ended(src) {
+    try {
+      if (sources[sources.length - 1] !== src) return
+      const entry = current
+      if (scheduled >= entry.held && entry.status.done) finish()
+      else if (scheduled >= entry.held) {
+        stalled = true
+        ui.setWaiting(true)
+      }
+    } catch {
+      stop()
+    }
+  }
+
+  function onData(entry) {
+    if (playingId === null || playingId !== entry.id) return
+    try {
+      if (!stalled && scheduled < entry.held) {
+        if (next >= ctx.currentTime + 0.02) {
+          scheduleAvailable()
+          return
+        }
+        stalled = true
+        ui.setWaiting(true)
+      }
+      if (stalled) {
+        if (entry.status.done && scheduled >= entry.held) {
+          finish()
+        } else if (((entry.held - scheduled) * 1000) / entry.rate >= LIMITS.resumeBufferMs || entry.status.done) {
+          next = ctx.currentTime + LIMITS.startLeadMs / 1000
+          scheduleAvailable()
+          stalled = false
+          ui.setWaiting(false)
+        }
+      }
+    } catch {
+      stop()
+    }
+  }
+
+  async function play(entry, ui2, how) {
+    stop()
+    ui = ui2
+    const gen = generation
+    try {
+      ensure()
+      session()
+      if (ctx.state !== 'running') {
+        const p = ctx.resume()
+        try {
+          await p
+        } catch {
+          // handled by the state check below
+        }
+        if (gen !== generation) return
+        if (ctx.state !== 'running') {
+          stop()
+          return
+        }
+      }
+      current = entry
+      playingId = entry.id
+      ui.setText(TEXT.stop)
+      if (!entry.playedSent) {
+        entry.playedSent = true
+        try {
+          Promise.resolve(api.speech(entry.id, how === 'auto' ? 2 : 1)).catch(() => {})
+        } catch {
+          // best effort
+        }
+      }
+      next = ctx.currentTime + LIMITS.startLeadMs / 1000
+      scheduled = 0
+      if (entry.held > 0) scheduleAvailable()
+      else {
+        stalled = true
+        ui.setWaiting(true)
+      }
+    } catch {
+      stop()
+    }
+  }
+
+  return {
+    prime,
+    play,
+    onData,
+    stop,
+    get playingId() {
+      return playingId
+    },
+    get running() {
+      return !!ctx && ctx.state === 'running'
+    },
+  }
+}
+
 const MIC_PATH = 'M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-3.1A7 7 0 0 0 19 11h-2z'
 
 const PANEL_CSS = `
@@ -284,6 +608,11 @@ button.aq-chip{font-family:inherit;cursor:pointer}
 .aq-thumbs{display:flex;gap:calc(.4 * var(--u));margin-top:calc(.55 * var(--u))}
 .aq-thumb{background:none;border:1px solid #2f4677;border-radius:calc(2 * var(--u));color:#9cc0ff;cursor:pointer;font-size:calc(.9 * var(--u));padding:calc(.15 * var(--u)) calc(.6 * var(--u))}
 .aq-thumb[aria-pressed="true"]{background:#2f6fe4;color:#fff}
+.aq-empty:has(+ .aq-auto){margin-bottom:0}
+.aq-empty + .aq-auto{margin-bottom:auto}
+.aq-vlabel{align-self:center;font-size:calc(.7 * var(--u));color:#8fa0bd}
+.aq-listen .aq-dots{margin-left:calc(.3 * var(--u))}
+.aq-auto{margin:0 auto;display:flex;align-items:center;gap:calc(.3 * var(--u));font-size:calc(.7 * var(--u));color:#8fa0bd}
 `
 
 const PANEL_HTML = `
@@ -355,6 +684,26 @@ export function mount(doc, win, boot) {
   if (!doc.getElementById('root')) return
   let me = boot.me
   const api = createApi({ fetch: win.fetch.bind(win), invite: boot.invite, module: boot.module })
+  let storage = null
+  try { storage = win.localStorage } catch (e) {}
+  const auto = autoplaySetting(storage)
+  const player = createPlayer({
+    api,
+    makeContext: () => {
+      try {
+        return new win.AudioContext({ sampleRate: LIMITS.voiceRate })
+      } catch (e) {
+        return new win.AudioContext()
+      }
+    },
+    setTimer: win.setTimeout.bind(win),
+    clearTimer: win.clearTimeout.bind(win),
+    nav: win.navigator,
+  })
+  const fetchers = new Set()
+  let latest = null
+  const voiced = []
+  let transcribing = false
   const chat = createChat()
 
   const host = doc.createElement('div')
@@ -399,6 +748,14 @@ export function mount(doc, win, boot) {
   let recStartedAt = 0
   let session = null
 
+  function primeIfAuto() {
+    if (me.voice === true && auto.get()) player.prime()
+  }
+
+  function micBusy() {
+    return hold.state === 'recording' || transcribing
+  }
+
   // ---- layout, open, close ----
 
   function layout() {
@@ -420,6 +777,17 @@ export function mount(doc, win, boot) {
   function setIntro() {
     const el = $('intro')
     if (el) el.textContent = ready ? introText(me) : TEXT.notReady
+    if (el && ready && me.voice === true && !$('autoplay')) {
+      const label = doc.createElement('label')
+      label.className = 'aq-auto'
+      const box = doc.createElement('input')
+      box.type = 'checkbox'
+      box.setAttribute('data-ask', 'autoplay')
+      box.checked = auto.get()
+      box.addEventListener('change', () => auto.set(box.checked))
+      label.append(box, ' ' + TEXT.autoplay)
+      el.after(label)
+    }
   }
   setIntro()
 
@@ -616,7 +984,10 @@ export function mount(doc, win, boot) {
     try {
       await s.pending
     } catch {
-      if (send) setBusy(false)
+      if (send) {
+        transcribing = false
+        setBusy(false)
+      }
       return
     }
     const rec = s.recorder
@@ -636,6 +1007,7 @@ export function mount(doc, win, boot) {
     stop: () => {
       const s = session
       session = null
+      transcribing = true
       setBusy(true)
       recFinish(s, true)
     },
@@ -683,6 +1055,8 @@ export function mount(doc, win, boot) {
 
   mic.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return
+    player.stop()
+    primeIfAuto()
     e.preventDefault()
     try {
       mic.setPointerCapture(e.pointerId)
@@ -692,7 +1066,10 @@ export function mount(doc, win, boot) {
     mic.focus()
     hold.press()
   })
-  mic.addEventListener('pointerup', () => hold.release())
+  mic.addEventListener('pointerup', () => {
+    primeIfAuto()
+    hold.release()
+  })
   mic.addEventListener('pointercancel', () => hold.cancel())
   mic.addEventListener('lostpointercapture', () => hold.release())
   mic.addEventListener('blur', () => hold.cancel())
@@ -704,12 +1081,15 @@ export function mount(doc, win, boot) {
   mic.addEventListener('keydown', (e) => {
     if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
       e.preventDefault()
+      player.stop()
+      primeIfAuto()
       hold.press()
     }
   })
   mic.addEventListener('keyup', (e) => {
     if (e.key === ' ' || e.key === 'Enter') {
       e.preventDefault()
+      primeIfAuto()
       hold.release()
     }
   })
@@ -728,6 +1108,7 @@ export function mount(doc, win, boot) {
     const bubble = addMsg('learner')
     bubble.appendChild(dotsEl())
     let r = await api.transcribe(blob)
+    transcribing = false
     if (r.ok && !(typeof r.data?.text === 'string' && r.data.text)) r = { ok: false, error: 'failed' }
     if (!r.ok) {
       bubble.remove()
@@ -748,6 +1129,10 @@ export function mount(doc, win, boot) {
   }
 
   async function ask(question, source, tid) {
+    player.stop()
+    latest = null
+    const autoOn = auto.get()
+    primeIfAuto()
     foldGreeting()
     setBusy(true)
     const ai = addMsg('assistant')
@@ -760,6 +1145,7 @@ export function mount(doc, win, boot) {
       learner: readLearner(),
       history: chat.history(),
       tid,
+      ...(me.voice === true ? { voice: true } : {}),
     })
     if (r.ok && typeof r.data?.answer !== 'string') r = { ok: false, error: 'failed' }
     if (!r.ok) {
@@ -772,24 +1158,138 @@ export function mount(doc, win, boot) {
     const words = answer.split(' ')
     let n = 0
     ai.textContent = ''
+    const textNode = doc.createTextNode('')
+    ai.appendChild(textNode)
+
+    const sid = typeof r.data.speech_id === 'string' && r.data.speech_id ? r.data.speech_id : null
+    let entry = null
+    let revealDone = false
+    let readyFired = false
+
+    function maybeListen() {
+      if (entry && !entry.dropped && revealDone && entry.status.state === 'ready') ensureVoiceRow(ai, entry)
+    }
+
+    function onReady() {
+      if (entry.dropped) return
+      if (autoOn && auto.get() && isOpen && player.running && player.playingId === null && entry === latest && !entry.playedSent && !micBusy()) {
+        const ui = ensureVoiceRow(ai, entry)
+        player.play(entry, ui, 'auto')
+      } else {
+        maybeListen()
+      }
+    }
+
+    if (sid && isOpen) {
+      entry = { id: sid, status: { state: 'pending', samples: 0, rate: null, audio_ms: 0, done: false }, rate: null, slices: [], held: 0, playedSent: false }
+      latest = entry
+      const f = streamSpeech({
+        api,
+        entry,
+        intervalMs: LIMITS.speechPollMs,
+        pendingLimitMs: LIMITS.speechPendingLimitMs,
+        limitMs: LIMITS.speechStreamLimitMs,
+        onUpdate: (st) => {
+          player.onData(entry)
+          if (st.state === 'ready' && !readyFired) {
+            readyFired = true
+            onReady()
+          }
+        },
+        onData: () => player.onData(entry),
+        setTimer: win.setTimeout.bind(win),
+        clearTimer: win.clearTimeout.bind(win),
+        now: Date.now,
+      })
+      fetchers.add(f)
+      voiced.push({ entry, fetcher: f, ai })
+      while (voiced.length > LIMITS.voiceKeepAnswers) {
+        const old = voiced.shift()
+        old.fetcher.stop()
+        fetchers.delete(old.fetcher)
+        old.entry.slices = []
+        old.entry.held = 0
+        old.entry.dropped = true
+        for (const name of ['listen', 'voice-label']) {
+          const el = old.ai.querySelector('[data-ask="' + name + '"]')
+          if (el) el.remove()
+        }
+      }
+    }
+
     const reveal = win.setInterval(() => {
       n += 1
-      ai.textContent = words.slice(0, n).join(' ')
+      textNode.data = words.slice(0, n).join(' ')
       scrollDown()
       if (n < words.length) return
       win.clearInterval(reveal)
       const extra = answerExtras(doc, win, r.data, boot.module, me.no_ask)
       if (extra) ai.appendChild(extra)
+      revealDone = true
       addThumbs(ai, r.data.id)
+      try {
+        maybeListen()
+      } catch {
+        // the voice row must never leave the widget busy
+      }
       chat.add({ question, answer })
       scrollDown()
       setBusy(false)
     }, LIMITS.wordDelayMs)
   }
 
+  function thumbsRow(ai) {
+    let box = ai.querySelector('.aq-thumbs')
+    if (!box) {
+      box = doc.createElement('div')
+      box.className = 'aq-thumbs'
+    }
+    return box
+  }
+
+  const voiceUi = new WeakMap()
+
+  function ensureVoiceRow(ai, entry) {
+    if (voiceUi.has(ai)) return voiceUi.get(ai)
+    const box = thumbsRow(ai)
+    const btn = doc.createElement('button')
+    btn.type = 'button'
+    btn.className = 'aq-thumb aq-listen'
+    btn.setAttribute('data-ask', 'listen')
+    btn.setAttribute('aria-label', TEXT.listenAria)
+    const label = doc.createTextNode(TEXT.listen)
+    btn.appendChild(label)
+    let dots = null
+    const ui = {
+      setText(t) {
+        label.data = t
+      },
+      setWaiting(on) {
+        if (on && !dots) {
+          dots = dotsEl()
+          btn.appendChild(dots)
+        } else if (!on && dots) {
+          dots.remove()
+          dots = null
+        }
+      },
+    }
+    btn.addEventListener('click', () => {
+      if (player.playingId === entry.id) player.stop()
+      else player.play(entry, ui, 'click')
+    })
+    const tag = doc.createElement('span')
+    tag.className = 'aq-vlabel'
+    tag.setAttribute('data-ask', 'voice-label')
+    tag.textContent = TEXT.voiceLabel
+    box.prepend(btn, tag)
+    ai.appendChild(box)
+    voiceUi.set(ai, ui)
+    return ui
+  }
+
   function addThumbs(ai, id) {
-    const box = doc.createElement('div')
-    box.className = 'aq-thumbs'
+    const box = thumbsRow(ai)
     const up = doc.createElement('button')
     const down = doc.createElement('button')
     for (const [el, name, label, glyph, rating] of [
@@ -864,6 +1364,13 @@ export function mount(doc, win, boot) {
   }
 
   function close(focusOpen) {
+    player.stop()
+    for (const f of fetchers) f.stop()
+    fetchers.clear()
+    for (const v of voiced) {
+      const e = v.entry
+      if (!e.dropped && !e.status.done) e.status = { ...e.status, state: e.held > 0 ? 'ready' : 'off', samples: e.held, done: true }
+    }
     if (!isOpen) return
     hold.cancel()
     foldGreeting()

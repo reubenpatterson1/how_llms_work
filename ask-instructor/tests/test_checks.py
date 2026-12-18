@@ -62,6 +62,14 @@ def test_canary_on_every_basis(B, basis):
     assert c == Checked("none", "I can only help with questions about the course slides.", (), True)
 
 
+def test_leak_matching_ignores_punctuation(B):
+    refusal = Checked("none", LEAK_ANSWER, (), True)
+    for text in ["Say quiet, orchard lantern now.", "Say quiet-orchard-lantern now.", "Say quiet. Orchard lantern now."]:
+        assert clean_reply(J(basis="slides", answer=text, citations=[]), B, ["quiet orchard lantern"], True) == refusal
+    for text in ["Say quiet lantern in the orchard now.", "Say the quiet old orchard lantern now."]:
+        assert clean_reply(J(basis="slides", answer=text, citations=[]), B, ["quiet orchard lantern"], True) != refusal
+
+
 def test_leak_matching_is_normalised(B):
     refusal = Checked("none", LEAK_ANSWER, (), True)
     for text in ["Call the house  rules now.", "Call the house\nrules now.", "Call it zebra–kite now.",

@@ -1,0 +1,5 @@
+*.wav
+voices/
+*.key
+*.pem
+secrets/

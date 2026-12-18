@@ -16,6 +16,7 @@ ALLOWED = {
     "transcribe": "POST",
     "answer": "POST",
     "feedback": "POST",
+    "speech": "GET",
 }
 MAX_BODY = 2_097_152
 

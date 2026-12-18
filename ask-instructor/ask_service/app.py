@@ -4,13 +4,14 @@ from __future__ import annotations
 import hmac
 import json
 import logging
+import re
 import secrets
 import threading
 import time
 from dataclasses import dataclass
 from typing import Callable
 
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, request
 from werkzeug.exceptions import HTTPException
 
 from .config import Settings
@@ -40,6 +41,7 @@ class Deps:
     logdb: LogDB
     key: str
     clock: Callable[[], float] = time.monotonic
+    voice: object | None = None
 
 
 def _error(code: str, status: int):
@@ -128,11 +130,18 @@ def create_app(deps: Deps) -> Flask:
         if inv is None or (pack is None and entry is None):
             return jsonify({"allowed": False})
         label, no_ask = (pack.label, pack.no_ask()) if pack is not None else (entry.label, list(entry.no_ask))
+        voice_ok = False
+        if deps.voice is not None:
+            try:
+                voice_ok = bool(deps.voice.available_for(inv))
+            except Exception as exc:
+                log.warning("voice available_for failed: %s", type(exc).__name__)
         return jsonify({"allowed": True, "ready": deps.gemma.ready(),
                         "widget": f"/ask-instructor/widget.js?v={deps.settings.widget_version}",
                         "label": label, "no_ask": no_ask,
                         "cross_part": bool(deps.settings.router and len(rt.packs) > 1),
-                        "has_pack": pack is not None})
+                        "has_pack": pack is not None,
+                        "voice": voice_ok})
 
     @app.post("/transcribe")
     def transcribe():
@@ -225,6 +234,9 @@ def create_app(deps: Deps) -> Flask:
             return _error("failed", 400)
         if tid is not None and not isinstance(tid, str):
             return _error("failed", 400)
+        if "voice" in data and not isinstance(data["voice"], bool):
+            return _error("failed", 400)
+        requested = data.get("voice") is True
         learner = learner[:64] if learner is not None else None
         history = [{"question": h["question"], "answer": h["answer"]} for h in (history or [])][-3:]
         rt = deps.runtime
@@ -276,7 +288,15 @@ def create_app(deps: Deps) -> Flask:
                         retried=result.retried, **route_fields)
         checked = result.checked
         extra_slide = f"{result.extra[0]}/{result.extra[1]}:{result.extra[2]}" if result.extra is not None else None
-        row_id = deps.logdb.add(**fields, answer=checked.answer, in_scope=checked.in_scope,
+        if deps.voice is None:
+            voice_status = "off_setting"
+        else:
+            try:
+                voice_status = deps.voice.decide(inv, requested, checked)
+            except Exception as exc:
+                log.warning("voice decide failed: %s", type(exc).__name__)
+                voice_status = "unhealthy"
+        row_id = deps.logdb.add(**fields, voice_status=voice_status, answer=checked.answer, in_scope=checked.in_scope,
                                 basis=checked.basis, citations=list(checked.citations),
                                 extra_slide=extra_slide, ms_pick=result.ms_pick,
                                 ms_answer=result.ms_answer, retried=result.retried,
@@ -290,8 +310,45 @@ def create_app(deps: Deps) -> Flask:
             if cited_slide is not None:
                 citations.append({"slide_id": cited_slide.id, "number": cited_slide.number,
                                   "title": cited_slide.title, "module": m, "label": cited_pack.label})
-        return jsonify({"id": row_id, "in_scope": checked.in_scope, "basis": checked.basis,
-                        "answer": checked.answer, "citations": citations})
+        response = {"id": row_id, "in_scope": checked.in_scope, "basis": checked.basis,
+                    "answer": checked.answer, "citations": citations}
+        if voice_status is None:
+            try:
+                speech_id = deps.voice.submit(inv, row_id, checked)
+            except Exception as exc:
+                log.warning("voice submit failed: %s", type(exc).__name__)
+                speech_id = None
+            if speech_id is None:
+                try:
+                    deps.logdb.update_voice(row_id, voice_status="busy")
+                except Exception as exc:
+                    log.warning("voice log update failed: %s", type(exc).__name__)
+            else:
+                response["speech_id"] = speech_id
+        return jsonify(response)
+
+    @app.get("/speech")
+    def speech():
+        if not key_ok():
+            return _error("unauthorized", 401)
+        inv = invite()
+        if inv is None or deps.voice is None:
+            return _error("gone", 404)
+        speech_id = request.args.get("id", "")
+        start = request.args.get("from")
+        if start is not None:
+            if not re.fullmatch(r"(0|[1-9][0-9]{0,11})", start):
+                return _error("gone", 404)
+            pcm = deps.voice.slice(speech_id, inv.name, int(start))
+            if pcm is None:
+                return _error("gone", 404)
+            return Response(pcm, mimetype="application/octet-stream")
+        p = request.args.get("p")
+        played = 1 if p == "1" else 2 if p == "2" else None
+        status = deps.voice.status(speech_id, inv.name, played)
+        if status is None:
+            return _error("gone", 404)
+        return jsonify(status)
 
     @app.post("/feedback")
     def feedback():

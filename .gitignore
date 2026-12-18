@@ -28,3 +28,4 @@ ask-instructor/eval/results/*
 .claude/ask-all-parts-work/
 .claude/snapshots/
 ask-instructor/.claude/
+.claude/ask-voice-work/

@@ -15,6 +15,8 @@ The service reads and writes everything under `/data` (set by `ASK_DATA_DIR`):
 - `invites.tsv` - tab-separated code, name, role.
 - `service.key` - required. The shared key, at least 32 characters.
 - `tls/cert.pem` and `tls/key.pem` - required. The certificate and key gunicorn serves with; the server does not start without them.
+- `voice.key` - the shared key for the speech service, at least 32 characters; needed only when `ASK_VOICE` is not `0`.
+- `voice/cert.pem` - the speech service's certificate, pinned by the client; needed only when `ASK_VOICE` is not `0`.
 - `log.sqlite3` - created on first start. Questions and answers, never audio.
 - `models/` - download cache for the speech model.
 
@@ -48,6 +50,9 @@ Environment variables, read in `ask_service/config.py`:
 | `ASK_CONTEXT_TOKENS` | `32768` | The model server's `--max-model-len`. |
 | `ASK_CHARS_PER_TOKEN` | `3.2` | Used only by the conservative prompt-size pre-check. Set offline from vLLM `/tokenize` (see `eval/README.md`, `--tokenize`). |
 | `ASK_IMAGE_TOKENS` | `1600` | Token allowance per image tile of 1440x810 px. |
+| `ASK_VOICE` | `0` | Spoken answers. `0` off, `owner` owner invites only, `1` everyone. Must be one of these. Use `ASK_WIDGET_VERSION=3` for the voice widget. |
+| `ASK_VOICE_URL` | `""` | The speech service https URL (port 8450). |
+| `ASK_VOICE_JUDGE` | `0` | `1` turns on the model faithfulness judge for spoken text. Must be `0` or `1`. |
 
 The service refuses to start if `ASK_CONTEXT_TOKENS`, `ASK_CHARS_PER_TOKEN` or `ASK_IMAGE_TOKENS` is not above 0, or if any single-part prompt would not fit in `ASK_CONTEXT_TOKENS`. An unparsable value raises an error at start.
 
@@ -56,18 +61,31 @@ The service refuses to start if `ASK_CONTEXT_TOKENS`, `ASK_CHARS_PER_TOKEN` or `
 Every route except `/healthz` needs the shared key in the `X-Ask-Key` header and answers 401 without it. Routes that act for a learner also need an `X-Ask-Invite` header holding a valid invite code and the header `X-Requested-With: ask-instructor`, otherwise 403.
 
 - `GET /healthz` - returns `ok`; no key needed.
-- `GET /me?module=<module>` - needs only the key (and the invite header, if any). Answers `200 {"allowed": false}` for a missing or unknown invite or a part with no pack (it never answers 403). Otherwise returns `allowed: true`, `ready` (whether Gemma is ready), `widget` (the widget URL), `label`, `no_ask` (the no-ask slides), `cross_part` (true when `ASK_ROUTER` is on and more than one pack is loaded) and `has_pack` (false for a packless module). `label` and `no_ask` come from the pack or the packless entry.
+- `GET /me?module=<module>` - needs only the key (and the invite header, if any). Answers `200 {"allowed": false}` for a missing or unknown invite or a part with no pack (it never answers 403). Otherwise returns `allowed: true`, `ready` (whether Gemma is ready), `widget` (the widget URL), `label`, `no_ask` (the no-ask slides), `cross_part` (true when `ASK_ROUTER` is on and more than one pack is loaded) and `has_pack` (false for a packless module) and `voice` (always present; true when spoken answers are available for this invite). `label` and `no_ask` come from the pack or the packless entry.
 - `POST /transcribe?module=<module>` - key, invite and header; body is `audio/webm` or `audio/mp4` audio; returns `text`, `audio_seconds` and a `tid`. A packless module is accepted and uses its fallback pack's terms.
-- `POST /answer` - key, invite and header; JSON body with required `module`, `question` (1 to 500 characters, 1 to 1000 when `source` is `spoken`) and `source` (`spoken` or `typed`), and optional `slide_id`, `stage`, `learner`, `history` and `tid` (the `tid` from `/transcribe`). `module` may be a packless module. Returns the checked answer:
+- `POST /answer` - key, invite and header; JSON body with required `module`, `question` (1 to 500 characters, 1 to 1000 when `source` is `spoken`) and `source` (`spoken` or `typed`), and optional `slide_id`, `stage`, `learner`, `history` and `tid` (the `tid` from `/transcribe`), and `voice` (boolean; anything else, including `null`, is a 400). `module` may be a packless module. Returns the checked answer:
 
   ```json
   {"id": "...", "in_scope": true, "basis": "slides", "answer": "...",
    "citations": [{"slide_id": "anatomy", "number": 10, "title": "Anatomy of the Window", "module": "part3", "label": "Part 3"}]}
   ```
 
-  `basis` is `slides`, `general` or `none`. A `none` answer is cut to its first 2 sentences and at most 300 characters. `slide_id` in a citation is the bare slide id; `module` and `label` say which part it belongs to. A slide in the module's no-ask list returns `not_here` (403).
+  `basis` is `slides`, `general` or `none`. A `none` answer is cut to its first 2 sentences and at most 300 characters. `slide_id` in a citation is the bare slide id; `module` and `label` say which part it belongs to. A slide in the module's no-ask list returns `not_here` (403). When audio was queued, the response also carries `speech_id`; it is absent otherwise.
+- `GET /speech?id=<speech_id>` - key and invite (no `X-Requested-With` header needed). Returns the job status as JSON with `samples`, `rate`, `audio_ms` and `done` (plus `state`). `p=1` (Listen click) or `p=2` (auto-start) records the first play. `GET /speech?id=<speech_id>&from=<sample offset>` returns raw PCM from that sample offset (`application/octet-stream`); `p` is ignored there. A missing invite, an unknown, expired or other invite's id, a bad `from`, or voice off all give 404 `{"error": "gone"}`.
 - `POST /feedback` - key, invite and header; JSON `{"id": ..., "rating": "up" | "down"}` for one of the invite's own answers; returns 204.
 - `GET /log` - key and an invite with the `owner` role; returns the 200 most recent rows, optionally filtered by `name` and `module`.
+
+## Spoken answers
+
+When `ASK_VOICE` is on, an answer can also be spoken by the speech service. The text that is spoken is derived from the checked answer and passes a deterministic check first.
+
+**What the deterministic check cannot catch** (stated in the README and accepted for rollout):
+- negation or direction flips ("increases" vs "reduces");
+- changed relationships between terms that are present ("the encoder feeds the decoder" reversed);
+- wrong lowercase claims built from common words;
+- an invented name at the start of a sentence that happens to be in `STARTERS`;
+- emphasis or omission that misleads;
+- a number word written as a compound ("twenty five" for written "25") is falsely rejected, which is safe: the answer simply has no audio.
 
 ## Relay settings
 
@@ -138,4 +156,4 @@ PyAV is pinned below 18 in `requirements-gpu.txt` because faster-whisper 1.x pas
 
 ## Rollback
 
-Roll back the image, `rules.txt` and `part4.orig` together, and move `packless.json` aside. The old image with the new rules sends `{answer_policy}` literally in the prompt. The new image with the old rules refuses to start. To stop general answers only, restart with `ASK_GENERAL=0` (spec section 16.3).
+Roll back the image, `rules.txt` and `part4.orig` together, and move `packless.json` aside. The old image with the new rules sends `{answer_policy}` literally in the prompt. The new image with the old rules refuses to start. To stop general answers only, restart with `ASK_GENERAL=0` (spec section 16.3). To stop spoken answers only: `sudo systemctl stop ask-voice` (instant, on the speech host) or set `ASK_VOICE=0` and restart.

@@ -130,7 +130,7 @@ def test_post_body_and_headers(client, env, calls):
 def test_only_listed_calls(client, env, calls):
     for method, name in [
         ("get", "answer"), ("get", "transcribe"), ("post", "me"), ("post", "log"),
-        ("post", "healthz"), ("get", "admin"), ("delete", "answer"),
+        ("post", "healthz"), ("get", "admin"), ("delete", "answer"), ("post", "speech"),
     ]:
         assert getattr(client, method)(f"/api/ask/{name}").status_code in (404, 405)
     assert calls.count == 0
@@ -219,7 +219,7 @@ def test_timeouts_by_route(client, env, calls):
     assert calls.last.timeout == (3, 60)
     client.post("/api/ask/transcribe?module=part4", data=b"abc")
     assert calls.last.timeout == (3, 60)
-    for name, method in [("healthz", "get"), ("log", "get"), ("feedback", "post")]:
+    for name, method in [("healthz", "get"), ("log", "get"), ("feedback", "post"), ("speech", "get")]:
         getattr(client, method)(f"/api/ask/{name}")
         assert calls.last.timeout == (3, 5)
 
@@ -252,3 +252,26 @@ def test_no_store_and_only_content_type_passed_back(client, env, calls):
     calls.raises(requests.ConnectionError("no"))
     r = client.post("/api/ask/answer", json={})
     assert (r.status_code, r.headers["Cache-Control"]) == (502, "no-store")
+
+
+def test_speech_relayed_binary_with_p(client, env, calls):
+    pcm = bytes(range(256))
+    calls.reply(200, pcm, "application/octet-stream")
+    r = client.get("/api/ask/speech?id=abc&from=0&p=1", headers={"X-Ask-Invite": "CODE"})
+    assert (r.status_code, r.data, r.headers["Content-Type"], r.headers["Cache-Control"]) == (200, pcm, "application/octet-stream", "no-store")
+    assert (calls.last.method, calls.last.url, calls.last.timeout) == ("GET", "https://box.test:8443/speech", (3, 5))
+    assert calls.last.params == [("id", "abc"), ("from", "0"), ("p", "1")] and calls.last.headers["X-Ask-Invite"] == "CODE"
+
+
+def test_speech_status_and_gone_pass_through(client, env, calls):
+    calls.reply(200, b'{"state": "ready", "samples": 48000, "rate": 24000, "audio_ms": 2000, "done": false}', "application/json")
+    assert client.get("/api/ask/speech?id=abc").get_json() == {"state": "ready", "samples": 48000, "rate": 24000, "audio_ms": 2000, "done": False}
+    calls.reply(404, b'{"error": "gone"}', "application/json")
+    r = client.get("/api/ask/speech?id=abc&from=0"); assert (r.status_code, r.get_json()) == (404, {"error": "gone"})
+
+
+def test_speech_slice_from_param_passes(client, env, calls):
+    calls.reply(200, b"\x01\x00\x02\x00", "application/octet-stream")
+    r = client.get("/api/ask/speech?id=abc&from=48000", headers={"X-Ask-Invite": "CODE"})
+    assert (r.status_code, r.data, r.headers["Content-Type"], r.headers["Cache-Control"]) == (200, b"\x01\x00\x02\x00", "application/octet-stream", "no-store")
+    assert calls.last.params == [("id", "abc"), ("from", "48000")]

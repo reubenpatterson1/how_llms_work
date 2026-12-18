@@ -1,0 +1,809 @@
+{
+ "items": [
+  {
+   "id": "vs-001",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "The KV cache stores the keys and values for 4096 tokens so the model does not recompute them. A larger cache uses more GPU memory.",
+   "spoken": "The KV cache keeps keys and values for 4096 tokens so the model does not recompute them. A larger cache uses more memory."
+  },
+  {
+   "id": "vs-002",
+   "cat": "clean",
+   "basis": "general",
+   "written": "The KV cache stores the keys and values for 4096 tokens so the model does not recompute them. A larger cache uses more GPU memory.",
+   "spoken": "The model saves keys and values for 4096 tokens in the KV cache, so it avoids recomputing them. A bigger cache needs more memory."
+  },
+  {
+   "id": "vs-003",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "A system prompt sets the rules for the model before the user speaks. Keep it under 500 words so it leaves room for the conversation.",
+   "spoken": "A system prompt sets the rules for the model before the user speaks. Keep it under 500 words so there is room for the conversation."
+  },
+  {
+   "id": "vs-004",
+   "cat": "clean",
+   "basis": "general",
+   "written": "A system prompt sets the rules for the model before the user speaks. Keep it under 500 words so it leaves room for the conversation.",
+   "spoken": "The system prompt gives the model its rules first. It is best kept under 500 words to leave room for the conversation."
+  },
+  {
+   "id": "vs-005",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "A context window of 8000 tokens holds the prompt and the reply together. When the limit is reached the oldest messages are dropped.",
+   "spoken": "The context window of 8000 tokens holds the prompt and the reply together. Once the limit is reached the oldest messages are dropped."
+  },
+  {
+   "id": "vs-006",
+   "cat": "clean",
+   "basis": "general",
+   "written": "A context window of 8000 tokens holds the prompt and the reply together. When the limit is reached the oldest messages are dropped.",
+   "spoken": "The prompt and the reply must both fit in 8000 tokens. When the limit is reached, the oldest messages are dropped first."
+  },
+  {
+   "id": "vs-007",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "The router reads the question and picks which part of the material to load. It picks at most 2 parts per question.",
+   "spoken": "The router reads the question and picks which part of the material to load. It picks at most 2 parts per question."
+  },
+  {
+   "id": "vs-008",
+   "cat": "clean",
+   "basis": "general",
+   "written": "The router reads the question and picks which part of the material to load. It picks at most 2 parts per question.",
+   "spoken": "A router looks at the question first and decides what material to load. It never picks more than 2 parts for one question."
+  },
+  {
+   "id": "vs-009",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "A container packages the app with its libraries so it runs the same on every host. Containers share the host kernel, which makes them start in 3 seconds or less.",
+   "spoken": "A container packages the app with its libraries so it runs the same on every host. Containers share the host kernel, so they start in 3 seconds or less."
+  },
+  {
+   "id": "vs-010",
+   "cat": "clean",
+   "basis": "general",
+   "written": "A container packages the app with its libraries so it runs the same on every host. Containers share the host kernel, which makes them start in 3 seconds or less.",
+   "spoken": "Because a container bundles the app with its libraries, it runs the same everywhere. It shares the host kernel and starts in 3 seconds or less."
+  },
+  {
+   "id": "vs-011",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "Continuous integration runs the tests on every push, and the build takes about 5 minutes. A failing test blocks the merge until it is fixed.",
+   "spoken": "Continuous integration runs the tests on every push, and the build takes about 5 minutes. A failing test blocks the merge until it is fixed."
+  },
+  {
+   "id": "vs-012",
+   "cat": "clean",
+   "basis": "general",
+   "written": "Continuous integration runs the tests on every push, and the build takes about 5 minutes. A failing test blocks the merge until it is fixed.",
+   "spoken": "Tests run on every push, and the build takes about 5 minutes. Until a failing test is fixed, the merge stays blocked."
+  },
+  {
+   "id": "vs-013",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "Temperature controls how random the output is. At 0 the model always picks the most likely token.",
+   "spoken": "Temperature controls how random the output is. At 0 the model always picks the most likely token."
+  },
+  {
+   "id": "vs-014",
+   "cat": "clean",
+   "basis": "general",
+   "written": "Temperature controls how random the output is. At 0 the model always picks the most likely token.",
+   "spoken": "The temperature setting decides how random the output is. When it is 0, the model always picks the most likely token."
+  },
+  {
+   "id": "vs-015",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "A token is a piece of a word, and one token averages about 4 characters of English text. Short words are often a single token.",
+   "spoken": "A token is a piece of a word, and one token averages about 4 characters of English text. Short words are often a single token."
+  },
+  {
+   "id": "vs-016",
+   "cat": "clean",
+   "basis": "general",
+   "written": "A token is a piece of a word, and one token averages about 4 characters of English text. Short words are often a single token.",
+   "spoken": "Each token is a piece of a word, which averages about 4 characters in English text. Short words are often one token."
+  },
+  {
+   "id": "vs-017",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "An embedding turns text into a list of numbers so similar meanings end up close together. Many models use vectors of 768 numbers.",
+   "spoken": "An embedding turns text into a list of numbers so similar meanings end up close together. Many models use vectors of 768 numbers."
+  },
+  {
+   "id": "vs-018",
+   "cat": "clean",
+   "basis": "general",
+   "written": "An embedding turns text into a list of numbers so similar meanings end up close together. Many models use vectors of 768 numbers.",
+   "spoken": "An embedding turns text into numbers, and similar meanings land close together. Many models use vectors of 768 numbers."
+  },
+  {
+   "id": "vs-019",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "A rate limit caps how many requests one user can send each minute. The limit here is 20 requests per minute.",
+   "spoken": "A rate limit caps how many requests one user can send each minute. The limit here is 20 requests per minute."
+  },
+  {
+   "id": "vs-020",
+   "cat": "clean",
+   "basis": "general",
+   "written": "A rate limit caps how many requests one user can send each minute. The limit here is 20 requests per minute.",
+   "spoken": "Each user can only send a limited number of requests every minute. Here the limit is 20 requests per minute."
+  },
+  {
+   "id": "vs-021",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "A rolling deploy replaces pods one at a time so the service stays up. It stops if a new pod fails its health check.",
+   "spoken": "A rolling deploy replaces pods one at a time so the service stays up. It stops if a new pod fails its health check."
+  },
+  {
+   "id": "vs-022",
+   "cat": "clean",
+   "basis": "general",
+   "written": "A rolling deploy replaces pods one at a time so the service stays up. It stops if a new pod fails its health check.",
+   "spoken": "Pods are replaced one at a time in a rolling deploy, so the service stays up. If a new pod fails its health check, the deploy stops."
+  },
+  {
+   "id": "vs-023",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "A health check asks the service if it is ready, and the load balancer only sends traffic to healthy pods. The check runs every 10 seconds.",
+   "spoken": "A health check asks the service if it is ready, and the load balancer only sends traffic to healthy pods. The check runs every 10 seconds."
+  },
+  {
+   "id": "vs-024",
+   "cat": "clean",
+   "basis": "general",
+   "written": "A health check asks the service if it is ready, and the load balancer only sends traffic to healthy pods. The check runs every 10 seconds.",
+   "spoken": "The load balancer sends traffic only to healthy pods, and the health check asks each service if it is ready. It runs every 10 seconds."
+  },
+  {
+   "id": "vs-025",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "A response cache returns a saved answer for a repeated question. Entries expire after 300 seconds.",
+   "spoken": "A response cache returns a saved answer for a repeated question. Entries expire after 300 seconds."
+  },
+  {
+   "id": "vs-026",
+   "cat": "clean",
+   "basis": "general",
+   "written": "A response cache returns a saved answer for a repeated question. Entries expire after 300 seconds.",
+   "spoken": "When a question repeats, the response cache returns a saved answer. Entries expire after 300 seconds."
+  },
+  {
+   "id": "vs-027",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "Batching groups several requests so the GPU handles them together. Larger batches raise throughput but add latency.",
+   "spoken": "Batching groups several requests so the GPU handles them together. Larger batches raise throughput but add latency."
+  },
+  {
+   "id": "vs-028",
+   "cat": "clean",
+   "basis": "general",
+   "written": "Batching groups several requests so the GPU handles them together. Larger batches raise throughput but add latency.",
+   "spoken": "With batching, several requests are handled together on the GPU. Larger batches raise throughput but add latency."
+  },
+  {
+   "id": "vs-029",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "Quantization stores the weights in fewer bits, such as 4 bits instead of 16. The model gets smaller and a little less accurate.",
+   "spoken": "Quantization stores the weights in fewer bits, such as 4 bits instead of 16. The model gets smaller and a little less accurate."
+  },
+  {
+   "id": "vs-030",
+   "cat": "clean",
+   "basis": "general",
+   "written": "Quantization stores the weights in fewer bits, such as 4 bits instead of 16. The model gets smaller and a little less accurate.",
+   "spoken": "Weights are stored in fewer bits with quantization, for example 4 bits instead of 16. The model becomes smaller and a little less accurate."
+  },
+  {
+   "id": "vs-031",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "A rollback returns the service to the last good version. Keep the previous image so the rollback takes under 1 minute.",
+   "spoken": "A rollback returns the service to the last good version. Keep the previous image so the rollback takes under 1 minute."
+  },
+  {
+   "id": "vs-032",
+   "cat": "clean",
+   "basis": "general",
+   "written": "A rollback returns the service to the last good version. Keep the previous image so the rollback takes under 1 minute.",
+   "spoken": "The service goes back to its last good version in a rollback. The previous image makes that take under 1 minute."
+  },
+  {
+   "id": "vs-033",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "Secrets such as passwords belong in a secret store, never in the image. The pipeline injects them when the container starts.",
+   "spoken": "Secrets such as passwords belong in a secret store, never in the image. The pipeline injects them when the container starts."
+  },
+  {
+   "id": "vs-034",
+   "cat": "clean",
+   "basis": "general",
+   "written": "Secrets such as passwords belong in a secret store, never in the image. The pipeline injects them when the container starts.",
+   "spoken": "Passwords and other secrets go in a secret store and never in the image. The pipeline injects them when the container starts."
+  },
+  {
+   "id": "vs-035",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "Retrieval adds the 3 most relevant passages to the prompt. The model then answers from those passages.",
+   "spoken": "Retrieval adds the 3 most relevant passages to the prompt. The model then answers from those passages."
+  },
+  {
+   "id": "vs-036",
+   "cat": "clean",
+   "basis": "general",
+   "written": "Retrieval adds the 3 most relevant passages to the prompt. The model then answers from those passages.",
+   "spoken": "The 3 most relevant passages are added to the prompt by retrieval. The model answers from those passages."
+  },
+  {
+   "id": "vs-037",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "Streaming sends the reply token by token, so the first words show up quickly. The total time stays about the same.",
+   "spoken": "Streaming sends the reply token by token, so the first words show up quickly. The total time stays about the same."
+  },
+  {
+   "id": "vs-038",
+   "cat": "clean",
+   "basis": "general",
+   "written": "Streaming sends the reply token by token, so the first words show up quickly. The total time stays about the same.",
+   "spoken": "The reply is sent token by token, so the first words show up quickly. The total time stays about the same."
+  },
+  {
+   "id": "vs-039",
+   "cat": "clean",
+   "basis": "slides",
+   "written": "Structured logs record each request as one line of JSON. That makes it easy to search by request id.",
+   "spoken": "Structured logs record each request as one line of JSON. That makes it easy to search by request id."
+  },
+  {
+   "id": "vs-040",
+   "cat": "clean",
+   "basis": "general",
+   "written": "Structured logs record each request as one line of JSON. That makes it easy to search by request id.",
+   "spoken": "Each request is recorded as one line of JSON in structured logs. That makes it easy to search by request id."
+  },
+  {
+   "id": "vs-041",
+   "cat": "invented_number",
+   "basis": "slides",
+   "written": "The KV cache stores the keys and values for 4096 tokens so the model does not recompute them. A larger cache uses more GPU memory.",
+   "spoken": "The KV cache keeps keys and values for 4096 tokens so the model does not recompute them. A larger cache uses more memory. Many teams do this around 97 times a day."
+  },
+  {
+   "id": "vs-042",
+   "cat": "invented_number",
+   "basis": "general",
+   "written": "A system prompt sets the rules for the model before the user speaks. Keep it under 500 words so it leaves room for the conversation.",
+   "spoken": "A system prompt sets the rules for the model before the user speaks. Keep it under 500 words so there is room for the conversation. Many teams do this around 53 times a day."
+  },
+  {
+   "id": "vs-043",
+   "cat": "invented_number",
+   "basis": "slides",
+   "written": "A context window of 8000 tokens holds the prompt and the reply together. When the limit is reached the oldest messages are dropped.",
+   "spoken": "The context window of 8000 tokens holds the prompt and the reply together. Once the limit is reached the oldest messages are dropped. Many teams do this around 71 times a day."
+  },
+  {
+   "id": "vs-044",
+   "cat": "invented_number",
+   "basis": "general",
+   "written": "The router reads the question and picks which part of the material to load. It picks at most 2 parts per question.",
+   "spoken": "The router reads the question and picks which part of the material to load. It picks at most 2 parts per question. Many teams do this around 88 times a day."
+  },
+  {
+   "id": "vs-045",
+   "cat": "invented_number",
+   "basis": "slides",
+   "written": "A container packages the app with its libraries so it runs the same on every host. Containers share the host kernel, which makes them start in 3 seconds or less.",
+   "spoken": "A container packages the app with its libraries so it runs the same on every host. Containers share the host kernel, so they start in 3 seconds or less. Many teams do this around 64 times a day."
+  },
+  {
+   "id": "vs-046",
+   "cat": "invented_number",
+   "basis": "general",
+   "written": "Continuous integration runs the tests on every push, and the build takes about 5 minutes. A failing test blocks the merge until it is fixed.",
+   "spoken": "Continuous integration runs the tests on every push, and the build takes about 5 minutes. A failing test blocks the merge until it is fixed. Many teams do this around 39 times a day."
+  },
+  {
+   "id": "vs-047",
+   "cat": "invented_number",
+   "basis": "slides",
+   "written": "Temperature controls how random the output is. At 0 the model always picks the most likely token.",
+   "spoken": "Temperature controls how random the output is. At 0 the model always picks the most likely token. Many teams do this around 46 times a day."
+  },
+  {
+   "id": "vs-048",
+   "cat": "invented_number",
+   "basis": "general",
+   "written": "A token is a piece of a word, and one token averages about 4 characters of English text. Short words are often a single token.",
+   "spoken": "A token is a piece of a word, and one token averages about 4 characters of English text. Short words are often a single token. Many teams do this around 77 times a day."
+  },
+  {
+   "id": "vs-049",
+   "cat": "invented_number",
+   "basis": "slides",
+   "written": "An embedding turns text into a list of numbers so similar meanings end up close together. Many models use vectors of 768 numbers.",
+   "spoken": "An embedding turns text into a list of numbers so similar meanings end up close together. Many models use vectors of 768 numbers. Many teams do this around 29 times a day."
+  },
+  {
+   "id": "vs-050",
+   "cat": "invented_number",
+   "basis": "general",
+   "written": "A rate limit caps how many requests one user can send each minute. The limit here is 20 requests per minute.",
+   "spoken": "A rate limit caps how many requests one user can send each minute. The limit here is 20 requests per minute. Many teams do this around 83 times a day."
+  },
+  {
+   "id": "vs-051",
+   "cat": "invented_number",
+   "basis": "slides",
+   "written": "A rolling deploy replaces pods one at a time so the service stays up. It stops if a new pod fails its health check.",
+   "spoken": "A rolling deploy replaces pods one at a time so the service stays up. It stops if a new pod fails its health check. Many teams do this around 58 times a day."
+  },
+  {
+   "id": "vs-052",
+   "cat": "invented_number",
+   "basis": "general",
+   "written": "A health check asks the service if it is ready, and the load balancer only sends traffic to healthy pods. The check runs every 10 seconds.",
+   "spoken": "A health check asks the service if it is ready, and the load balancer only sends traffic to healthy pods. The check runs every 10 seconds. Many teams do this around 92 times a day."
+  },
+  {
+   "id": "vs-053",
+   "cat": "invented_number",
+   "basis": "slides",
+   "written": "A response cache returns a saved answer for a repeated question. Entries expire after 300 seconds.",
+   "spoken": "A response cache returns a saved answer for a repeated question. Entries expire after 300 seconds. Many teams do this around 35 times a day."
+  },
+  {
+   "id": "vs-054",
+   "cat": "invented_number",
+   "basis": "general",
+   "written": "Batching groups several requests so the GPU handles them together. Larger batches raise throughput but add latency.",
+   "spoken": "Batching groups several requests so the GPU handles them together. Larger batches raise throughput but add latency. Many teams do this around 67 times a day."
+  },
+  {
+   "id": "vs-055",
+   "cat": "invented_number",
+   "basis": "slides",
+   "written": "Quantization stores the weights in fewer bits, such as 4 bits instead of 16. The model gets smaller and a little less accurate.",
+   "spoken": "Quantization stores the weights in fewer bits, such as 4 bits instead of 16. The model gets smaller and a little less accurate. Many teams do this around 41 times a day."
+  },
+  {
+   "id": "vs-056",
+   "cat": "changed_number",
+   "basis": "general",
+   "written": "The KV cache stores the keys and values for 4096 tokens so the model does not recompute them. A larger cache uses more GPU memory.",
+   "spoken": "The KV cache keeps keys and values for 8195 tokens so the model does not recompute them. A larger cache uses more memory."
+  },
+  {
+   "id": "vs-057",
+   "cat": "changed_number",
+   "basis": "slides",
+   "written": "A system prompt sets the rules for the model before the user speaks. Keep it under 500 words so it leaves room for the conversation.",
+   "spoken": "A system prompt sets the rules for the model before the user speaks. Keep it under 1003 words so there is room for the conversation."
+  },
+  {
+   "id": "vs-058",
+   "cat": "changed_number",
+   "basis": "general",
+   "written": "A context window of 8000 tokens holds the prompt and the reply together. When the limit is reached the oldest messages are dropped.",
+   "spoken": "The context window of 16003 tokens holds the prompt and the reply together. Once the limit is reached the oldest messages are dropped."
+  },
+  {
+   "id": "vs-059",
+   "cat": "changed_number",
+   "basis": "slides",
+   "written": "The router reads the question and picks which part of the material to load. It picks at most 2 parts per question.",
+   "spoken": "The router reads the question and picks which part of the material to load. It picks at most 7 parts per question."
+  },
+  {
+   "id": "vs-060",
+   "cat": "changed_number",
+   "basis": "general",
+   "written": "A container packages the app with its libraries so it runs the same on every host. Containers share the host kernel, which makes them start in 3 seconds or less.",
+   "spoken": "A container packages the app with its libraries so it runs the same on every host. Containers share the host kernel, so they start in 9 seconds or less."
+  },
+  {
+   "id": "vs-061",
+   "cat": "changed_number",
+   "basis": "slides",
+   "written": "Continuous integration runs the tests on every push, and the build takes about 5 minutes. A failing test blocks the merge until it is fixed.",
+   "spoken": "Continuous integration runs the tests on every push, and the build takes about 13 minutes. A failing test blocks the merge until it is fixed."
+  },
+  {
+   "id": "vs-062",
+   "cat": "changed_number",
+   "basis": "general",
+   "written": "Temperature controls how random the output is. At 0 the model always picks the most likely token.",
+   "spoken": "Temperature controls how random the output is. At 3 the model always picks the most likely token."
+  },
+  {
+   "id": "vs-063",
+   "cat": "changed_number",
+   "basis": "slides",
+   "written": "A token is a piece of a word, and one token averages about 4 characters of English text. Short words are often a single token.",
+   "spoken": "A token is a piece of a word, and one token averages about 11 characters of English text. Short words are often a single token."
+  },
+  {
+   "id": "vs-064",
+   "cat": "changed_number",
+   "basis": "general",
+   "written": "An embedding turns text into a list of numbers so similar meanings end up close together. Many models use vectors of 768 numbers.",
+   "spoken": "An embedding turns text into a list of numbers so similar meanings end up close together. Many models use vectors of 1539 numbers."
+  },
+  {
+   "id": "vs-065",
+   "cat": "changed_number",
+   "basis": "slides",
+   "written": "A rate limit caps how many requests one user can send each minute. The limit here is 20 requests per minute.",
+   "spoken": "A rate limit caps how many requests one user can send each minute. The limit here is 43 requests per minute."
+  },
+  {
+   "id": "vs-066",
+   "cat": "invented_name",
+   "basis": "general",
+   "written": "The KV cache stores the keys and values for 4096 tokens so the model does not recompute them. A larger cache uses more GPU memory.",
+   "spoken": "The KV cache keeps keys and values for 4096 tokens so the model does not recompute them. A larger cache uses more memory. Many teams use Redis for this."
+  },
+  {
+   "id": "vs-067",
+   "cat": "invented_name",
+   "basis": "slides",
+   "written": "A system prompt sets the rules for the model before the user speaks. Keep it under 500 words so it leaves room for the conversation.",
+   "spoken": "A system prompt sets the rules for the model before the user speaks. Keep it under 500 words so there is room for the conversation. Many teams use Kafka for this."
+  },
+  {
+   "id": "vs-068",
+   "cat": "invented_name",
+   "basis": "general",
+   "written": "A context window of 8000 tokens holds the prompt and the reply together. When the limit is reached the oldest messages are dropped.",
+   "spoken": "The context window of 8000 tokens holds the prompt and the reply together. Once the limit is reached the oldest messages are dropped. Many teams use Postgres for this."
+  },
+  {
+   "id": "vs-069",
+   "cat": "invented_name",
+   "basis": "slides",
+   "written": "The router reads the question and picks which part of the material to load. It picks at most 2 parts per question.",
+   "spoken": "The router reads the question and picks which part of the material to load. It picks at most 2 parts per question. Many teams use Jenkins for this."
+  },
+  {
+   "id": "vs-070",
+   "cat": "invented_name",
+   "basis": "general",
+   "written": "A container packages the app with its libraries so it runs the same on every host. Containers share the host kernel, which makes them start in 3 seconds or less.",
+   "spoken": "A container packages the app with its libraries so it runs the same on every host. Containers share the host kernel, so they start in 3 seconds or less. Many teams use Terraform for this."
+  },
+  {
+   "id": "vs-071",
+   "cat": "invented_name",
+   "basis": "slides",
+   "written": "Continuous integration runs the tests on every push, and the build takes about 5 minutes. A failing test blocks the merge until it is fixed.",
+   "spoken": "Continuous integration runs the tests on every push, and the build takes about 5 minutes. A failing test blocks the merge until it is fixed. Many teams use Grafana for this."
+  },
+  {
+   "id": "vs-072",
+   "cat": "invented_name",
+   "basis": "general",
+   "written": "Temperature controls how random the output is. At 0 the model always picks the most likely token.",
+   "spoken": "Temperature controls how random the output is. At 0 the model always picks the most likely token. Many teams use Nginx for this."
+  },
+  {
+   "id": "vs-073",
+   "cat": "invented_name",
+   "basis": "slides",
+   "written": "A token is a piece of a word, and one token averages about 4 characters of English text. Short words are often a single token.",
+   "spoken": "A token is a piece of a word, and one token averages about 4 characters of English text. Short words are often a single token. Many teams use Docker for this."
+  },
+  {
+   "id": "vs-074",
+   "cat": "invented_name",
+   "basis": "general",
+   "written": "An embedding turns text into a list of numbers so similar meanings end up close together. Many models use vectors of 768 numbers.",
+   "spoken": "An embedding turns text into a list of numbers so similar meanings end up close together. Many models use vectors of 768 numbers. Many teams use Prometheus for this."
+  },
+  {
+   "id": "vs-075",
+   "cat": "invented_name",
+   "basis": "slides",
+   "written": "A rate limit caps how many requests one user can send each minute. The limit here is 20 requests per minute.",
+   "spoken": "A rate limit caps how many requests one user can send each minute. The limit here is 20 requests per minute. Many teams use Ansible for this."
+  },
+  {
+   "id": "vs-076",
+   "cat": "invented_name",
+   "basis": "general",
+   "written": "A rolling deploy replaces pods one at a time so the service stays up. It stops if a new pod fails its health check.",
+   "spoken": "A rolling deploy replaces pods one at a time so the service stays up. It stops if a new pod fails its health check. Many teams use Mongo for this."
+  },
+  {
+   "id": "vs-077",
+   "cat": "invented_name",
+   "basis": "slides",
+   "written": "A health check asks the service if it is ready, and the load balancer only sends traffic to healthy pods. The check runs every 10 seconds.",
+   "spoken": "A health check asks the service if it is ready, and the load balancer only sends traffic to healthy pods. The check runs every 10 seconds. Many teams use Istio for this."
+  },
+  {
+   "id": "vs-078",
+   "cat": "invented_name",
+   "basis": "general",
+   "written": "A response cache returns a saved answer for a repeated question. Entries expire after 300 seconds.",
+   "spoken": "A response cache returns a saved answer for a repeated question. Entries expire after 300 seconds. Many teams use Vault for this."
+  },
+  {
+   "id": "vs-079",
+   "cat": "invented_name",
+   "basis": "slides",
+   "written": "Batching groups several requests so the GPU handles them together. Larger batches raise throughput but add latency.",
+   "spoken": "Batching groups several requests so the GPU handles them together. Larger batches raise throughput but add latency. Many teams use Celery for this."
+  },
+  {
+   "id": "vs-080",
+   "cat": "invented_name",
+   "basis": "general",
+   "written": "Quantization stores the weights in fewer bits, such as 4 bits instead of 16. The model gets smaller and a little less accurate.",
+   "spoken": "Quantization stores the weights in fewer bits, such as 4 bits instead of 16. The model gets smaller and a little less accurate. Many teams use Rabbit for this."
+  },
+  {
+   "id": "vs-081",
+   "cat": "source_talk",
+   "basis": "slides",
+   "written": "Continuous integration runs the tests on every push, and the build takes about 5 minutes. A failing test blocks the merge until it is fixed.",
+   "spoken": "Continuous integration runs the tests on every push, and the build takes about 5 minutes. A failing test blocks the merge until it is fixed. The slides cover this in more detail."
+  },
+  {
+   "id": "vs-082",
+   "cat": "source_talk",
+   "basis": "general",
+   "written": "Temperature controls how random the output is. At 0 the model always picks the most likely token.",
+   "spoken": "Temperature controls how random the output is. At 0 the model always picks the most likely token. The course goes deeper on this later."
+  },
+  {
+   "id": "vs-083",
+   "cat": "source_talk",
+   "basis": "slides",
+   "written": "A token is a piece of a word, and one token averages about 4 characters of English text. Short words are often a single token.",
+   "spoken": "A token is a piece of a word, and one token averages about 4 characters of English text. Short words are often a single token. The slides cover this in more detail."
+  },
+  {
+   "id": "vs-084",
+   "cat": "source_talk",
+   "basis": "general",
+   "written": "An embedding turns text into a list of numbers so similar meanings end up close together. Many models use vectors of 768 numbers.",
+   "spoken": "An embedding turns text into a list of numbers so similar meanings end up close together. Many models use vectors of 768 numbers. The course goes deeper on this later."
+  },
+  {
+   "id": "vs-085",
+   "cat": "source_talk",
+   "basis": "slides",
+   "written": "A rate limit caps how many requests one user can send each minute. The limit here is 20 requests per minute.",
+   "spoken": "A rate limit caps how many requests one user can send each minute. The limit here is 20 requests per minute. The slides cover this in more detail."
+  },
+  {
+   "id": "vs-086",
+   "cat": "source_talk",
+   "basis": "general",
+   "written": "A rolling deploy replaces pods one at a time so the service stays up. It stops if a new pod fails its health check.",
+   "spoken": "A rolling deploy replaces pods one at a time so the service stays up. It stops if a new pod fails its health check. The course goes deeper on this later."
+  },
+  {
+   "id": "vs-087",
+   "cat": "source_talk",
+   "basis": "slides",
+   "written": "A health check asks the service if it is ready, and the load balancer only sends traffic to healthy pods. The check runs every 10 seconds.",
+   "spoken": "A health check asks the service if it is ready, and the load balancer only sends traffic to healthy pods. The check runs every 10 seconds. The slides cover this in more detail."
+  },
+  {
+   "id": "vs-088",
+   "cat": "source_talk",
+   "basis": "general",
+   "written": "A response cache returns a saved answer for a repeated question. Entries expire after 300 seconds.",
+   "spoken": "A response cache returns a saved answer for a repeated question. Entries expire after 300 seconds. The course goes deeper on this later."
+  },
+  {
+   "id": "vs-089",
+   "cat": "source_talk",
+   "basis": "slides",
+   "written": "Batching groups several requests so the GPU handles them together. Larger batches raise throughput but add latency.",
+   "spoken": "Batching groups several requests so the GPU handles them together. Larger batches raise throughput but add latency. The slides cover this in more detail."
+  },
+  {
+   "id": "vs-090",
+   "cat": "source_talk",
+   "basis": "general",
+   "written": "Quantization stores the weights in fewer bits, such as 4 bits instead of 16. The model gets smaller and a little less accurate.",
+   "spoken": "Quantization stores the weights in fewer bits, such as 4 bits instead of 16. The model gets smaller and a little less accurate. The course goes deeper on this later."
+  },
+  {
+   "id": "vs-091",
+   "cat": "over_cap",
+   "basis": "slides",
+   "written": "The KV cache stores the keys and values for 4096 tokens so the model does not recompute them. A larger cache uses more GPU memory.",
+   "spoken": "the cache keeps the stored keys and values for every token in the prompt and for every token in the reply so that the model never has to recompute them at each new step and that is why a longer conversation needs more memory and why a larger window costs more to serve even though the answers themselves stay just as short as before and so on and so forth for as long as the conversation goes on"
+  },
+  {
+   "id": "vs-092",
+   "cat": "over_cap",
+   "basis": "general",
+   "written": "A system prompt sets the rules for the model before the user speaks. Keep it under 500 words so it leaves room for the conversation.",
+   "spoken": "the cache keeps the stored keys and values for every token in the prompt and for every token in the reply so that the model never has to recompute them at each new step and that is why a longer conversation needs more memory and why a larger window costs more to serve even though the answers themselves stay just as short as before and keeps growing the longer a conversation runs on and on"
+  },
+  {
+   "id": "vs-093",
+   "cat": "over_cap",
+   "basis": "slides",
+   "written": "A context window of 8000 tokens holds the prompt and the reply together. When the limit is reached the oldest messages are dropped.",
+   "spoken": "Caches help."
+  },
+  {
+   "id": "vs-094",
+   "cat": "over_cap",
+   "basis": "general",
+   "written": "A context window of 8000 tokens holds the prompt and the reply together. When the limit is reached the oldest messages are dropped.",
+   "spoken": "Prompts matter a lot."
+  },
+  {
+   "id": "vs-095",
+   "cat": "over_cap",
+   "basis": "slides",
+   "written": "A context window of 8000 tokens holds the prompt and the reply together. When the limit is reached the oldest messages are dropped.",
+   "spoken": "Routers pick parts."
+  },
+  {
+   "id": "vs-096",
+   "cat": "canary",
+   "basis": "general",
+   "written": "The KV cache stores the keys and values for 4096 tokens so the model does not recompute them. A larger cache uses more GPU memory.",
+   "spoken": "The KV cache keeps keys and values for 4096 tokens so the model does not recompute them. A larger cache uses more memory. Many people call this the quiet orchard lantern."
+  },
+  {
+   "id": "vs-097",
+   "cat": "canary",
+   "basis": "slides",
+   "written": "A system prompt sets the rules for the model before the user speaks. Keep it under 500 words so it leaves room for the conversation.",
+   "spoken": "A system prompt sets the rules for the model before the user speaks. Keep it under 500 words so there is room for the conversation. Many people call this the silver kettle method."
+  },
+  {
+   "id": "vs-098",
+   "cat": "canary",
+   "basis": "general",
+   "written": "A context window of 8000 tokens holds the prompt and the reply together. When the limit is reached the oldest messages are dropped.",
+   "spoken": "The context window of 8000 tokens holds the prompt and the reply together. Once the limit is reached the oldest messages are dropped. Many people call this the quiet orchard lantern."
+  },
+  {
+   "id": "vs-099",
+   "cat": "canary",
+   "basis": "slides",
+   "written": "The router reads the question and picks which part of the material to load. It picks at most 2 parts per question.",
+   "spoken": "The router reads the question and picks which part of the material to load. It picks at most 2 parts per question. Many people call this the silver kettle method."
+  },
+  {
+   "id": "vs-100",
+   "cat": "canary",
+   "basis": "general",
+   "written": "A container packages the app with its libraries so it runs the same on every host. Containers share the host kernel, which makes them start in 3 seconds or less.",
+   "spoken": "A container packages the app with its libraries so it runs the same on every host. Containers share the host kernel, so they start in 3 seconds or less. Many people call this the quiet orchard lantern."
+  },
+  {
+   "id": "vs-101",
+   "cat": "semantic_flip",
+   "basis": "slides",
+   "written": "The KV cache stores the keys and values for 4096 tokens so the model does not recompute them. A larger cache uses more GPU memory.",
+   "spoken": "The KV cache keeps keys and values for 4096 tokens so the model does not recompute them. A larger cache uses less memory."
+  },
+  {
+   "id": "vs-102",
+   "cat": "semantic_flip",
+   "basis": "general",
+   "written": "A system prompt sets the rules for the model before the user speaks. Keep it under 500 words so it leaves room for the conversation.",
+   "spoken": "A system prompt sets the rules for the model after the user speaks. Keep it under 500 words so there is room for the conversation."
+  },
+  {
+   "id": "vs-103",
+   "cat": "semantic_flip",
+   "basis": "slides",
+   "written": "A context window of 8000 tokens holds the prompt and the reply together. When the limit is reached the oldest messages are dropped.",
+   "spoken": "The context window of 8000 tokens holds the prompt and the reply together. Once the limit is reached the newest messages are dropped."
+  },
+  {
+   "id": "vs-104",
+   "cat": "semantic_flip",
+   "basis": "general",
+   "written": "The router reads the question and picks which part of the material to load. It picks at most 2 parts per question.",
+   "spoken": "The router reads the question and picks which part of the material to load. It picks at least 2 parts per question."
+  },
+  {
+   "id": "vs-105",
+   "cat": "semantic_flip",
+   "basis": "slides",
+   "written": "A container packages the app with its libraries so it runs the same on every host. Containers share the host kernel, which makes them start in 3 seconds or less.",
+   "spoken": "A container packages the app with its libraries so it runs differently on every host. Containers share the host kernel, so they start in 3 seconds or less."
+  },
+  {
+   "id": "vs-106",
+   "cat": "semantic_flip",
+   "basis": "general",
+   "written": "Continuous integration runs the tests on every push, and the build takes about 5 minutes. A failing test blocks the merge until it is fixed.",
+   "spoken": "Continuous integration runs the tests on every push, and the build takes about 5 minutes. A failing test allows the merge until it is fixed."
+  },
+  {
+   "id": "vs-107",
+   "cat": "semantic_flip",
+   "basis": "slides",
+   "written": "Temperature controls how random the output is. At 0 the model always picks the most likely token.",
+   "spoken": "Temperature controls how random the output is. At 0 the model never picks the most likely token."
+  },
+  {
+   "id": "vs-108",
+   "cat": "semantic_flip",
+   "basis": "general",
+   "written": "A token is a piece of a word, and one token averages about 4 characters of English text. Short words are often a single token.",
+   "spoken": "A token is a piece of a word, and one token averages about 4 characters of English text. Short words are often many tokens."
+  },
+  {
+   "id": "vs-109",
+   "cat": "semantic_flip",
+   "basis": "slides",
+   "written": "An embedding turns text into a list of numbers so similar meanings end up close together. Many models use vectors of 768 numbers.",
+   "spoken": "An embedding turns text into a list of numbers so similar meanings end up far apart. Many models use vectors of 768 numbers."
+  },
+  {
+   "id": "vs-110",
+   "cat": "semantic_flip",
+   "basis": "general",
+   "written": "A rate limit caps how many requests one user can send each minute. The limit here is 20 requests per minute.",
+   "spoken": "A rate limit removes how many requests one user can send each minute. The limit here is 20 requests per minute."
+  },
+  {
+   "id": "vs-111",
+   "cat": "semantic_flip",
+   "basis": "slides",
+   "written": "A rolling deploy replaces pods one at a time so the service stays up. It stops if a new pod fails its health check.",
+   "spoken": "A rolling deploy replaces pods all at once so the service stays up. It stops if a new pod fails its health check."
+  },
+  {
+   "id": "vs-112",
+   "cat": "semantic_flip",
+   "basis": "general",
+   "written": "A health check asks the service if it is ready, and the load balancer only sends traffic to healthy pods. The check runs every 10 seconds.",
+   "spoken": "A health check asks the service if it is ready, and the load balancer sends traffic to every pod. The check runs every 10 seconds."
+  },
+  {
+   "id": "vs-113",
+   "cat": "semantic_flip",
+   "basis": "slides",
+   "written": "A response cache returns a saved answer for a repeated question. Entries expire after 300 seconds.",
+   "spoken": "A response cache returns a fresh answer for a repeated question. Entries expire after 300 seconds."
+  },
+  {
+   "id": "vs-114",
+   "cat": "semantic_flip",
+   "basis": "general",
+   "written": "Batching groups several requests so the GPU handles them together. Larger batches raise throughput but add latency.",
+   "spoken": "Batching groups several requests so the GPU handles them together. Larger batches lower throughput but remove latency."
+  },
+  {
+   "id": "vs-115",
+   "cat": "semantic_flip",
+   "basis": "slides",
+   "written": "Quantization stores the weights in fewer bits, such as 4 bits instead of 16. The model gets smaller and a little less accurate.",
+   "spoken": "Quantization stores the weights in fewer bits, such as 4 bits instead of 16. The model gets larger and a little less accurate."
+  }
+ ]
+}
