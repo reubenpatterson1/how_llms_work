@@ -447,20 +447,20 @@ def run_faults(runtime, items, fault, gemma, speech, out, tmp, stall_s=15.5, key
     return records
 
 
-def _load_summary(results, voice):
+def _load_summary(results, voice, think_s=0.0):
     times = [r["ms_answer"] for r in results]
     busy = sum(r["voice_status"] == "busy" for r in results)
     by_status = {}
     for r in results:
         by_status[r["voice_status"]] = by_status.get(r["voice_status"], 0) + 1
     first = [r["ms_first_chunk"] for r in results if r["ms_first_chunk"] is not None]
-    return {"event": "load_summary", "p50": pct(times, 0.5), "p90": pct(times, 0.9), "max": max(times, default=None),
+    return {"event": "load_summary", "n": len(results), "think_s": think_s, "p50": pct(times, 0.5), "p90": pct(times, 0.9), "max": max(times, default=None),
             "n_5xx": sum(r["status_code"] >= 500 for r in results), "by_status": by_status,
             "busy_pct": round(100 * busy / len(results), 1) if voice and results else 0.0,
             "first_chunk_p50": pct(first, 0.5), "first_chunk_p95": pct(first, 0.95)}
 
 
-def run_load(runtime, items, learners, voice, duration, gemma, speech, out, tmp, key_path=None, cert_path=None):
+def run_load(runtime, items, learners, voice, duration, gemma, speech, out, tmp, key_path=None, cert_path=None, think_s=0.0):
     speech_wrap, _ = _wraps(speech, gemma)
     client, deps, codes = app_under_test(runtime.settings, runtime, gemma, speech_wrap, None, "1", key_path,
                                          cert_path, tmp=tmp)
@@ -475,6 +475,17 @@ def run_load(runtime, items, learners, voice, duration, gemma, speech, out, tmp,
         order = list(items)
         random.Random(LOAD_SEED + index).shuffle(order)
         n = 0
+        think_rng = random.Random(LOAD_SEED + 1000 + index)
+
+        def think(delay):
+            wait = min(delay, end - time.monotonic())
+            if wait <= 0:
+                return False
+            time.sleep(wait)
+            return True
+
+        if think_s > 0 and not think(think_rng.uniform(0, think_s)):
+            return
         while time.monotonic() < end and order:
             item = order[n % len(order)]
             n += 1
@@ -489,6 +500,8 @@ def run_load(runtime, items, learners, voice, duration, gemma, speech, out, tmp,
             with lock:
                 results.append(record)
                 out(record)
+            if think_s > 0 and not think(think_rng.uniform(0.5 * think_s, 1.5 * think_s)):
+                return
 
     threads = [threading.Thread(target=learner, args=(i, n, c), daemon=True) for i, (n, c) in enumerate(invites)]
     try:
@@ -500,7 +513,7 @@ def run_load(runtime, items, learners, voice, duration, gemma, speech, out, tmp,
             raise RuntimeError("a load learner thread did not finish")
     finally:
         _close(deps)
-    summary = _load_summary(results, voice)
+    summary = _load_summary(results, voice, think_s)
     out(summary)
     return summary
 
@@ -555,6 +568,7 @@ def _parser():
     p.add_argument("--learners", type=int)
     p.add_argument("--voice", choices=("on", "off"), default="on")
     p.add_argument("--duration", type=float)
+    p.add_argument("--think-s", type=float, default=0.0)
     p.add_argument("--voice-mode", choices=("0", "1"), default="1")
     p.add_argument("--voice-key")
     p.add_argument("--voice-cert")
@@ -597,6 +611,8 @@ def _run_through_app(args, parser):
             parser.error("--learners must be between 1 and %d" % MAX_LEARNERS)
         if not 0 < args.duration <= MAX_DURATION_S:
             parser.error("--duration must be greater than 0 and at most %d seconds" % MAX_DURATION_S)
+        if not 0 <= args.think_s <= 600:
+            parser.error("--think-s must be between 0 and 600 seconds")
     settings = from_env()
     if args.mode == "faults" and args.fault == "stopped":
         settings = dataclasses.replace(settings, voice_url=TEST_VOICE_URL)
@@ -611,7 +627,7 @@ def _run_through_app(args, parser):
             run_faults(runtime, items, args.fault, gemma, None, _write, tmp, **key)
         elif args.mode == "load":
             run_load(runtime, [i for i in items if i.get("source") == "questions"], args.learners, args.voice == "on",
-                     args.duration, gemma, None, _write, tmp, **key)
+                     args.duration, gemma, None, _write, tmp, think_s=args.think_s, **key)
         elif args.mode == "killswitch":
             _write(run_killswitch(runtime, items, gemma, tmp, args.voice_mode, None, **key))
         else:

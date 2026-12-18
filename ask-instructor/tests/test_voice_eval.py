@@ -320,6 +320,16 @@ def test_runner_command_and_refusals(tmp_path):
     assert not (tmp_path / "o2.jsonl").exists()
 
 
+def test_runner_think_s(tmp_path):
+    data = tmp_path / "data"; (data / "voice").mkdir(parents=True)
+    (data / "voice.key").write_text("K"); (data / "voice" / "cert.pem").write_text("C")
+    r = _run_voice_sh(tmp_path, data, "lbl", str(tmp_path / "o.jsonl"), "--mode", "load", "--learners", "7", "--duration", "900", "--think-s", "120")
+    assert r.returncode == 0, r.stderr
+    assert "--think-s 120" in (tmp_path / "argv").read_text().splitlines()[-1]
+    bad = _run_voice_sh(tmp_path, data, "lbl", str(tmp_path / "o2.jsonl"), "--mode", "load", "--think-s", "abc")
+    assert bad.returncode == 2 and "--think-s must be a number" in bad.stderr
+
+
 def _rec(status="ok", ms=100, code=200, first=None):
     return {"event": "load", "ms_answer": ms, "status_code": code, "voice_status": status, "final_state": "ready", "ms_first_chunk": first}
 
@@ -357,6 +367,61 @@ def test_load_cap_messages(capsys):
         with pytest.raises(SystemExit):
             voice_eval.main(["--mode", "load", *args])
         assert text in capsys.readouterr().err
+
+
+def _count_load(runtime, tmp_path, learners, duration, think_s):
+    out = []
+    summary = voice_eval.run_load(runtime, FAKE_ITEMS, learners=learners, voice=True, duration=duration, gemma=FakeTextGemma(loop=True),
+                                  speech=FakeSpeechOK(), out=out.append, tmp=tmp_path, think_s=think_s)
+    return [r for r in out if r["event"] == "load"], summary
+
+
+def test_load_think_time_slows_learners(runtime, tmp_path):
+    fast, _ = _count_load(runtime, tmp_path, 1, 3, 0.0)
+    assert len(fast) >= 5
+    slow, summary = _count_load(runtime, tmp_path, 1, 3, 1.0)
+    assert len(slow) <= 4
+    assert summary["n"] == len(slow) and summary["think_s"] == 1.0
+    many, summary = _count_load(runtime, tmp_path, 3, 3, 1.0)
+    assert summary["n"] == len(many) and summary["think_s"] == 1.0
+
+
+def test_load_think_schedule_deterministic(runtime, tmp_path, monkeypatch):
+    class Clock:
+        def __init__(self):
+            self.now = 0.0
+            self.delays = []
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, d):
+            if d != voice_eval.POLL_S:
+                self.delays.append(d)
+                self.now += d
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    monkeypatch.setattr(voice_eval, "POLL_S", 0.123456)
+    runs = []
+    for _ in range(2):
+        clock = Clock()
+        monkeypatch.setattr(voice_eval, "time", clock)
+        voice_eval.run_load(runtime, FAKE_ITEMS, learners=1, voice=True, duration=50, gemma=FakeTextGemma(loop=True),
+                            speech=FakeSpeechOK(), out=lambda r: None, tmp=tmp_path, think_s=10.0)
+        runs.append(clock.delays)
+    assert runs[0] == runs[1] and len(runs[0]) >= 3
+    assert 0 <= runs[0][0] <= 10.0
+    assert all(5.0 <= d <= 15.0 for d in runs[0][1:-1])
+
+
+@pytest.mark.parametrize("value", ["-1", "601"])
+def test_load_think_s_rejected(value, capsys):
+    with pytest.raises(SystemExit) as e:
+        voice_eval.main(["--mode", "load", "--learners=2", "--duration=5", "--think-s=" + value])
+    assert e.value.code == 2
+    assert "between 0 and 600" in capsys.readouterr().err
 
 
 class DriftGemma(FakeTextGemma):
