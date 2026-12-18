@@ -8,6 +8,8 @@ Nothing here may hold the voice reference, its transcript, keys or certificates;
 
 - `GET /healthz`: `200 ok` once the model is loaded and warmed, `503` before then. No key.
 - `POST /v1/render`: header `X-Voice-Key`; JSON `{"text": 1-600 chars, "voice": "reuben", "style": "teacher_warm"}`. Returns `200 audio/wav` (mono 16-bit PCM at the model's native rate) with headers `X-Audio-Seconds` and `X-Render-Ms`.
+- `POST /v1/stream`: same headers, body and limit as `/v1/render`. Returns `200 application/octet-stream` of framed PCM (`X-Audio-Format: pcm_s16le_framed`): each frame is a 4-byte little-endian length followed by that many bytes of mono 16-bit PCM at the rate in `X-Sample-Rate`; a zero-length frame is the end marker, and a stream that ends without it failed part-way. `/v1/render` stays for Phase 3 and tools.
+- `GET /healthz` returns `503 stuck` (`{"error": "stuck"}`) when a request has held the speech lock for more than 45 s.
 - Errors are JSON `{"error": code}`: 400 `bad_request`, 401 `unauthorized`, 503 `busy` or `not_ready`, 500 `failed`.
 - One log line per render: status, text length, audio seconds, render ms. Never the text, never the key.
 

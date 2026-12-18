@@ -1,11 +1,11 @@
 import re
-from typing import Callable, Mapping
+from typing import Callable, Iterator, Mapping
 
 import numpy as np
 
 from .pronounce import respell
 from .registry import STYLES, Voice
-from .wav import encode_wav, wav_seconds
+from .wav import encode_wav, pcm16, wav_seconds
 
 
 def check_gpu(env: Mapping[str, str], device_count: Callable[[], int]) -> None:
@@ -23,3 +23,22 @@ def render_samples(engine, voice: Voice, text: str, style: str) -> tuple[np.ndar
 def synthesize(engine, voice: Voice, text: str, style: str) -> tuple[bytes, float]:
     samples, rate = render_samples(engine, voice, text, style)
     return encode_wav(samples, rate), wav_seconds(len(samples), rate)
+
+
+def stream_pcm(engine, voice: Voice, text: str, style: str) -> tuple[int, Iterator[bytes]]:
+    it = engine.stream(respell(text), voice, STYLES[style])
+    try:
+        first = next(it)
+    except StopIteration:
+        raise RuntimeError("no audio")
+
+    def gen():
+        try:
+            yield pcm16(first[0])
+            for a, _ in it:
+                if len(a):
+                    yield pcm16(a)
+        finally:
+            it.close()
+
+    return first[1], gen()

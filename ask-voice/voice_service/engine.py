@@ -1,4 +1,5 @@
 import threading
+from typing import Iterator
 
 import numpy as np
 
@@ -11,6 +12,8 @@ class StubEngine:
     def __init__(self):
         self.calls = []
         self.fail = False
+        self.parts = 2
+        self.fail_after: int | None = None
         self.hold: threading.Event | None = None
         self.loaded = False
 
@@ -24,6 +27,17 @@ class StubEngine:
         if self.fail:
             raise RuntimeError("stub engine failure")
         return np.zeros(len(text) * 240, dtype=np.float32), self.rate
+
+    def stream(self, text, voice, instruct):
+        self.calls.append((text, voice.name, instruct))
+        if self.hold is not None:
+            self.hold.wait()
+        if self.fail:
+            raise RuntimeError("stub engine failure")
+        for i, part in enumerate(np.array_split(np.zeros(len(text) * 240, np.float32), self.parts)):
+            if self.fail_after is not None and i == self.fail_after:
+                raise RuntimeError("stub engine failure")
+            yield part, self.rate
 
 
 class QwenEngine:
@@ -47,12 +61,15 @@ class QwenEngine:
         self.model = FasterQwen3TTS.from_pretrained(MODEL_ID, device="cuda", local_files_only=True)
         self.model.warmup()
 
-    def render(self, text, voice, instruct):
-        chunks, sr = [], None
+    def stream(self, text, voice, instruct) -> Iterator[tuple[np.ndarray, int]]:
         for item in self.model.generate_voice_clone_streaming(
             text=text, language="English", ref_audio=str(voice.ref_wav),
             ref_text=voice.ref_text, instruct=instruct,
         ):
-            audio, sr = item[0], item[1]
-            chunks.append(np.asarray(audio).reshape(-1))
+            yield np.asarray(item[0]).reshape(-1), int(item[1])
+
+    def render(self, text, voice, instruct):
+        chunks, sr = [], None
+        for audio, sr in self.stream(text, voice, instruct):
+            chunks.append(audio)
         return np.concatenate(chunks), sr

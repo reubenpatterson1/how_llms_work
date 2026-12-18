@@ -20,7 +20,7 @@ FAKES = {
         '#!/bin/sh\necho "curl $*" >> "$FAKE_LOG"\n'
         'out=""; hdr=""; url=""\n'
         'while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; -D) hdr="$2"; shift;; https://*) url="$1";; esac; shift; done\n'
-        'case "$url" in */healthz) echo ok;; *) [ -n "$out" ] && echo RIFF > "$out"; [ -n "$hdr" ] && printf "HTTP/1.1 200 OK\\r\\nX-Audio-Seconds: 2.000\\r\\n" > "$hdr";; esac\n'
+        'case "$url" in */healthz) echo ok;; */v1/stream) [ -n "$out" ] && echo PCM > "$out"; [ -n "$hdr" ] && printf "HTTP/1.1 200 OK\\r\\nX-Sample-Rate: 24000\\r\\n" > "$hdr";; *) [ -n "$out" ] && echo RIFF > "$out"; [ -n "$hdr" ] && printf "HTTP/1.1 200 OK\\r\\nX-Audio-Seconds: 2.000\\r\\n" > "$hdr";; esac\n'
     ),
 }
 
@@ -218,4 +218,6 @@ def test_smoke_keeps_key_out_of_argv(tmp_path):
     wavs = list(tmp_path.glob("ask-voice-smoke-*.wav"))
     assert len(wavs) == 1 and oct(wavs[0].stat().st_mode & 0o777) == "0o600"
     assert "VOICEKEY-SENTINEL" not in (tmp_path / "fake.log").read_text() + out and not list((tmp_path).glob("**/ask-voice-hdr*"))
+    log = (tmp_path / "fake.log").read_text()
+    assert "/v1/stream" in log and "-N" in log.split() and not list(tmp_path.glob("ask-voice-smoke-*.pcmf")) and "X-Sample-Rate: 24000" in out
     assert subprocess.run(["bash", SMOKE, "--bind", "10.0.0.5:8450"], stdin=subprocess.DEVNULL, env=env).returncode == 2

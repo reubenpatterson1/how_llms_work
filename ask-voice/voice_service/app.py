@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import struct
 import threading
 import time
 from pathlib import Path
@@ -12,17 +13,71 @@ from flask import Flask, Response, jsonify, request
 
 from .engine import QwenEngine
 from .registry import STYLES, Voice, load_voices
-from .synth import check_gpu, synthesize
+from .synth import check_gpu, stream_pcm, synthesize
 
 MAX_BODY = 4096
 MAX_TEXT = 600
+LOCK_WAIT = 1.0
+STUCK_S = 45.0
 
 log = logging.getLogger(__name__)
 
 
-def create_app(engine, voices: dict[str, Voice], key: str, ready: threading.Event) -> Flask:
+class _Holder:
+    def __init__(self, clock):
+        self.lock = threading.Lock()
+        self.since = None
+        self.clock = clock
+
+    def acquire(self) -> bool:
+        if not self.lock.acquire(timeout=LOCK_WAIT):
+            return False
+        self.since = self.clock()
+        return True
+
+    def release(self) -> None:
+        self.since = None
+        self.lock.release()
+
+
+class _Stream:
+    def __init__(self, chunks, release, log_fields):
+        self.chunks = chunks
+        self.release = release
+        self.chars, self.rate, self.t0 = log_fields
+        self.pcm_bytes = 0
+        self.complete = False
+        self.closed = False
+        self.closed_lock = threading.Lock()
+
+    def __iter__(self):
+        try:
+            for b in self.chunks:
+                self.pcm_bytes += len(b)
+                yield struct.pack("<I", len(b)) + b
+            self.complete = True
+            yield b"\x00\x00\x00\x00"
+        except Exception:
+            return
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        with self.closed_lock:
+            if self.closed:
+                return
+            self.closed = True
+        try:
+            self.chunks.close()
+        finally:
+            self.release()
+            log.info("stream status=%d chars=%d audio_s=%.2f ms=%d complete=%d", 200, self.chars,
+                     self.pcm_bytes / 2 / self.rate, int((time.monotonic() - self.t0) * 1000), int(self.complete))
+
+
+def create_app(engine, voices: dict[str, Voice], key: str, ready: threading.Event, clock=time.monotonic) -> Flask:
     app = Flask(__name__)
-    lock = threading.Lock()
+    holder = _Holder(clock)
 
     @app.after_request
     def no_store(resp):
@@ -32,18 +87,20 @@ def create_app(engine, voices: dict[str, Voice], key: str, ready: threading.Even
     @app.get("/healthz")
     def healthz():
         if ready.is_set():
+            since = holder.since
+            if since is not None and clock() - since > STUCK_S:
+                return jsonify(error="stuck"), 503
             return Response(b"ok", status=200)
         return jsonify(error="not_ready"), 503
 
-    def reply(status, error, chars=0):
-        log.info("render status=%d chars=%d audio_s=%.2f ms=%d", status, chars, 0.0, 0)
+    def reply(name, status, error, chars=0):
+        log.info("%s status=%d chars=%d audio_s=%.2f ms=%d", name, status, chars, 0.0, 0)
         return jsonify(error=error), status
 
-    @app.post("/v1/render")
-    def render():
+    def admit(name):
         sent = request.headers.get("X-Voice-Key", "")
         if not hmac.compare_digest(sent.encode(), key.encode()):
-            return reply(401, "unauthorized")
+            return reply(name, 401, "unauthorized"), None
         body = None
         raw = b""
         if request.content_length is None or request.content_length <= MAX_BODY:
@@ -59,23 +116,51 @@ def create_app(engine, voices: dict[str, Voice], key: str, ready: threading.Even
                 or not isinstance(text, str) or not 1 <= len(text) <= MAX_TEXT or not text.strip()
                 or not isinstance(body["voice"], str) or body["voice"] not in voices
                 or not isinstance(body["style"], str) or body["style"] not in STYLES):
-            return reply(400, "bad_request", chars)
+            return reply(name, 400, "bad_request", chars), None
         if not ready.is_set():
-            return reply(503, "not_ready", chars)
-        if not lock.acquire(blocking=False):
-            return reply(503, "busy", chars)
+            return reply(name, 503, "not_ready", chars), None
+        if not holder.acquire():
+            return reply(name, 503, "busy", chars), None
+        return None, (body, text, chars)
+
+    @app.post("/v1/render")
+    def render():
+        denied, ok = admit("render")
+        if denied is not None:
+            return denied
+        body, text, chars = ok
         try:
             t0 = time.monotonic()
             wav, seconds = synthesize(engine, voices[body["voice"]], text, body["style"])
             ms = int((time.monotonic() - t0) * 1000)
         except Exception:
-            return reply(500, "failed", chars)
+            return reply("render", 500, "failed", chars)
         finally:
-            lock.release()
+            holder.release()
         log.info("render status=%d chars=%d audio_s=%.2f ms=%d", 200, chars, seconds, ms)
         resp = Response(wav, status=200, mimetype="audio/wav")
         resp.headers["X-Audio-Seconds"] = f"{seconds:.3f}"
         resp.headers["X-Render-Ms"] = str(ms)
+        return resp
+
+    @app.post("/v1/stream")
+    def stream():
+        denied, ok = admit("stream")
+        if denied is not None:
+            return denied
+        body, text, chars = ok
+        t0 = time.monotonic()
+        try:
+            rate, chunks = stream_pcm(engine, voices[body["voice"]], text, body["style"])
+        except Exception:
+            holder.release()
+            log.info("stream status=500 chars=%d audio_s=0.00 ms=0 complete=0", chars)
+            return jsonify(error="failed"), 500
+        stream_body = _Stream(chunks, holder.release, (chars, rate, t0))
+        resp = Response(stream_body, status=200, mimetype="application/octet-stream", direct_passthrough=True)
+        resp.headers["X-Sample-Rate"] = str(rate)
+        resp.headers["X-Audio-Format"] = "pcm_s16le_framed"
+        resp.call_on_close(stream_body.close)
         return resp
 
     return app

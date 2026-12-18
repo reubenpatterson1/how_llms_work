@@ -26,18 +26,26 @@ echo "healthz: ok"
 
 hdr=$(mktemp "${TMPDIR:-/tmp}/ask-voice-hdr.XXXXXX")
 resp=$(mktemp "${TMPDIR:-/tmp}/ask-voice-resp.XXXXXX")
-trap 'rm -f "$hdr" "$resp"' EXIT
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+pcm="${TMPDIR:-/tmp}/ask-voice-smoke-$ts.pcmf"
+trap 'rm -f "$hdr" "$resp" "$pcm"' EXIT
 chmod 600 "$hdr" "$resp"
 key=$(<"$ROOT/secrets/voice.key")
 printf 'X-Voice-Key: %s\n' "$key" > "$hdr"
 unset key
 
-ts=$(date -u +%Y%m%dT%H%M%SZ)
 wav="${TMPDIR:-/tmp}/ask-voice-smoke-$ts.wav"
 curl -sS --max-time 60 --fail --cacert "$ROOT/tls/cert.pem" -X POST "https://$bind/v1/render" \
   -H "Content-Type: application/json" -H "@$hdr" -D "$resp" -o "$wav" \
   -d '{"text":"This is a short test of the speech service.","voice":"reuben","style":"teacher_warm"}'
 
 tr -d '\r' < "$resp" | grep -i '^X-Audio-Seconds:' || echo "X-Audio-Seconds: (missing)"
+curl -sS -N --max-time 60 --fail --cacert "$ROOT/tls/cert.pem" -X POST "https://$bind/v1/stream" \
+  -H "Content-Type: application/json" -H "@$hdr" -D "$resp" -o "$pcm" \
+  -w 'stream: first byte %{time_starttransfer} s, total %{time_total} s\n' \
+  -d '{"text":"This is a short test of the speech service.","voice":"reuben","style":"teacher_warm"}'
+tr -d '\r' < "$resp" | grep -i '^X-Sample-Rate:' || echo "X-Sample-Rate: (missing)"
+rm -f "$pcm"
+echo "Check: first byte should be at least 2 s before total; if they are equal, the stream is being buffered."
 nvidia-smi --query-gpu=index,memory.used --format=csv
 echo "Listen, then delete it: rm $wav"

@@ -1,4 +1,4 @@
-import io, json, logging, threading, time, wave
+import io, json, logging, struct, threading, time, wave
 import pytest
 from voice_service.app import build, check_gpu, create_app
 from voice_service.engine import StubEngine
@@ -135,3 +135,72 @@ def test_heavy_imports_are_lazy():
     from pathlib import Path
     r = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+def post_stream(c, body=B, key=KEY, **kw): return c.post("/v1/stream", headers={"X-Voice-Key": key} if key else {}, json=body, **kw)
+def frames_of(data):
+    out, i = [], 0
+    while i + 4 <= len(data):
+        (n,) = struct.unpack_from("<I", data, i); i += 4
+        if n == 0: return out, i == len(data)
+        out.append(data[i:i + n]); i += n
+    return out, False
+
+def test_stream_frames_headers_and_equality_with_render(tmp_path):
+    c, _ = mk(tmp_path); r = post_stream(c); fr, clean = frames_of(r.data)
+    assert (r.status_code, r.mimetype, r.headers["X-Sample-Rate"], r.headers["X-Audio-Format"], r.headers["Cache-Control"], clean) == (
+        200, "application/octet-stream", "24000", "pcm_s16le_framed", "no-store", True)
+    w = wave.open(io.BytesIO(post(c).data)); assert len(fr) == 2 and b"".join(fr) == w.readframes(w.getnframes())
+
+def test_stream_shares_admission(tmp_path):
+    c, eng = mk(tmp_path)
+    assert post_stream(c, key="wrong").status_code == 401 and post_stream(c, {**B, "text": "x" * 601}).status_code == 400
+    assert post_stream(c, {**B, "text": "x" * 600}).status_code == 200 and eng.calls[-1][0] == "x" * 600
+    c2, _ = mk(tmp_path, ready=False); assert post_stream(c2).get_json() == {"error": "not_ready"}
+
+def test_stream_busy_while_render_holds_lock(tmp_path):
+    eng = StubEngine(); eng.hold = threading.Event(); c, _ = mk(tmp_path, engine=eng)
+    t = threading.Thread(target=lambda: post(c)); t.start()
+    while not eng.calls: pass
+    r = post_stream(c); assert (r.status_code, r.get_json()) == (503, {"error": "busy"})
+    eng.hold.set(); t.join()
+
+def test_stream_failure_before_audio_is_500_and_releases_lock(tmp_path):
+    eng = StubEngine(); eng.fail = True; c, _ = mk(tmp_path, engine=eng)
+    r = post_stream(c); assert (r.status_code, r.get_json()) == (500, {"error": "failed"})
+    eng.fail = False; assert post_stream(c).status_code == 200
+
+def test_stream_failure_mid_stream_has_no_end_marker_and_releases_lock(tmp_path):
+    eng = StubEngine(); eng.fail_after = 1; c, _ = mk(tmp_path, engine=eng)
+    r = post_stream(c); fr, clean = frames_of(r.data)
+    assert r.status_code == 200 and len(fr) == 1 and clean is False
+    eng.fail_after = None; assert post_stream(c).status_code == 200
+
+def test_stream_client_close_releases_lock(tmp_path):
+    c, _ = mk(tmp_path); r = post_stream(c, buffered=False)
+    next(iter(r.response)); r.close()
+    assert post(c).status_code == 200
+
+def test_stream_closed_before_reading_releases_lock(tmp_path):
+    c, _ = mk(tmp_path); r = post_stream(c, buffered=False); r.close()
+    assert post(c).status_code == 200 and post_stream(c).status_code == 200
+
+def test_lock_waits_up_to_1s_before_busy(tmp_path):
+    eng = StubEngine(); eng.hold = threading.Event(); c, _ = mk(tmp_path, engine=eng)
+    t = threading.Thread(target=lambda: post(c)); t.start()
+    while not eng.calls: pass
+    threading.Timer(0.3, eng.hold.set).start()
+    assert post_stream(c).status_code == 200      # the render finished within the 1 s wait
+    t.join()
+
+def test_healthz_stuck_after_45s(tmp_path):
+    clk = [1000.0]; eng = StubEngine(); eng.hold = threading.Event(); ev = threading.Event(); ev.set()
+    c = create_app(eng, {"reuben": Voice("reuben", tmp_path / "ref.wav", "Ref words.")}, KEY, ev, clock=lambda: clk[0]).test_client()
+    t = threading.Thread(target=lambda: post(c)); t.start()
+    while not eng.calls: pass
+    clk[0] += 45.0; assert c.get("/healthz").status_code == 200
+    clk[0] += 0.1; r = c.get("/healthz"); assert (r.status_code, r.get_json()) == (503, {"error": "stuck"})
+    eng.hold.set(); t.join(); assert c.get("/healthz").status_code == 200
+
+def test_stream_logs_one_line_without_text(tmp_path, caplog):
+    caplog.set_level(logging.INFO); c, _ = mk(tmp_path); post_stream(c, {**B, "text": "TOPSECRET-SPOKEN-TEXT words"}).data
+    assert caplog.text.count("stream status=200") == 1 and "complete=1" in caplog.text and "TOPSECRET" not in caplog.text and KEY not in caplog.text
