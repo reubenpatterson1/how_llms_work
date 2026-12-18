@@ -163,7 +163,7 @@ def test_install_gpu_guard_refuses_missing_nvidia_smi(tmp_path):
 
 def test_install_accepts_private_bind(tmp_path):
     rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path, overrides={"--bind": "172.31.5.10:8450"})], ["yes", "yes"], fake_env(tmp_path))
-    assert rc == 0, out and "gpu processes" in out
+    assert rc == 0 and "gpu processes" in out, out
 
 
 def test_install_refuses_half_tls_pair(tmp_path):
