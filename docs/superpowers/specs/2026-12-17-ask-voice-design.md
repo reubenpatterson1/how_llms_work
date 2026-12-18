@@ -587,7 +587,8 @@ Test code and fixtures; helper names below the interfaces above; README prose; t
 - The opener is added by code from `basis`; the "Umm," is inserted by code at a hashed one-in-three rate, never by the model.
 - Declines, leak replacements and errors are not spoken.
 - Storage: spoken text logged (NULL after a canary hit); no audio stored anywhere; PCM in ask-service memory for at most 10 minutes; in the browser, `Int16` audio for the 5 most recent answers.
-- Accepted, bounded: relay traffic of two requests per 500 ms tick (status plus slice) per learner while an answer streams, at most 60 s per answer and usually about 8 s. Merging status into the slice response would halve it, but needs a binary header the relay cannot inspect and changes every layer; not adopted.
+- Accepted, bounded (design review M8): the 45 s job deadline is enforced per received frame, so a trickling upstream can hold the render thread about 15 s past it (one read timeout).
+- Accepted, bounded (design review M4): relay traffic of two requests per 500 ms tick (status plus slice) per learner while an answer streams, at most 60 s per answer and usually about 8 s. Merging status into the slice response would halve it, but needs a binary header the relay cannot inspect and changes every layer; not adopted.
 - Audio format: mono 16-bit little-endian PCM at the model's native rate, no encoding step. Ask uses raw framed PCM (`/v1/stream`) and raw slices; a WAV file exists only from `/v1/render` (Phase 3, tools).
 - Logging: 7 new columns; thumbs cover the answer as a whole; `voice_played` comes from the single `p=1`/`p=2` status request of the first play.
 - Voice reference: outside git, mode 700/600, `SHA256SUMS`, original kept by the user, spike copy deleted.
