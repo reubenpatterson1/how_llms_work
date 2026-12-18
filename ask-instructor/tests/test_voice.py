@@ -139,3 +139,184 @@ def test_has_room_true_when_full_but_final_job_exists():
     clk = Clock(); st = JobStore(clk, cap=2)
     st.add(job(0, clk)); st.add(job(1, clk)); assert st.has_room() is False
     st.get("id1").done = True; assert st.has_room() is True
+
+
+import dataclasses, json, logging
+from ask_service.checks import Checked
+from ask_service.config import Settings
+from ask_service.invites import Invite
+from ask_service.logdb import LogDB
+from ask_service.voice import VoiceService, build_voice
+from conftest import FakeGemma
+
+ANA, BO, OWN = Invite("A" * 20, "Ana", "tester"), Invite("B" * 20, "Bo", "tester"), Invite("O" * 20, "Owner", "owner")
+SL = Checked("slides", "The Parse step runs first. Then the build runs.", ("part4/s5",), False)
+GOOD = json.dumps({"spoken": "The Parse step runs first, and the Wrap Prompt step comes after it."})   # "Wrap Prompt" is only in s5's stage-2 text
+SEC = b"\x00\x00" * 24000   # one second of PCM at 24 kHz
+
+class FakeSpeech:
+    def __init__(self, clk=None):
+        self.ok, self.texts, self.frames, self.fail_first, self.fail_at, self.advance, self.clk, self.on_pull = True, [], [SEC] * 3, False, None, 0.0, clk, None
+    def healthy(self): return self.ok
+    def stream(self, text):
+        self.texts.append(text)
+        if self.fail_first: raise SpeechError("x")
+        def gen():
+            for i, f in enumerate(self.frames):
+                if self.on_pull: self.on_pull(i)
+                if self.fail_at == i: raise SpeechError("drop")
+                if self.clk: self.clk.t += self.advance
+                yield f
+        return 24000, gen()
+
+def svc(runtime, tmp_path, replies=(GOOD,), mode="1", judge=False, clk=None, pending=None):
+    clk = clk or Clock(); db = LogDB(tmp_path / "l.db"); sp = FakeSpeech(clk)
+    v = VoiceService(mode, FakeGemma(list(replies)), sp, runtime, db, "gemma4", judge=judge, clock=clk,
+                     schedule=(pending.append if pending is not None else (lambda f: f())))
+    return v, sp, db, clk
+
+def row(db): return db.add(invite_name="Ana", module="part4")
+
+@pytest.mark.parametrize("mode,inv,req,basis,leaked,ok,expect", [
+    ("0", OWN, True, "slides", False, True, "off_setting"), ("owner", ANA, True, "slides", False, True, "off_setting"),
+    ("owner", OWN, True, "slides", False, True, None), ("1", ANA, False, "slides", False, True, "not_requested"),
+    ("1", ANA, True, "none", False, True, "skipped_basis"), ("1", ANA, True, "none", True, True, "skipped_basis"),
+    ("1", ANA, True, "general", False, False, "unhealthy"), ("1", ANA, True, "general", False, True, None)])
+def test_eligibility_matrix(runtime, tmp_path, mode, inv, req, basis, leaked, ok, expect):
+    v, sp, _, _ = svc(runtime, tmp_path, mode=mode); sp.ok = ok
+    assert v.decide(inv, req, Checked(basis, "A b.", (), leaked)) == expect
+
+def test_ok_path_streams_once_and_logs(runtime, tmp_path):
+    v, sp, db, clk = svc(runtime, tmp_path); r = row(db)
+    sid = v.submit(ANA, r, SL); assert len(sid) == 32
+    clk.t += 0.5; assert v.render_next() is True
+    assert v.status(sid, "Ana") == {"state": "ready", "samples": 72000, "rate": 24000, "audio_ms": 3000, "done": True}
+    got = db.recent()[0]
+    assert (got["voice_status"], got["voice_retried"], got["voice_shortened"], got["voice_played"], got["ms_first_chunk"]) == ("ok", False, False, None, 500)
+    assert len(sp.texts) == 1 and got["spoken"] == sp.texts[0]   # the whole checked text, one generation
+    j = v._store.get(sid); assert (j.frame_samples, j.ms_first_audio, j.ms_done) == ([24000, 48000, 72000], 500, 500)
+
+def test_ready_only_after_2000ms_and_status_answers_mid_stream(runtime, tmp_path):
+    v, sp, db, _ = svc(runtime, tmp_path); sid = v.submit(ANA, row(db), SL); seen = []
+    sp.on_pull = lambda i: seen.append((v.status(sid, "Ana")["state"], v.status(sid, "Ana")["audio_ms"], v.slice(sid, "Ana", 0)))
+    v.render_next()
+    assert [(s, ms, len(b)) for s, ms, b in seen] == [("pending", 0, 0), ("pending", 1000, 48000), ("ready", 2000, 96000)]
+
+def test_short_clip_is_ready_at_end(runtime, tmp_path):
+    v, sp, db, _ = svc(runtime, tmp_path); sp.frames = [SEC[:24000]]   # 500 ms
+    sid = v.submit(ANA, row(db), SL); v.render_next()
+    assert v.status(sid, "Ana") == {"state": "ready", "samples": 12000, "rate": 24000, "audio_ms": 500, "done": True}
+    assert db.recent()[0]["ms_first_chunk"] is not None
+
+def test_slices(runtime, tmp_path):
+    v, _, db, _ = svc(runtime, tmp_path); sid = v.submit(ANA, row(db), SL); v.render_next()
+    assert (len(v.slice(sid, "Ana", 0)), len(v.slice(sid, "Ana", 24000)), v.slice(sid, "Ana", 72000)) == (144000, 96000, b"")
+    assert v.slice(sid, "Ana", 72001) is None and v.slice(sid, "Bo", 0) is None and v.status(sid, "Bo") is None
+
+def test_first_play_marks_once_with_how(runtime, tmp_path):
+    v, _, db, _ = svc(runtime, tmp_path, replies=[GOOD, GOOD])
+    a = v.submit(ANA, row(db), SL); v.render_next()
+    v.status(a, "Ana"); v.slice(a, "Ana", 0); assert db.recent()[0]["voice_played"] is None
+    v.status(a, "Ana", 1); v.status(a, "Ana", 2); assert db.recent()[0]["voice_played"] == 1
+    b = v.submit(BO, row(db), SL); v.render_next(); v.status(b, "Bo", 2); v.status(b, "Bo", 1)
+    assert db.recent()[0]["voice_played"] == 2 and v.status(b, "Ana", 1) is None
+
+def test_supersede_spares_rendering_job_and_other_invites(runtime, tmp_path):
+    pending = []; v, sp, db, _ = svc(runtime, tmp_path, replies=[GOOD] * 4, pending=pending)
+    a1 = v.submit(ANA, row(db), SL); b1 = v.submit(BO, row(db), SL); pending.pop(0)(); pending.pop(0)()
+    v._store.get(a1).rendering = True                    # a1 is mid-stream
+    a2 = v.submit(ANA, row(db), SL); a3 = v.submit(ANA, row(db), SL)
+    assert v.status(a2, "Ana")["state"] == "off" and v._store.get(a2).reason == "superseded"
+    assert v._store.get(a1).reason is None and v._store.get(b1).reason is None and v.status(a3, "Ana")["state"] == "pending"
+
+def test_queue_cap_and_busy(runtime, tmp_path):
+    v, _, db, _ = svc(runtime, tmp_path, replies=[GOOD] * 3)
+    for inv in (ANA, BO, OWN): v.submit(inv, row(db), SL)
+    assert v.decide(Invite("C" * 20, "Cy", "tester"), True, SL) == "busy"
+
+def test_wait_over_8s_is_busy(runtime, tmp_path):
+    v, sp, db, clk = svc(runtime, tmp_path); sid = v.submit(ANA, row(db), SL)
+    clk.t += 8.1; v.render_next()
+    assert (v.status(sid, "Ana")["state"], v._store.get(sid).reason, sp.texts) == ("off", "busy", [])
+
+def test_job_older_than_15s_at_render_start_is_busy(runtime, tmp_path):
+    pending = []; v, sp, db, clk = svc(runtime, tmp_path, pending=pending); sid = v.submit(ANA, row(db), SL)
+    clk.t += 10.0; pending.pop(0)()          # rewrite finishes 10 s after creation; enqueued now
+    clk.t += 5.1; v.render_next()           # waited 5.1 s (< 8 s) but 15.1 s old (> 15 s)
+    assert (v._store.get(sid).reason, sp.texts) == ("busy", [])
+
+def test_final_job_is_never_overwritten(runtime, tmp_path):
+    pending = []; v, sp, db, _ = svc(runtime, tmp_path, replies=[GOOD, '{"faithful": false}'], judge=True, pending=pending)
+    r1 = row(db); a1 = v.submit(ANA, r1, SL); real, calls = v.gemma.chat, []
+    def chat(body, timeout=None):
+        calls.append(1)
+        if len(calls) == 2: v.submit(ANA, row(db), SL)   # supersedes a1 while its judge call runs
+        return real(body, timeout)
+    v.gemma.chat = chat; pending.pop(0)()
+    j = v._store.get(a1); assert (j.reason, j.state, sp.texts) == ("superseded", "off", [])
+    assert [r["voice_status"] for r in db.recent() if r["id"] == r1] == ["superseded"]
+
+def test_whole_stream_before_next_job(runtime, tmp_path):
+    v, sp, db, _ = svc(runtime, tmp_path, replies=[GOOD, GOOD])
+    a = v.submit(ANA, row(db), SL); b = v.submit(BO, row(db), SL)
+    v.render_next()
+    assert v._store.get(a).done and v._store.get(b).samples == 0 and len(sp.texts) == 1
+
+def test_partial_and_render_failed(runtime, tmp_path):
+    v, sp, db, _ = svc(runtime, tmp_path, replies=[GOOD, GOOD]); sp.fail_at = 1
+    a = v.submit(ANA, row(db), SL); v.render_next()
+    assert (v.status(a, "Ana"), v._store.get(a).reason) == ({"state": "ready", "samples": 24000, "rate": 24000, "audio_ms": 1000, "done": True}, "partial")
+    sp.fail_at = None; sp.fail_first = True; b = v.submit(BO, row(db), SL); v.render_next()
+    assert (v.status(b, "Bo")["state"], v._store.get(b).reason) == ("off", "render_failed")
+
+def test_long_text_ends_render_failed_without_request(runtime, tmp_path):
+    long = json.dumps({"spoken": " ".join(["rebuilding"] * 59) + " Parse."})   # one sentence, 60 words, 655 characters (> 600)
+    real = SpeechClient("https://10.0.0.5:8450", VK, tmp_path / "c.pem", session=Sess(post=sresp(framed())))
+    v, _, db, _ = svc(runtime, tmp_path, replies=[long]); v.speech = real
+    sid = v.submit(ANA, row(db), SL); v.render_next()
+    assert v._store.get(sid).reason == "render_failed" and real.session.posts == []
+
+def test_deadline_45s_closes_stream_and_keeps_audio(runtime, tmp_path):
+    v, sp, db, clk = svc(runtime, tmp_path); sp.advance = 30.0   # frame 1 arrives at +30 s, frame 2 at +60 s
+    sid = v.submit(ANA, row(db), SL); v.render_next()
+    j = v._store.get(sid); assert (j.reason, j.state, j.done, j.samples) == ("timeout", "ready", True, 48000)
+
+def test_rewrite_failed(runtime, tmp_path):
+    v, _, db, _ = svc(runtime, tmp_path, replies=["bad", "bad"]); v.submit(ANA, row(db), SL)
+    assert (db.recent()[0]["voice_status"], db.recent()[0]["spoken"]) == ("rewrite_failed", None)
+
+def test_canary_on_spoken_text_stores_null(runtime, tmp_path):
+    rt = dataclasses.replace(runtime, canaries=("SENTINEL-CANARY-ALPHA",))
+    leak = json.dumps({"spoken": "The Parse step runs first, near the sentinel-canary-alpha thing."})
+    v, sp, db, _ = svc(rt, tmp_path, replies=[leak]); v.submit(ANA, row(db), SL)
+    assert (db.recent()[0]["voice_status"], db.recent()[0]["spoken"], sp.texts) == ("check_canary", None, [])
+
+@pytest.mark.parametrize("judge_reply,expect", [('{"faithful": true}', "ok"), ('{"faithful": false}', "check_judge"), (TimeoutError("t"), "check_judge")])
+def test_judge_fails_closed(runtime, tmp_path, judge_reply, expect):
+    v, _, db, _ = svc(runtime, tmp_path, replies=[GOOD, judge_reply], judge=True); v.submit(ANA, row(db), SL); v.render_next()
+    assert db.recent()[0]["voice_status"] == expect
+
+def test_judge_off_makes_one_call(runtime, tmp_path):
+    v, _, db, _ = svc(runtime, tmp_path); v.submit(ANA, row(db), SL); assert len(v.gemma.bodies) == 1
+
+def test_build_voice(tmp_path, runtime, caplog):
+    d = tmp_path / "d"; (d / "voice").mkdir(parents=True)
+    base = dict(data_dir=d, gemma_url="u", gemma_model="m", widget_version="1", second_image=True, stt="off")
+    db = LogDB(tmp_path / "l.db")
+    assert build_voice(Settings(**base), runtime, FakeGemma([]), db) is None
+    (d / "voice.key").write_text(VK); (d / "voice" / "cert.pem").write_text("CERT")
+    for s in [Settings(**base, voice="1", voice_url="http://10.0.0.5:8450"), Settings(**base, voice="1", voice_url="")]:
+        assert build_voice(s, runtime, FakeGemma([]), db) is None
+    good = Settings(**base, voice="1", voice_url="https://10.0.0.5:8450")
+    assert isinstance(build_voice(good, runtime, FakeGemma([]), db), VoiceService)
+    (d / "voice.key").write_text("tiny-key"); assert build_voice(good, runtime, FakeGemma([]), db) is None
+    assert "tiny-key" not in caplog.text and VK not in caplog.text and "voice disabled" in caplog.text
+
+def test_unexpected_stream_exception_finalizes_job_and_does_not_escape(runtime, tmp_path, caplog):
+    v, sp, db, _ = svc(runtime, tmp_path, replies=[GOOD, GOOD])
+    def boom(text): raise RuntimeError("secret detail")
+    sp.stream = boom; a = v.submit(ANA, row(db), SL)
+    assert v.render_next() is True and v._store.get(a).reason == "render_failed"
+    assert "secret detail" not in caplog.text and "RuntimeError" in caplog.text
+    sp.stream = FakeSpeech.stream.__get__(sp); sp.frames = [SEC]; b = v.submit(BO, row(db), SL)
+    assert v.render_next() is True and v._store.get(b).reason == "ok"

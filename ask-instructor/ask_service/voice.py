@@ -1,15 +1,21 @@
 """Speech service client (health, framed PCM stream) and in-memory job store."""
 from __future__ import annotations
 
+import logging
+import secrets
 import threading
 import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
 import requests
 
-from .spoken import MAX_RENDER_CHARS
+from .spoken import JUDGE_TIMEOUT, MAX_RENDER_CHARS, judge_body, parse_faithful, prepare, rewrite
+
+log = logging.getLogger("ask_service")
 
 VOICE_NAME = "reuben"
 VOICE_STYLE = "teacher_warm"
@@ -23,6 +29,12 @@ MIN_RATE = 8000
 MAX_RATE = 48000
 MAX_FRAME_BYTES = 4 * 1024 * 1024
 BUSY_RETRY_S = 0.3
+REWRITE_WORKERS = 2
+QUEUE_CAP = 3
+MAX_WAIT = 8.0
+MAX_AGE = 15.0
+JOB_DEADLINE = 45.0
+KEY_MIN = 32
 
 
 class SpeechError(Exception):
@@ -234,3 +246,264 @@ class JobStore:
 
     def jobs(self) -> list[Job]:
         return list(self._jobs.values())
+
+
+def reference_text(runtime, checked) -> str:
+    parts = [checked.answer]
+    if checked.basis == "slides":
+        for cite in checked.citations:
+            module, _, slide_id = cite.partition("/")
+            pack = runtime.packs.get(module)
+            slide = pack.slide(slide_id) if pack else None
+            if slide:
+                parts.extend(st.text for st in slide.stages)
+    return "\n".join(parts)
+
+
+class VoiceService:
+    def __init__(self, mode: str, gemma, speech, runtime, logdb, model: str, judge: bool = False,
+                 clock=time.monotonic, schedule=None):
+        self.mode = mode
+        self.gemma = gemma
+        self.speech = speech
+        self.runtime = runtime
+        self.logdb = logdb
+        self.model = model
+        self.judge = judge
+        self.clock = clock
+        self.schedule = schedule or self._schedule_pool
+        self._store = JobStore(clock)
+        self._queue: deque[Job] = deque()
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pool: ThreadPoolExecutor | None = None
+
+    def _schedule_pool(self, fn) -> None:
+        self._pool.submit(fn)
+
+    def _ms(self, since: float) -> int:
+        return int((self.clock() - since) * 1000)
+
+    def enabled_for(self, invite) -> bool:
+        return self.mode == "1" or (self.mode == "owner" and invite.role == "owner")
+
+    def available_for(self, invite) -> bool:
+        return self.enabled_for(invite) and self.speech.healthy()
+
+    def decide(self, invite, requested: bool, checked) -> str | None:
+        if not self.enabled_for(invite):
+            return "off_setting"
+        if not requested:
+            return "not_requested"
+        if checked.basis not in ("slides", "general") or checked.leaked:
+            return "skipped_basis"
+        if not self.speech.healthy():
+            return "unhealthy"
+        with self._lock:
+            others = sum(1 for j in self._queue if j.invite_name != invite.name)
+            if not self._store.has_room() or others >= QUEUE_CAP:
+                return "busy"
+        return None
+
+    def _finalize_locked(self, job: Job, reason: str) -> None:
+        if job.final:
+            return
+        job.reason = reason
+        if job.samples == 0:
+            job.state = "off"
+        else:
+            job.state = "ready"
+            if job.ms_first_chunk is None:
+                job.ms_first_chunk = self._ms(job.created)
+        job.done = True
+        job.rendering = False
+        if reason == "superseded" and job.ms_rewrite is None:
+            self.logdb.update_voice(job.row_id, voice_status=reason)
+            return
+        self.logdb.update_voice(
+            job.row_id, voice_status=reason, spoken=(None if reason == "check_canary" else job.spoken),
+            voice_retried=job.retried, voice_shortened=job.shortened, ms_rewrite=job.ms_rewrite,
+            ms_first_chunk=job.ms_first_chunk)
+
+    def _finalize(self, job: Job, reason: str) -> None:
+        with self._lock:
+            self._finalize_locked(job, reason)
+
+    def submit(self, invite, row_id: str, checked) -> str | None:
+        with self._lock:
+            for job in self._store.jobs():
+                if job.invite_name == invite.name and not job.final and not job.rendering:
+                    if job in self._queue:
+                        self._queue.remove(job)
+                    self._finalize_locked(job, "superseded")
+            if not self._store.has_room():
+                return None
+            speech_id = secrets.token_hex(16)
+            job = Job(speech_id, invite.name, row_id, checked.basis, checked.answer,
+                      reference_text(self.runtime, checked), self.clock())
+            if not self._store.add(job):
+                return None
+        self.schedule(lambda: self.run_rewrite(speech_id))
+        return speech_id
+
+    def run_rewrite(self, speech_id: str) -> None:
+        with self._lock:
+            job = self._store.get(speech_id)
+            if job is None or job.final:
+                return
+        rw = rewrite(self.gemma.chat, self.model, job.written, job.basis, self.clock)
+        with self._lock:
+            if job.final:
+                return
+            job.retried = rw.retried
+            job.ms_rewrite = rw.ms
+        if rw.status is not None:
+            self._finalize(job, "rewrite_failed")
+            return
+        prepared = prepare(rw.body, job.written, job.reference, job.basis, speech_id, self.runtime.canaries)
+        if prepared.status is not None:
+            job.spoken = prepared.spoken
+            self._finalize(job, prepared.status)
+            return
+        if self.judge:
+            try:
+                faithful = parse_faithful(self.gemma.chat(judge_body(self.model, job.written, prepared.spoken),
+                                                          JUDGE_TIMEOUT)) is True
+            except Exception:
+                faithful = False
+            if not faithful:
+                self._finalize(job, "check_judge")
+                return
+        with self._lock:
+            if job.final:
+                return
+            job.spoken = prepared.spoken
+            job.shortened = prepared.shortened
+            job.body_words = prepared.body_words
+            if len(self._queue) >= QUEUE_CAP:
+                self._finalize_locked(job, "busy")
+                return
+            job.enqueued = self.clock()
+            self._queue.append(job)
+            self._cond.notify()
+
+    def render_next(self, timeout: float | None = 0) -> bool:
+        with self._lock:
+            if not self._queue and timeout:
+                self._cond.wait(timeout)
+            job = None
+            while self._queue:
+                cand = self._queue.popleft()
+                if cand.final:
+                    continue
+                job = cand
+                break
+            if job is None:
+                return False
+            now = self.clock()
+            if now - job.enqueued > MAX_WAIT or now - job.created > MAX_AGE:
+                self._finalize_locked(job, "busy")
+                return True
+            job.rendering = True
+        t0 = self.clock()
+        frames = None
+        try:
+            try:
+                rate, frames = self.speech.stream(job.spoken)
+            except SpeechError:
+                job.render_ms = self._ms(t0)
+                self._finalize(job, "render_failed")
+                return True
+            reason = None
+            try:
+                for frame in frames:
+                    with self._lock:
+                        if job.rate is None:
+                            job.rate = rate
+                        job.pcm.extend(frame)
+                        job.frame_ms.append(self._ms(job.created))
+                        job.frame_samples.append(job.samples)
+                        if job.ms_first_audio is None:
+                            job.ms_first_audio = job.frame_ms[-1]
+                        if job.state == "pending" and job.audio_ms >= START_BUFFER_MS:
+                            job.state = "ready"
+                            job.ms_first_chunk = self._ms(job.created)
+                    if self.clock() - job.created > JOB_DEADLINE:
+                        frames.close()
+                        reason = "timeout"
+                        break
+                else:
+                    job.ms_done = self._ms(job.created)
+                    reason = "ok"
+            except SpeechError:
+                reason = "partial" if job.samples > 0 else "render_failed"
+            job.render_ms = self._ms(t0)
+            self._finalize(job, reason)
+        except Exception as exc:
+            log.warning("voice render failed: %s", type(exc).__name__)
+            if frames is not None:
+                try:
+                    frames.close()
+                except Exception:
+                    pass
+            self._finalize(job, "partial" if job.samples > 0 else "render_failed")
+        return True
+
+    def status(self, speech_id: str, invite_name: str, played: int | None = None) -> dict | None:
+        with self._lock:
+            job = self._store.get(speech_id)
+            if job is None or job.invite_name != invite_name:
+                return None
+            if played in (1, 2) and job.played is None:
+                job.played = played
+                self.logdb.update_voice(job.row_id, voice_played=played)
+            return {"state": job.state, "samples": job.samples, "rate": job.rate,
+                    "audio_ms": job.audio_ms, "done": job.done}
+
+    def slice(self, speech_id: str, invite_name: str, start: int) -> bytes | None:
+        with self._lock:
+            job = self._store.get(speech_id)
+            if job is None or job.invite_name != invite_name or start > job.samples:
+                return None
+            return bytes(job.pcm[2 * start:2 * job.samples])
+
+    def _render_loop(self) -> None:
+        while True:
+            try:
+                self.render_next(timeout=1.0)
+            except Exception as exc:
+                log.warning("voice render loop error: %s", type(exc).__name__)
+                time.sleep(0.1)
+
+    def start(self) -> None:
+        self._pool = ThreadPoolExecutor(REWRITE_WORKERS)
+        threading.Thread(target=self._render_loop, daemon=True).start()
+        self.speech.healthy()
+
+
+def build_voice(settings, runtime, gemma, logdb, key_path: Path | None = None,
+                cert_path: Path | None = None) -> VoiceService | None:
+    if settings.voice == "0":
+        return None
+    key_path = key_path or settings.data_dir / "voice.key"
+    cert_path = cert_path or settings.data_dir / "voice" / "cert.pem"
+    reason = None
+    if not settings.voice_url.startswith("https://"):
+        reason = "voice_url must start with https://"
+    elif not key_path.is_file():
+        reason = f"key file {key_path.name} is missing"
+    else:
+        try:
+            key = key_path.read_text().strip()
+        except OSError:
+            key = ""
+        if len(key) < KEY_MIN:
+            reason = f"key file {key_path.name} is too short"
+        elif not cert_path.is_file():
+            reason = f"cert file {cert_path.name} is missing"
+    if reason:
+        log.error("voice disabled: %s", reason)
+        return None
+    speech = SpeechClient(settings.voice_url, key, cert_path)
+    return VoiceService(settings.voice, gemma, speech, runtime, logdb, settings.gemma_model,
+                        judge=settings.voice_judge)

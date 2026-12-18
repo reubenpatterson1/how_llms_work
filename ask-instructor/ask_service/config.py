@@ -21,6 +21,9 @@ class Settings:
     context_tokens: int = 32768
     chars_per_token: float = 3.2
     image_tokens: int = 1600
+    voice: str = "0"
+    voice_url: str = ""
+    voice_judge: bool = False
 
 
 def _flag(env: Mapping[str, str], name: str) -> bool:
