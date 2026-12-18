@@ -7,7 +7,7 @@ Nothing here may hold the voice reference, its transcript, keys or certificates;
 ## API (spec 6.5)
 
 - `GET /healthz`: `200 ok` once the model is loaded and warmed, `503` before then. No key.
-- `POST /v1/render`: header `X-Voice-Key`; JSON `{"text": 1-400 chars, "voice": "reuben", "style": "teacher_warm"}`. Returns `200 audio/wav` (mono 16-bit PCM at the model's native rate) with headers `X-Audio-Seconds` and `X-Render-Ms`.
+- `POST /v1/render`: header `X-Voice-Key`; JSON `{"text": 1-600 chars, "voice": "reuben", "style": "teacher_warm"}`. Returns `200 audio/wav` (mono 16-bit PCM at the model's native rate) with headers `X-Audio-Seconds` and `X-Render-Ms`.
 - Errors are JSON `{"error": code}`: 400 `bad_request`, 401 `unauthorized`, 503 `busy` or `not_ready`, 500 `failed`.
 - One log line per render: status, text length, audio seconds, render ms. Never the text, never the key.
 

@@ -154,11 +154,11 @@ JUDGE_MAX_TOKENS = 8
 JUDGE_TIMEOUT = 1.5
 OPENER = "That's not something the slides cover, but in general, "
 UMM = "Umm, "
-CHUNK_MODE = "groups"
+CHUNK_MODE = "one"
 FIRST_CHUNK_MIN_WORDS = 6
 CHUNK_MAX_WORDS = 30
 MAX_CHUNKS = 5
-MAX_RENDER_CHARS = 400
+MAX_RENDER_CHARS = 600
 
 
 def written_body(written: str, basis: str) -> str:

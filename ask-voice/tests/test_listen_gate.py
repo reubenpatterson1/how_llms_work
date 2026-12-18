@@ -39,16 +39,16 @@ def test_check_failure_reported_without_wav(tmp_path, monkeypatch):
     rep = {r["id"]: r for r in json.loads((tmp_path / "out" / "report.json").read_text())}
     assert rep["r3-a"]["status"] == "check_source_talk" and not list((tmp_path / "out").glob("r3-a.*.wav"))
 
-def test_report_flags_over_400(tmp_path, monkeypatch):
+def test_report_flags_over_limit(tmp_path, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
-    long = " ".join(["tokens"] * 59) + "."   # one 59-word sentence, 413 characters
+    long = " ".join(["tokenization"] * 59) + "."   # one 59-word sentence, 767 characters (over MAX_RENDER_CHARS = 600)
     ITEMS[0]["answer"] = long
     try:
         assert run(tmp_path, spoken={"WRITTEN ANSWER:\n" + long: long, "WRITTEN ANSWER:\nCaches keep keys.": "Caches keep keys close at hand for later use."}) == 0
     finally:
         ITEMS[0]["answer"] = "The KV cache keeps tokens warm. It speeds up prefill."
     rep = {r["id"]: r for r in json.loads((tmp_path / "out" / "report.json").read_text())}
-    assert rep["r3-a"]["modes"]["one"]["over_400"] is True and rep["r3-b"]["modes"]["one"]["over_400"] is False
+    assert rep["r3-a"]["modes"]["one"]["over_limit"] is True and rep["r3-b"]["modes"]["one"]["over_limit"] is False
 
 def test_refuses_out_inside_git_or_non_empty(tmp_path, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")

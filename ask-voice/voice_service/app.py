@@ -15,7 +15,7 @@ from .registry import STYLES, Voice, load_voices
 from .synth import check_gpu, synthesize
 
 MAX_BODY = 4096
-MAX_TEXT = 400
+MAX_TEXT = 600
 
 log = logging.getLogger(__name__)
 

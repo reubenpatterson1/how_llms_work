@@ -130,7 +130,8 @@ def test_update_voice(tmp_path):
     assert db.update_voice(a, voice_played=1) is True
     r = db.recent()[0]
     assert (r["spoken"], r["voice_status"], r["voice_retried"], r["voice_shortened"], r["ms_rewrite"], r["ms_first_chunk"], r["voice_played"]) == (
-        "Hi there.", "ok", True, False, 900, 2100, True)
+        "Hi there.", "ok", True, False, 900, 2100, 1)
+    assert db.update_voice(a, voice_played=2) is True and db.recent()[0]["voice_played"] == 2
     assert db.update_voice("nope", voice_status="ok") is False
     b = db.add(invite_name="Bo", module="part4", voice_status="off_setting"); assert db.recent()[0]["voice_status"] == "off_setting"
 

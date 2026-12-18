@@ -154,7 +154,7 @@ def main(argv, chat=None, engine=None, device_count=None) -> int:
             (out / f"{iid}.{mode}.wav").write_bytes(encode_wav(np.concatenate(parts), rate))
             chars = [len(t) for t in texts]
             row["modes"][mode] = {"chunks": texts, "chars": chars, "audio_s": audio_s,
-                                  "render_ms": render_ms, "over_400": any(c > MAX_RENDER_CHARS for c in chars)}
+                                  "render_ms": render_ms, "over_limit": any(c > MAX_RENDER_CHARS for c in chars)}
             print(f"{iid} {mode} {len(texts)} {sum(audio_s):.2f}")
     (out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return 0

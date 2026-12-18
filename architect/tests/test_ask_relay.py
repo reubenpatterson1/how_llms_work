@@ -268,3 +268,10 @@ def test_speech_status_and_gone_pass_through(client, env, calls):
     assert client.get("/api/ask/speech?id=abc").get_json() == {"state": "pending", "chunks": 0, "done": False}
     calls.reply(404, b'{"error": "gone"}', "application/json")
     r = client.get("/api/ask/speech?id=abc&n=3"); assert (r.status_code, r.get_json()) == (404, {"error": "gone"})
+
+
+def test_speech_slice_from_param_passes(client, env, calls):
+    calls.reply(200, b"\x01\x00\x02\x00", "application/octet-stream")
+    r = client.get("/api/ask/speech?id=abc&from=48000", headers={"X-Ask-Invite": "CODE"})
+    assert (r.status_code, r.data, r.headers["Content-Type"], r.headers["Cache-Control"]) == (200, b"\x01\x00\x02\x00", "application/octet-stream", "no-store")
+    assert calls.last.params == [("id", "abc"), ("from", "48000")]

@@ -29,7 +29,7 @@ def test_key_first(tmp_path):
         r = post(c, {"bad": 1}, key=key); assert (r.status_code, r.get_json()) == (401, {"error": "unauthorized"})
     assert eng.calls == []
 
-@pytest.mark.parametrize("body", [{}, {**B, "text": ""}, {**B, "text": "   "}, {**B, "text": "x" * 401}, {**B, "text": 5},
+@pytest.mark.parametrize("body", [{}, {**B, "text": ""}, {**B, "text": "   "}, {**B, "text": "x" * 601}, {**B, "text": 5},
                                   {**B, "voice": "other"}, {**B, "style": "loud"}, {**B, "extra": 1}, [1]])
 def test_validation(tmp_path, body):
     c, _ = mk(tmp_path); r = post(c, body); assert (r.status_code, r.get_json()) == (400, {"error": "bad_request"})
@@ -37,7 +37,7 @@ def test_validation(tmp_path, body):
 def test_body_cap_and_limit_edge(tmp_path):
     c, _ = mk(tmp_path)
     assert post(c, raw=b"{" + b" " * 4100 + b"}").status_code == 400
-    assert post(c, {**B, "text": "x" * 400}).status_code == 200
+    assert post(c, {**B, "text": "x" * 600}).status_code == 200
 
 def test_not_ready_after_validation(tmp_path):
     c, _ = mk(tmp_path, ready=False)

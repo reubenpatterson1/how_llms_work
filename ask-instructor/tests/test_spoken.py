@@ -141,12 +141,13 @@ def s(n, w="word"): return " ".join([w] * (n - 1) + [w + "."])
 
 def test_chunk_modes():
     t = " ".join([s(3), s(4), s(10), s(12), s(20)])
-    assert chunk(t) == [s(3) + " " + s(4), s(10) + " " + s(12), s(20)]
-    assert chunk(s(40)) == [s(40)]
-    assert chunk(" ".join([s(8), s(35), s(5)])) == [s(8), s(35), s(5)]
+    assert chunk(t) == [t]                                   # default CHUNK_MODE is "one" (R33)
+    assert chunk(t, "groups") == [s(3) + " " + s(4), s(10) + " " + s(12), s(20)]
+    assert chunk(s(40), "groups") == [s(40)]
+    assert chunk(" ".join([s(8), s(35), s(5)]), "groups") == [s(8), s(35), s(5)]
     assert chunk(t, "two") == [s(3) + " " + s(4), " ".join([s(10), s(12), s(20)])]
     assert chunk(t, "one") == [t]
-    c = chunk(" ".join([s(6)] + [s(16)] * 6))
+    c = chunk(" ".join([s(6)] + [s(16)] * 6), "groups")
     assert len(c) == 5 and c[4] == " ".join([s(16)] * 3)
 
 W2 = "The KV cache keeps tokens warm. It speeds up prefill."
@@ -154,7 +155,8 @@ W2 = "The KV cache keeps tokens warm. It speeds up prefill."
 def test_prepare_paths():
     p = prepare("The KV cache keeps tokens warm. It speeds up prefill a lot.", W2, W2, "general", U, [])
     assert p.status is None and p.spoken == OPENER + "The KV cache keeps tokens warm. Umm, It speeds up prefill a lot."
-    assert p.chunks[0] == OPENER + "The KV cache keeps tokens warm."
+    assert p.chunks == (p.spoken,)                           # "one": the whole text, opener and Umm included
+    assert prepare("The KV cache keeps tokens warm. It speeds up prefill a lot.", W2, W2, "general", U, [], "groups").chunks[0] == OPENER + "The KV cache keeps tokens warm."
     assert p.body_words == 12
     bad = prepare("Wait, the slides do cover this one after all.", W2, W2, "slides", N, [])
     assert (bad.status, bad.spoken, bad.chunks) == ("check_source_talk", "Wait, the slides do cover this one after all.", ())

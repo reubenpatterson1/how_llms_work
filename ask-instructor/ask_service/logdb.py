@@ -16,7 +16,7 @@ COLUMNS = COLUMNS + VOICE_COLUMNS
 
 _INTEGER = {"stage", "in_scope", "ms_stt", "ms_pick", "ms_answer", "ms_total", "retried", "leaked", "shrinks", "ms_route",
             "voice_retried", "voice_shortened", "ms_rewrite", "ms_first_chunk", "voice_played"}
-_BOOLEAN = ("in_scope", "retried", "leaked", "voice_retried", "voice_shortened", "voice_played")
+_BOOLEAN = ("in_scope", "retried", "leaked", "voice_retried", "voice_shortened")
 _JSON = ("citations", "route_parts", "parts_used")
 
 
