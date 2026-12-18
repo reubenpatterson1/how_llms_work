@@ -608,9 +608,11 @@ button.aq-chip{font-family:inherit;cursor:pointer}
 .aq-thumbs{display:flex;gap:calc(.4 * var(--u));margin-top:calc(.55 * var(--u))}
 .aq-thumb{background:none;border:1px solid #2f4677;border-radius:calc(2 * var(--u));color:#9cc0ff;cursor:pointer;font-size:calc(.9 * var(--u));padding:calc(.15 * var(--u)) calc(.6 * var(--u))}
 .aq-thumb[aria-pressed="true"]{background:#2f6fe4;color:#fff}
+.aq-empty:has(+ .aq-auto){margin-bottom:0}
+.aq-empty + .aq-auto{margin-bottom:auto}
 .aq-vlabel{align-self:center;font-size:calc(.7 * var(--u));color:#8fa0bd}
 .aq-listen .aq-dots{margin-left:calc(.3 * var(--u))}
-.aq-auto{display:flex;align-items:center;gap:calc(.3 * var(--u));font-size:calc(.7 * var(--u));color:#8fa0bd}
+.aq-auto{margin:0 auto;display:flex;align-items:center;gap:calc(.3 * var(--u));font-size:calc(.7 * var(--u));color:#8fa0bd}
 `
 
 const PANEL_HTML = `
@@ -1128,6 +1130,8 @@ export function mount(doc, win, boot) {
 
   async function ask(question, source, tid) {
     player.stop()
+    latest = null
+    const autoOn = auto.get()
     primeIfAuto()
     foldGreeting()
     setBusy(true)
@@ -1168,7 +1172,7 @@ export function mount(doc, win, boot) {
 
     function onReady() {
       if (entry.dropped) return
-      if (auto.get() && player.running && entry === latest && !entry.playedSent && !micBusy()) {
+      if (autoOn && isOpen && player.running && player.playingId === null && entry === latest && !entry.playedSent && !micBusy()) {
         const ui = ensureVoiceRow(ai, entry)
         player.play(entry, ui, 'auto')
       } else {
@@ -1176,7 +1180,7 @@ export function mount(doc, win, boot) {
       }
     }
 
-    if (sid) {
+    if (sid && isOpen) {
       entry = { id: sid, status: { state: 'pending', samples: 0, rate: null, audio_ms: 0, done: false }, rate: null, slices: [], held: 0, playedSent: false }
       latest = entry
       const f = streamSpeech({
@@ -1223,7 +1227,11 @@ export function mount(doc, win, boot) {
       if (extra) ai.appendChild(extra)
       revealDone = true
       addThumbs(ai, r.data.id)
-      maybeListen()
+      try {
+        maybeListen()
+      } catch {
+        // the voice row must never leave the widget busy
+      }
       chat.add({ question, answer })
       scrollDown()
       setBusy(false)
@@ -1359,6 +1367,10 @@ export function mount(doc, win, boot) {
     player.stop()
     for (const f of fetchers) f.stop()
     fetchers.clear()
+    for (const v of voiced) {
+      const e = v.entry
+      if (!e.dropped && !e.status.done) e.status = { ...e.status, state: e.held > 0 ? 'ready' : 'off', samples: e.held, done: true }
+    }
     if (!isOpen) return
     hold.cancel()
     foldGreeting()

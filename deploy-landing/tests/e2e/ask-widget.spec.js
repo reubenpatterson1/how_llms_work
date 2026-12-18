@@ -45,12 +45,14 @@ async function mockApi(page, o = {}) {
   })
   await page.route('**/api/ask/transcribe**', async (route) => {
     rec.transcribe.push(route.request())
+    if (o.transcribeDelay) await wait(o.transcribeDelay)
     await route.fulfill(typeof o.transcribe === 'function' ? o.transcribe(rec.transcribe.length) : json(o.transcribe || TRANSCRIBE))
   })
   await page.route('**/api/ask/answer', async (route) => {
     rec.answer.push(route.request())
     const n = rec.answer.length
-    if (o.answerDelay) await wait(o.answerDelay)
+    const delay = typeof o.answerDelay === 'function' ? o.answerDelay(n) : o.answerDelay
+    if (delay) await wait(delay)
     await route.fulfill(typeof o.answer === 'function' ? o.answer(n) : json(o.answer || ANSWER))
   })
   await page.route('**/api/ask/feedback', async (route) => {
@@ -810,6 +812,7 @@ const suspendedAudio = () => {
 const gestureAudio = () => {
   // window.event is undefined for listeners inside a shadow tree, so the activation event is tracked by capture listeners on window.
   let gesture = null
+  window.__resumeGestures = []
   for (const type of ['pointerdown', 'pointerup', 'keydown', 'keyup', 'click']) {
     window.addEventListener(type, () => {
       gesture = type
@@ -819,6 +822,7 @@ const gestureAudio = () => {
   const Base = window.AudioContext
   window.AudioContext = class extends Base {
     resume() {
+      window.__resumeGestures.push(gesture)
       if (gesture) {
         this.__ok = true
         return super.resume()
@@ -874,13 +878,14 @@ test('voice: Listen appears only after the reveal ends, with label and order', a
 
 test('voice: no audio before the click (auto-start off); sound within 300 ms of the click; one p=1', async ({ page }) => {
   await page.addInitScript(audioSpy)
+  await page.addInitScript(() => window.addEventListener('click', () => { window.__clickT = performance.now() }, true))
   const rec = await start(page, { me: VME, answer: VANS, speech: [READY3], pcm: pcmBytes(3000) })
   await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page); await expect(ask(page, 'listen')).toBeVisible()
   await expect.poll(() => rec.speech.filter((u) => u.includes('&from=0')).length).toBe(1)
   await page.waitForTimeout(600); expect(await page.evaluate(() => window.__starts.length)).toBe(0)
-  const t0 = await page.evaluate(() => performance.now()); await ask(page, 'listen').click()
+  await ask(page, 'listen').click()
   await expect.poll(() => page.evaluate(() => window.__starts.length)).toBe(1)
-  expect((await page.evaluate(() => window.__starts[0].t)) - t0).toBeLessThanOrEqual(300)
+  expect(await page.evaluate(() => window.__starts[0].t - window.__clickT)).toBeLessThanOrEqual(300)
   await expect(ask(page, 'listen')).toHaveText('Stop')
   await expect.poll(() => rec.speech.filter((u) => u.includes('&p=')).length).toBe(1)
   expect(rec.speech.filter((u) => u.includes('&p='))[0].endsWith('&p=1')).toBe(true)
@@ -977,4 +982,156 @@ test('log page: voice columns, played and auto markers, blanks for older rows', 
   expect(await cells(0)).toEqual(['Spoken words.', 'ok · played', '2.1']); expect(await cells(1)).toEqual(['', 'check_names', ''])
   expect(await cells(2)).toEqual(['', 'partial · auto', '2.0'])
   expect(await page.locator('thead th').count()).toBe(22)
+})
+
+// ---- voice: fix round 1 ----
+
+const pendingUntilRelease = (ready = READY3) => (k, r) => (r.release ? ready : S('pending', 0, false))
+const pCount = (rec) => rec.speech.filter((u) => u.includes('&p=')).length
+const startsOf = (page) => page.evaluate(() => window.__starts.length)
+const autoOnInit = async (page) => {
+  await page.addInitScript(audioSpy); await page.addInitScript(gestureAudio); await page.addInitScript(() => localStorage.setItem('askVoiceAutoplay', '1'))
+}
+
+test('auto-start on: an old answer does not auto-play after a new question is asked', async ({ page }) => {
+  await autoOnInit(page)
+  const rec = await start(page, { me: VME, answer: (n) => json(n === 1 ? VANS : ANSWER), answerDelay: (n) => (n === 2 ? 1500 : 0), speech: pendingUntilRelease(), pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await typeQuestion(page, 'And?'); await expect(ask(page, 'status')).toContainText('Answering')
+  rec.release = true
+  await page.waitForTimeout(900)
+  expect(await startsOf(page)).toBe(0); expect(pCount(rec)).toBe(0)
+})
+
+test('auto-start on: no audio when the panel is closed while the answer is awaited', async ({ page }) => {
+  await autoOnInit(page)
+  const rec = await start(page, { me: VME, answer: VANS, answerDelay: 1200, speech: [READY3], pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await expect(ask(page, 'status')).toContainText('Answering')
+  await ask(page, 'close').click()
+  await page.waitForTimeout(2500)
+  expect(await startsOf(page)).toBe(0); expect(pCount(rec)).toBe(0)
+})
+
+test('voice: close mid-stream then reopen, Listen plays what is held and returns to Listen (no stuck dots)', async ({ page }) => {
+  await page.addInitScript(audioSpy)
+  await start(page, { me: VME, answer: VANS, speech: [S('ready', 2000, false)], pcm: pcmBytes(4000) })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page); await expect(ask(page, 'listen')).toBeVisible()
+  await page.waitForTimeout(700)
+  await ask(page, 'close').click(); await openPanel(page)
+  await ask(page, 'listen').click(); await expect(ask(page, 'listen')).toHaveText('Stop')
+  await expect(ask(page, 'listen')).toHaveText('Listen', { timeout: 6000 })
+  await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(0)
+})
+
+test('auto-start off: a running context never auto-starts a later answer', async ({ page }) => {
+  await page.addInitScript(audioSpy)
+  const rec = await start(page, { me: VME, answer: VANS, speech: [READY3], pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click(); await expect.poll(() => startsOf(page)).toBe(1)
+  await expect(ask(page, 'listen')).toHaveText('Listen', { timeout: 6000 })
+  await typeQuestion(page, 'And?'); await waitAnswered(page, 2); await expect(ask(page, 'listen')).toHaveCount(2)
+  await page.waitForTimeout(700)
+  expect(await startsOf(page)).toBe(1); expect(pCount(rec)).toBe(1)
+})
+
+test('auto-start on: an answer ready while a spoken question is being transcribed is not auto-started', async ({ page }) => {
+  await autoOnInit(page)
+  const rec = await start(page, { me: VME, answer: (n) => json(n === 1 ? VANS : ANSWER), transcribeDelay: 1500, speech: pendingUntilRelease(), pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await holdMic(page, 700)
+  await expect.poll(() => rec.transcribe.length).toBe(1)
+  rec.release = true
+  await expect(ask(page, 'listen')).toHaveText('Listen'); await page.waitForTimeout(500)
+  expect(await startsOf(page)).toBe(0); expect(pCount(rec)).toBe(0)
+})
+
+test('auto-start: mic keyup primes the context', async ({ page }) => {
+  await page.addInitScript(audioSpy); await page.addInitScript(gestureAudio); await page.addInitScript(() => localStorage.setItem('askVoiceAutoplay', '1'))
+  await start(page, { me: VME, answer: VANS, speech: [S('ready', 5000, true)], pcm: pcmBytes(5000) })
+  await openPanel(page)
+  await ask(page, 'mic').focus(); await page.keyboard.up('Space')
+  expect(await page.evaluate(() => window.__resumeGestures)).toEqual(['keyup'])
+})
+
+test('auto-start: mic keydown primes the context and stops playback', async ({ page }) => {
+  await page.addInitScript(audioSpy); await page.addInitScript(gestureAudio); await page.addInitScript(() => localStorage.setItem('askVoiceAutoplay', '1'))
+  await start(page, { me: VME, answer: VANS, speech: [S('ready', 5000, true)], pcm: pcmBytes(5000) })
+  await openPanel(page)
+  await ask(page, 'mic').focus(); await page.keyboard.down('Space')
+  expect(await page.evaluate(() => window.__resumeGestures)).toEqual(['keydown'])
+  await page.keyboard.up('Space')
+  await typeQuestion(page, 'Why?'); await expect.poll(() => startsOf(page)).toBe(1); await waitAnswered(page)
+  await ask(page, 'mic').focus(); await page.keyboard.down('Space')
+  await expect.poll(() => page.evaluate(() => window.__stops)).toBeGreaterThanOrEqual(1)
+  await expect(ask(page, 'listen')).toHaveText('Listen'); await page.keyboard.up('Space')
+})
+
+test('auto-start: turning it off mid-answer does not stop an answer asked while it was on', async ({ page }) => {
+  await autoOnInit(page)
+  const rec = await start(page, { me: VME, answer: VANS, speech: pendingUntilRelease(), pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'autoplay').uncheck(); rec.release = true
+  await expect.poll(() => startsOf(page)).toBe(1)
+  await expect.poll(() => pCount(rec)).toBe(1)
+})
+
+test('auto-start: turning it on mid-answer does not auto-start an answer asked while it was off', async ({ page }) => {
+  await page.addInitScript(audioSpy)
+  const id1 = '1'.repeat(32)
+  const rec = await start(page, {
+    me: VME, pcm: pcmBytes(3000),
+    answer: (n) => json({ ...ANSWER, speech_id: String(n).repeat(32) }),
+    speech: (k, r) => (r.status[r.status.length - 1].includes('id=' + id1) || r.release ? READY3 : S('pending', 0, false)),
+  })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click(); await expect.poll(() => startsOf(page)).toBe(1)
+  await expect(ask(page, 'listen')).toHaveText('Listen', { timeout: 6000 })
+  await typeQuestion(page, 'And?'); await waitAnswered(page, 2)
+  await ask(page, 'autoplay').check(); rec.release = true
+  await expect(ask(page, 'listen')).toHaveCount(2); await page.waitForTimeout(700)
+  expect(await startsOf(page)).toBe(1); expect(pCount(rec)).toBe(1)
+})
+
+test('voice: a throwing voice row never leaves the widget busy', async ({ page }) => {
+  await page.addInitScript(() => {
+    const orig = Element.prototype.prepend
+    Element.prototype.prepend = function (...nodes) {
+      if (nodes.some((n) => n && n.className && String(n.className).includes('aq-listen'))) throw new Error('boom')
+      return orig.apply(this, nodes)
+    }
+  })
+  const long = { ...VANS, answer: Array.from({ length: 30 }, (_, i) => 'w' + i).join(' ') }
+  await start(page, { me: VME, answer: long, speech: [READY3], pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?')
+  await waitAnswered(page)
+  await expect(ask(page, 'listen')).toHaveCount(0)
+})
+
+test('auto-start on: never interrupts a Listen replay of an older answer', async ({ page }) => {
+  await autoOnInit(page)
+  const id1 = '1'.repeat(32)
+  const rec = await start(page, {
+    me: VME, pcm: pcmBytes(8000),
+    answer: (n) => json({ ...ANSWER, speech_id: String(n).repeat(32) }),
+    speech: (k, r) => (r.status[r.status.length - 1].includes('id=' + id1) || r.release ? S('ready', 8000, true) : S('pending', 0, false)),
+  })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await expect.poll(() => startsOf(page)).toBe(1)
+  await typeQuestion(page, 'And?'); await waitAnswered(page, 2)
+  await ask(page, 'listen').first().click(); await expect.poll(() => startsOf(page)).toBe(2)
+  rec.release = true
+  await expect(ask(page, 'listen').nth(1)).toHaveText('Listen'); await page.waitForTimeout(700)
+  expect(await startsOf(page)).toBe(2); expect(pCount(rec)).toBe(1)
+})
+
+test('auto-start during the reveal: row order is text, chips, then Listen, label, thumbs', async ({ page }) => {
+  await autoOnInit(page)
+  const long = { ...VANS, answer: Array.from({ length: 30 }, (_, i) => 'w' + i).join(' ') }
+  await start(page, { me: VME, answer: long, speech: [READY3], pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?')
+  await expect(ask(page, 'listen')).toHaveText('Stop')
+  await waitAnswered(page)
+  const ai = host(page).locator('[data-role="assistant"]').last()
+  expect(await ai.evaluate((el) => [...el.children].map((c) => c.className))).toEqual(['aq-chips', 'aq-thumbs'])
+  expect(await ai.locator('.aq-thumbs').evaluate((el) => [...el.children].map((c) => c.getAttribute('data-ask')))).toEqual(['listen', 'voice-label', 'up', 'down'])
 })
