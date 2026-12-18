@@ -80,3 +80,87 @@ def test_checks_p95_under_50ms():
         t = time.perf_counter(); run_checks(body, written, ref); check_canary(body, ["SENTINEL-CANARY-ALPHA"] * 20)
         times.append(time.perf_counter() - t)
     assert sorted(times)[949] < 0.050
+
+
+import json
+from ask_service.prompt import _body
+from ask_service.spoken import (OPENER, REWRITE_SCHEMA, REWRITE_SYSTEM, assemble, chunk, judge_body, parse_faithful,
+                                prepare, rewrite, rewrite_body, umm_wanted)
+from ask_service.checks import LEAD_IN
+
+class Chat:
+    def __init__(self, *replies): self.replies, self.bodies, self.timeouts = list(replies), [], []
+    def __call__(self, body, timeout):
+        self.bodies.append(body); self.timeouts.append(timeout); r = self.replies.pop(0)
+        if isinstance(r, Exception): raise r
+        return r
+
+U, N = "0" * 32, "00000001" + "0" * 24
+
+def test_rewrite_body_matches_prompt_body():
+    msgs = [{"role": "system", "content": REWRITE_SYSTEM}, {"role": "user", "content": "WRITTEN ANSWER:\nCaches keep keys."}]
+    assert rewrite_body("gemma4", LEAD_IN + "Caches keep keys.", "general") == _body("gemma4", msgs, 0.3, 200, "spoken_answer", REWRITE_SCHEMA)
+    assert rewrite_body("m", "A.", "slides", "Reply with valid JSON.")["messages"][1]["content"] == "WRITTEN ANSWER:\nA.\n\nReply with valid JSON."
+    assert REWRITE_SYSTEM.startswith("You turn a written answer into what a friendly teacher would say out loud")
+    assert REWRITE_SYSTEM.endswith("Do not greet, and do not use filler words such as um, uh or umm.")
+
+def test_rewrite_retry_on_invalid_json_once():
+    c = Chat("nope", json.dumps({"spoken": "Fine words."}))
+    r = rewrite(c, "m", "W.", "slides")
+    assert (r.body, r.retried, r.status, c.timeouts) == ("Fine words.", True, None, [4.0, 4.0])
+    assert c.bodies[1]["messages"][1]["content"].endswith("\n\nReply with valid JSON.")
+    assert rewrite(Chat("nope", "[]"), "m", "W.", "slides").status == "rewrite_failed"
+
+def test_rewrite_retry_on_cap_once():
+    long = " ".join(["word"] * 70) + "."
+    c = Chat(json.dumps({"spoken": long}), json.dumps({"spoken": long}))
+    r = rewrite(c, "m", "W.", "slides")
+    assert (r.body, r.retried, len(c.bodies)) == (long, True, 2)
+    assert c.bodies[1]["messages"][1]["content"].endswith("Your last version had 70 words. Write at most 50 words.")
+
+def test_rewrite_no_retry_otherwise():
+    c = Chat(json.dumps({"spoken": "Hi [there]."})); r = rewrite(c, "m", "W.", "slides")
+    assert (r.body, r.retried, len(c.bodies)) == ("Hi [there].", False, 1)
+    c = Chat(RuntimeError("down")); assert (rewrite(c, "m", "W.", "slides").status, len(c.bodies)) == ("rewrite_failed", 1)
+
+def test_judge_body_and_parse():
+    b = judge_body("m", LEAD_IN + "Caches help.", "Caches help a lot.")
+    assert (b["max_tokens"], b["temperature"], b["response_format"]["json_schema"]["name"]) == (8, 0, "faithful_check")
+    assert b["messages"][1]["content"] == "WRITTEN:\nCaches help.\n\nSPOKEN:\nCaches help a lot."
+    assert (parse_faithful('{"faithful": true}'), parse_faithful('{"faithful": "no"}'), parse_faithful("x")) == (True, None, None)
+
+def test_umm_and_assembly():
+    assert umm_wanted(U) and not umm_wanted(N) and umm_wanted("00000003" + "f" * 24)
+    assert assemble("A is B. C is D.", "slides", U) == "A is B. Umm, C is D."
+    assert assemble("A is B.", "slides", U) == "Umm, A is B."
+    assert assemble("A is B. C is D.", "general", N) == OPENER + "A is B. C is D."
+    assert assemble("A is B.", "general", U) == OPENER + "Umm, A is B."
+    assert assemble("A is B. C is D. E is F.", "slides", U).count("Umm") == 1
+
+def s(n, w="word"): return " ".join([w] * (n - 1) + [w + "."])
+
+def test_chunk_modes():
+    t = " ".join([s(3), s(4), s(10), s(12), s(20)])
+    assert chunk(t) == [s(3) + " " + s(4), s(10) + " " + s(12), s(20)]
+    assert chunk(s(40)) == [s(40)]
+    assert chunk(" ".join([s(8), s(35), s(5)])) == [s(8), s(35), s(5)]
+    assert chunk(t, "two") == [s(3) + " " + s(4), " ".join([s(10), s(12), s(20)])]
+    assert chunk(t, "one") == [t]
+    c = chunk(" ".join([s(6)] + [s(16)] * 6))
+    assert len(c) == 5 and c[4] == " ".join([s(16)] * 3)
+
+W2 = "The KV cache keeps tokens warm. It speeds up prefill."
+
+def test_prepare_paths():
+    p = prepare("The KV cache keeps tokens warm. It speeds up prefill a lot.", W2, W2, "general", U, [])
+    assert p.status is None and p.spoken == OPENER + "The KV cache keeps tokens warm. Umm, It speeds up prefill a lot."
+    assert p.chunks[0] == OPENER + "The KV cache keeps tokens warm."
+    assert p.body_words == 12
+    bad = prepare("Wait, the slides do cover this one after all.", W2, W2, "slides", N, [])
+    assert (bad.status, bad.spoken, bad.chunks) == ("check_source_talk", "Wait, the slides do cover this one after all.", ())
+    leak = prepare("The KV cache keeps tokens warm near the quiet orchard lantern.", W2, W2, "slides", N, ["quiet orchard lantern"])
+    assert (leak.status, leak.spoken, leak.chunks) == ("check_canary", None, ())
+
+def test_model_opener_is_rejected_not_doubled():
+    p = prepare("That's not something the slides cover, but in general, caches help a lot here.", W2, W2, "general", N, [])
+    assert p.status == "check_source_talk"
