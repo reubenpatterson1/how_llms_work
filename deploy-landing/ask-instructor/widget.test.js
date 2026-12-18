@@ -3,6 +3,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import {
   LIMITS, TEXT, errorMessage, readStage, panelWidth, pickMime, createApi, createHold, createChat,
   subText, introText, answerExtras, mount,
+  pcmToInt16, autoplaySetting, streamSpeech, createPlayer,
 } from './widget.js'
 
 afterEach(() => { vi.useRealTimers() })
@@ -251,5 +252,150 @@ describe('fix round 1', () => {
   })
   it('cross-part citation without label falls back to module', () => {
     expect(TEXT.chipPart({ module: 'part1', number: 3, title: 'A' })).toBe('part1 · Slide 3 · A')
+  })
+})
+
+describe('voice texts', () => {
+  it('texts, intro and limits', () => {
+    expect([TEXT.listen, TEXT.stop, TEXT.voiceLabel, TEXT.listenAria, TEXT.autoplay]).toEqual(['Listen', 'Stop', 'AI-generated voice', 'Listen to this answer in an AI-generated voice', 'Play answers automatically'])
+    expect(introText({ label: 'Module 4', voice: true })).toBe(TEXT.intro('Module 4') + " Answers can be played in an AI-generated version of the instructor's voice.")
+    expect(introText({ label: 'Module 4' })).toBe(TEXT.intro('Module 4'))
+    expect(LIMITS).toMatchObject({ speechPollMs: 500, speechPendingLimitMs: 20000, speechStreamLimitMs: 60000, speechTimeoutMs: 6000, speechMaxFails: 3, startLeadMs: 50, resumeBufferMs: 1000, voiceRate: 24000, voiceKeepAnswers: 5 })
+  })
+})
+
+describe('speech api', () => {
+  it('status with optional p; slices as ArrayBuffer by sample offset', async () => {
+    const buf = new ArrayBuffer(4)
+    const fetch = vi.fn(async (url) => url.includes('&from=') ? { ok: true, status: 200, arrayBuffer: async () => buf } : reply(200, { state: 'pending' }))
+    const api = mk(fetch)
+    expect(await api.speech('ab c')).toEqual({ ok: true, data: { state: 'pending' } })
+    await api.speech('x', 2)
+    expect(await api.speechSlice('x', 48000)).toEqual({ ok: true, data: buf })
+    expect(fetch.mock.calls.map((c) => c[0])).toEqual(['/api/ask/speech?id=ab%20c', '/api/ask/speech?id=x&p=2', '/api/ask/speech?id=x&from=48000'])
+    expect(fetch.mock.calls[0][1]).toMatchObject({ headers: { 'X-Ask-Invite': 'inv' }, cache: 'no-store' })
+    expect(await mk(vi.fn(async () => reply(404, { error: 'gone' }))).speechSlice('x', 9)).toEqual({ ok: false, error: 'gone' })
+  })
+})
+
+const pcm = (vals) => { const b = new ArrayBuffer(vals.length * 2); const d = new DataView(b); vals.forEach((v, i) => d.setInt16(2 * i, v, true)); return b }
+
+describe('pcmToInt16 and autoplaySetting', () => {
+  it('reads little-endian int16', () => { const a = pcmToInt16(pcm([0, 16384, -32768])); expect(a).toBeInstanceOf(Int16Array); expect(Array.from(a)).toEqual([0, 16384, -32768]) })
+  it('defaults off, persists, survives a throwing storage', () => {
+    const store = new Map(); const s = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v) }
+    expect(autoplaySetting(s).get()).toBe(false)
+    autoplaySetting(s).set(true); expect(store.get('askVoiceAutoplay')).toBe('1'); expect(autoplaySetting(s).get()).toBe(true)
+    const bad = { getItem() { throw new Error('x') }, setItem() { throw new Error('x') } }
+    const a = autoplaySetting(bad); expect(a.get()).toBe(false); a.set(true); expect(a.get()).toBe(true)
+    expect(autoplaySetting(null).get()).toBe(false)
+  })
+})
+
+describe('streamSpeech', () => {
+  const st = (state, samples, done = false) => ({ ok: true, data: { state, samples, rate: 24000, audio_ms: Math.floor(samples / 24), done } })
+  const run = (statuses, slice = async (id, from) => ({ ok: true, data: pcm(new Array(100).fill(1)) })) => {
+    vi.useFakeTimers(); let i = 0; const seen = []; const data = []
+    const entry = { id: 'x', status: { state: 'pending', samples: 0, rate: null, audio_ms: 0, done: false }, rate: null, slices: [], held: 0, playedSent: false }
+    const api = { speech: vi.fn(async () => statuses[Math.min(i++, statuses.length - 1)]), speechSlice: vi.fn(slice) }
+    streamSpeech({ api, entry, intervalMs: 500, pendingLimitMs: 20000, limitMs: 60000, onUpdate: (s) => seen.push(s), onData: () => data.push(entry.held),
+      setTimer: setTimeout, clearTimer: clearTimeout, now: Date.now })
+    return { api, entry, seen, data }
+  }
+  it('fetches slices from the held offset and stops when done and complete', async () => {
+    const r = run([st('pending', 0), st('ready', 100), st('ready', 200, true)])
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(r.api.speechSlice.mock.calls.map((c) => c[1])).toEqual([0, 100]); expect(r.data).toEqual([100, 200])
+    expect(r.api.speech).toHaveBeenCalledTimes(3); expect(r.entry.rate).toBe(24000)
+  })
+  it('pending past 20 s becomes off; a failed slice after audio ends as ready and done', async () => {
+    let r = run([st('pending', 0)]); await vi.advanceTimersByTimeAsync(21000)
+    expect(r.seen.at(-1)).toEqual({ state: 'off', samples: 0, rate: null, audio_ms: 0, done: true })
+    let n = 0
+    r = run([st('ready', 100), st('ready', 200)], async () => (n++ === 0 ? { ok: true, data: pcm(new Array(100).fill(1)) } : { ok: false, error: 'gone' }))
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(r.seen.at(-1)).toEqual({ state: 'ready', samples: 100, rate: 24000, audio_ms: 4, done: true })
+  })
+  it('one failed request is retried on the next tick; three in a row end the loop', async () => {
+    const bad = { ok: false, error: 'timeout' }
+    let r = run([st('ready', 100), bad, st('ready', 200, true)]); await vi.advanceTimersByTimeAsync(3000)
+    expect(r.data).toEqual([100, 200]); expect(r.seen.at(-1)).toMatchObject({ samples: 200, done: true })
+    r = run([st('ready', 100), bad, bad, bad, st('ready', 200, true)]); await vi.advanceTimersByTimeAsync(3000)
+    expect(r.seen.at(-1)).toEqual({ state: 'ready', samples: 100, rate: 24000, audio_ms: 4, done: true }); expect(r.api.speech).toHaveBeenCalledTimes(4)
+  })
+  it('applies a status only once its slice is held', async () => {
+    let n = 0
+    const r = run([st('ready', 100), st('ready', 100, true)], async () => (n++ === 0 ? { ok: false, error: 'timeout' } : { ok: true, data: pcm(new Array(100).fill(1)) }))
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(r.seen.length).toBe(1); expect(r.seen[0]).toMatchObject({ state: 'ready', samples: 100, done: true }); expect(r.entry.held).toBe(100)
+  })
+})
+
+function fakeCtx(state = 'suspended') {
+  const ctx = { currentTime: 0, state, started: [], sources: [], destination: {}, resume: vi.fn(async () => { ctx.state = 'running' }),
+    createBuffer: (ch, n, rate) => { const d = new Float32Array(n); return { length: n, sampleRate: rate, duration: n / rate, getChannelData: () => d } },
+    createBufferSource() { const s = { connect: vi.fn(), start: vi.fn((t) => ctx.started.push(t)), stop: vi.fn(), onended: null, buffer: null }; ctx.sources.push(s); return s } }
+  return ctx
+}
+const ui = () => ({ texts: [], waiting: [], setText(t) { this.texts.push(t) }, setWaiting(w) { this.waiting.push(w) } })
+const entryWith = (secs, done) => { const n = Math.round(secs * 24000); return { id: 'x', status: { state: 'ready', samples: n, rate: 24000, audio_ms: secs * 1000, done }, rate: 24000, slices: n ? [new Int16Array(n)] : [], held: n, playedSent: false } }
+const add = (e, secs) => { const n = Math.round(secs * 24000); e.slices.push(new Int16Array(n)); e.held += n; e.status = { ...e.status, samples: e.held } }
+
+describe('createPlayer', () => {
+  it('schedules held audio at currentTime + 50 ms, then later slices exactly at the end time; p sent once', async () => {
+    const ctx = fakeCtx(); const api = { speech: vi.fn(async () => ({ ok: true, data: {} })) }
+    const p = createPlayer({ api, makeContext: () => ctx, setTimer: setTimeout, clearTimer: clearTimeout }); const u = ui()
+    const e = entryWith(2, false)
+    await p.play(e, u, 'click'); expect(ctx.resume).toHaveBeenCalled(); expect(ctx.started).toEqual([0.05]); expect(u.texts.at(-1)).toBe('Stop')
+    add(e, 1.5); p.onData(e); expect(ctx.started.length).toBe(2); expect(ctx.started[1]).toBeCloseTo(2.05, 6)
+    expect(api.speech.mock.calls).toEqual([['x', 1]])
+    p.stop(); await p.play(e, ui(), 'click'); expect(api.speech).toHaveBeenCalledTimes(1)
+  })
+  it('auto-start sends p=2', async () => {
+    const ctx = fakeCtx('running'); const api = { speech: vi.fn(async () => ({ ok: true, data: {} })) }
+    const p = createPlayer({ api, makeContext: () => ctx, setTimer: setTimeout, clearTimer: clearTimeout })
+    await p.play(entryWith(2, true), ui(), 'auto'); expect(api.speech.mock.calls).toEqual([['x', 2]])
+  })
+  it('underrun waits with dots and resumes at >= 1000 ms buffered; finishes when done', async () => {
+    const ctx = fakeCtx('running'); const p = createPlayer({ api: { speech: vi.fn(async () => ({})) }, makeContext: () => ctx, setTimer: setTimeout, clearTimer: clearTimeout })
+    const u = ui(); const e = entryWith(2, false); await p.play(e, u, 'click')
+    ctx.currentTime = 2.1; ctx.sources[0].onended(); expect(u.waiting.at(-1)).toBe(true)
+    add(e, 0.5); p.onData(e); expect(ctx.started).toEqual([0.05])
+    add(e, 0.6); p.onData(e); expect(ctx.started.length).toBe(2); expect(ctx.started[1]).toBeCloseTo(2.15, 6); expect(u.waiting.at(-1)).toBe(false)
+    e.status = { ...e.status, done: true }; ctx.sources.at(-1).onended(); expect(u.texts.at(-1)).toBe('Listen'); expect(p.playingId).toBe(null)
+  })
+  it('stop stops every source and resets; prime creates the context once and resumes it', async () => {
+    const ctx = fakeCtx(); const make = vi.fn(() => ctx)
+    const p = createPlayer({ api: { speech: vi.fn(async () => ({})) }, makeContext: make, setTimer: setTimeout, clearTimer: clearTimeout })
+    p.prime(); expect(ctx.resume).toHaveBeenCalledTimes(1); await Promise.resolve(); expect(p.running).toBe(true)
+    const u = ui(); await p.play(entryWith(1, true), u, 'click'); p.stop()
+    expect(ctx.sources.every((s) => s.stop.mock.calls.length === 1)).toBe(true); expect(u.texts.at(-1)).toBe('Listen'); expect(make).toHaveBeenCalledTimes(1)
+  })
+  it('audio arriving after the end time stalls with dots and, with enough held, resumes in the same call', async () => {
+    const ctx = fakeCtx('running'); const p = createPlayer({ api: { speech: vi.fn(async () => ({})) }, makeContext: () => ctx, setTimer: setTimeout, clearTimer: clearTimeout })
+    const u = ui(); const e = entryWith(2, false); await p.play(e, u, 'click')
+    ctx.currentTime = 2.5; add(e, 1.2); p.onData(e)
+    expect(u.waiting.slice(-2)).toEqual([true, false]); expect(ctx.started.length).toBe(2); expect(ctx.started[1]).toBeCloseTo(2.55, 6)
+  })
+  it('resumes any non-running state; a context that stays suspended resets the button and sends no p', async () => {
+    const ctx = fakeCtx('interrupted'); const p = createPlayer({ api: { speech: vi.fn(async () => ({})) }, makeContext: () => ctx, setTimer: setTimeout, clearTimer: clearTimeout })
+    p.prime(); expect(ctx.resume).toHaveBeenCalledTimes(1)
+    const stuck = fakeCtx('suspended'); stuck.resume = vi.fn(async () => {}); const api = { speech: vi.fn(async () => ({})) }
+    const q = createPlayer({ api, makeContext: () => stuck, setTimer: setTimeout, clearTimer: clearTimeout }); const u = ui()
+    await q.play(entryWith(1, true), u, 'click')
+    expect(stuck.resume).toHaveBeenCalled(); expect(stuck.started).toEqual([]); expect(u.texts.at(-1)).toBe('Listen'); expect(api.speech).not.toHaveBeenCalled(); expect(q.playingId).toBe(null)
+  })
+  it('prime never throws and sets the audio session to playback when it exists', () => {
+    const boom = createPlayer({ api: {}, makeContext: () => { throw new Error('no audio') }, setTimer: setTimeout, clearTimer: clearTimeout })
+    expect(() => boom.prime()).not.toThrow(); expect(boom.running).toBe(false)
+    const nav = { audioSession: { type: 'auto' } }
+    createPlayer({ api: {}, makeContext: () => fakeCtx('running'), setTimer: setTimeout, clearTimer: clearTimeout, nav }).prime(); expect(nav.audioSession.type).toBe('playback')
+    const bad = { get audioSession() { throw new Error('x') } }
+    expect(() => createPlayer({ api: {}, makeContext: () => fakeCtx('running'), setTimer: setTimeout, clearTimer: clearTimeout, nav: bad }).prime()).not.toThrow()
+  })
+  it('a buffer failure resets the button', async () => {
+    const ctx = fakeCtx('running'); ctx.createBuffer = () => { throw new Error('bad') }
+    const p = createPlayer({ api: { speech: vi.fn(async () => ({})) }, makeContext: () => ctx, setTimer: setTimeout, clearTimer: clearTimeout })
+    const u = ui(); await p.play(entryWith(1, true), u, 'click'); expect(u.texts.at(-1)).toBe('Listen'); expect(ctx.started).toEqual([])
   })
 })

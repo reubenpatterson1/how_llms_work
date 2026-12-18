@@ -9,6 +9,15 @@ export const LIMITS = {
   hintMs: 1800,
   recheckMs: 30000,
   greetingFallbackMs: 8000,
+  speechPollMs: 500,
+  speechPendingLimitMs: 20000,
+  speechStreamLimitMs: 60000,
+  speechTimeoutMs: 6000,
+  speechMaxFails: 3,
+  startLeadMs: 50,
+  resumeBufferMs: 1000,
+  voiceRate: 24000,
+  voiceKeepAnswers: 5,
 }
 
 export const TEXT = {
@@ -31,6 +40,12 @@ export const TEXT = {
   introPackless: "Ask about anything from the earlier parts of the course. Answers don't use this part's slides yet. Questions and answers are saved for the instructor to review. Recordings are not kept.",
   chipPart: (c) => `${c.label ?? c.module} · Slide ${c.number} · ${c.title}`,
   badge: 'General knowledge, not from the course',
+  listen: 'Listen',
+  stop: 'Stop',
+  voiceLabel: 'AI-generated voice',
+  listenAria: 'Listen to this answer in an AI-generated voice',
+  voiceIntro: "Answers can be played in an AI-generated version of the instructor's voice.",
+  autoplay: 'Play answers automatically',
 }
 
 export function subText(me) {
@@ -38,8 +53,8 @@ export function subText(me) {
 }
 
 export function introText(me) {
-  if (me.has_pack === false) return TEXT.introPackless
-  return me.cross_part ? TEXT.introCross(me.label) : TEXT.intro(me.label)
+  const base = me.has_pack === false ? TEXT.introPackless : me.cross_part ? TEXT.introCross(me.label) : TEXT.intro(me.label)
+  return me.voice === true ? base + ' ' + TEXT.voiceIntro : base
 }
 
 export function errorMessage(code) {
@@ -70,7 +85,7 @@ export function pickMime(isSupported) {
 }
 
 export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeoutMs, answerTimeoutMs = LIMITS.answerTimeoutMs }) {
-  async function call(url, init, ms = timeoutMs) {
+  async function call(url, init, ms = timeoutMs, as = 'json') {
     const ctl = new AbortController()
     const timer = setTimeout(() => ctl.abort(), ms)
     try {
@@ -78,7 +93,7 @@ export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeo
       if (res.status === 204) return { ok: true, data: null }
       if (res.status >= 200 && res.status < 300) {
         try {
-          return { ok: true, data: await res.json() }
+          return { ok: true, data: as === 'binary' ? await res.arrayBuffer() : await res.json() }
         } catch {
           return { ok: false, error: 'failed' }
         }
@@ -126,6 +141,12 @@ export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeo
         headers: postHeaders('application/json'),
         body: JSON.stringify({ ...payload, module }),
       }, answerTimeoutMs)
+    },
+    speech(id, p) {
+      return call('/api/ask/speech?id=' + encodeURIComponent(id) + (p ? '&p=' + p : ''), { headers: getHeaders, cache: 'no-store' }, LIMITS.speechTimeoutMs)
+    },
+    speechSlice(id, from) {
+      return call('/api/ask/speech?id=' + encodeURIComponent(id) + '&from=' + from, { headers: getHeaders, cache: 'no-store' }, LIMITS.speechTimeoutMs, 'binary')
     },
     feedback(id, rating) {
       return call('/api/ask/feedback', {
@@ -215,6 +236,292 @@ export function createChat() {
       return turns.slice(-LIMITS.historyTurns).map((t) => ({ question: t.question, answer: t.answer }))
     },
     turns,
+  }
+}
+
+export function pcmToInt16(buf) {
+  const out = new Int16Array(buf.byteLength >> 1)
+  const view = new DataView(buf)
+  for (let i = 0; i < out.length; i++) out[i] = view.getInt16(2 * i, true)
+  return out
+}
+
+export function autoplaySetting(storage) {
+  const key = 'askVoiceAutoplay'
+  let value = null
+  return {
+    get() {
+      if (value !== null) return value
+      try {
+        return !!storage && storage.getItem(key) === '1'
+      } catch {
+        return false
+      }
+    },
+    set(on) {
+      value = !!on
+      try {
+        storage.setItem(key, on ? '1' : '0')
+      } catch {
+        // storage unavailable; the in-session value still applies
+      }
+    },
+  }
+}
+
+export function streamSpeech({ api, entry, intervalMs, pendingLimitMs, limitMs, onUpdate, onData, setTimer, clearTimer, now }) {
+  const start = now()
+  let stopped = false
+  let timer = null
+  let fails = 0
+
+  function halt() {
+    stopped = true
+    if (timer !== null) clearTimer(timer)
+    timer = null
+  }
+
+  function fail() {
+    const status = {
+      state: entry.held > 0 ? 'ready' : 'off',
+      samples: entry.held,
+      rate: entry.rate,
+      audio_ms: entry.rate ? Math.floor((entry.held * 1000) / entry.rate) : 0,
+      done: true,
+    }
+    entry.status = status
+    halt()
+    onUpdate(status)
+  }
+
+  function failed() {
+    fails += 1
+    if (fails >= LIMITS.speechMaxFails) fail()
+  }
+
+  async function tick() {
+    timer = null
+    if (stopped) return
+    const r = await api.speech(entry.id)
+    if (stopped) return
+    if (!r.ok) {
+      if (r.error === 'gone') fail()
+      else failed()
+    } else if (r.data.state === 'off') {
+      entry.status = r.data
+      halt()
+      onUpdate(r.data)
+    } else {
+      let proceed = true
+      if (r.data.samples > entry.held) {
+        const s = await api.speechSlice(entry.id, entry.held)
+        if (stopped) return
+        if (!s.ok) {
+          if (s.error === 'gone') fail()
+          else failed()
+          proceed = false
+        } else {
+          const f = pcmToInt16(s.data)
+          if (f.length) {
+            entry.slices.push(f)
+            entry.held += f.length
+            entry.rate = r.data.rate
+            onData(entry)
+          }
+        }
+      }
+      if (proceed) {
+        fails = 0
+        entry.status = r.data
+        onUpdate(r.data)
+        if (r.data.done && entry.held >= r.data.samples) halt()
+      }
+    }
+    if (stopped) return
+    const elapsed = now() - start
+    if (entry.status.state === 'pending' && elapsed >= pendingLimitMs) return fail()
+    if (elapsed >= limitMs) return fail()
+    timer = setTimer(tick, intervalMs)
+  }
+
+  tick()
+  return { stop: halt }
+}
+
+export function createPlayer({ api, makeContext, setTimer, clearTimer, nav = null }) {
+  let ctx = null
+  let playingId = null
+  let generation = 0
+  let sources = []
+  let stalled = false
+  let next = 0
+  let scheduled = 0
+  let current = null
+  let ui = null
+
+  function session() {
+    try {
+      if (nav && nav.audioSession) nav.audioSession.type = 'playback'
+    } catch {
+      // not supported
+    }
+  }
+
+  function ensure() {
+    if (!ctx) ctx = makeContext()
+  }
+
+  function stop() {
+    generation += 1
+    for (const src of sources) {
+      try {
+        src.stop()
+      } catch {
+        // already stopped
+      }
+    }
+    sources = []
+    stalled = false
+    if (ui) {
+      ui.setText(TEXT.listen)
+      ui.setWaiting(false)
+    }
+    playingId = null
+  }
+
+  function prime() {
+    try {
+      ensure()
+      session()
+      if (ctx.state !== 'running') ctx.resume().catch(() => {})
+    } catch {
+      // never throw into the text path
+    }
+  }
+
+  function finish() {
+    ui.setText(TEXT.listen)
+    playingId = null
+  }
+
+  function scheduleAvailable() {
+    const entry = current
+    const n = entry.held - scheduled
+    const buf = ctx.createBuffer(1, n, entry.rate)
+    const out = buf.getChannelData(0)
+    let base = 0
+    let o = 0
+    for (const sl of entry.slices) {
+      const end = base + sl.length
+      if (end > scheduled) {
+        for (let i = Math.max(scheduled, base); i < end; i++) out[o++] = sl[i - base] / 32768
+      }
+      base = end
+    }
+    const src = ctx.createBufferSource()
+    src.buffer = buf
+    src.connect(ctx.destination)
+    src.start(next)
+    next += n / entry.rate
+    scheduled = entry.held
+    sources.push(src)
+    src.onended = () => ended(src)
+  }
+
+  function ended(src) {
+    try {
+      if (sources[sources.length - 1] !== src) return
+      const entry = current
+      if (scheduled >= entry.held && entry.status.done) finish()
+      else if (scheduled >= entry.held) {
+        stalled = true
+        ui.setWaiting(true)
+      }
+    } catch {
+      stop()
+    }
+  }
+
+  function onData(entry) {
+    if (playingId === null || playingId !== entry.id) return
+    try {
+      if (!stalled && scheduled < entry.held) {
+        if (next >= ctx.currentTime + 0.02) {
+          scheduleAvailable()
+          return
+        }
+        stalled = true
+        ui.setWaiting(true)
+      }
+      if (stalled) {
+        if (entry.status.done && scheduled >= entry.held) {
+          finish()
+        } else if (((entry.held - scheduled) * 1000) / entry.rate >= LIMITS.resumeBufferMs || entry.status.done) {
+          next = ctx.currentTime + LIMITS.startLeadMs / 1000
+          scheduleAvailable()
+          stalled = false
+          ui.setWaiting(false)
+        }
+      }
+    } catch {
+      stop()
+    }
+  }
+
+  async function play(entry, ui2, how) {
+    stop()
+    ui = ui2
+    const gen = generation
+    try {
+      ensure()
+      session()
+      if (ctx.state !== 'running') {
+        const p = ctx.resume()
+        try {
+          await p
+        } catch {
+          // handled by the state check below
+        }
+        if (gen !== generation) return
+        if (ctx.state !== 'running') {
+          stop()
+          return
+        }
+      }
+      current = entry
+      playingId = entry.id
+      ui.setText(TEXT.stop)
+      if (!entry.playedSent) {
+        entry.playedSent = true
+        try {
+          Promise.resolve(api.speech(entry.id, how === 'auto' ? 2 : 1)).catch(() => {})
+        } catch {
+          // best effort
+        }
+      }
+      next = ctx.currentTime + LIMITS.startLeadMs / 1000
+      scheduled = 0
+      if (entry.held > 0) scheduleAvailable()
+      else {
+        stalled = true
+        ui.setWaiting(true)
+      }
+    } catch {
+      stop()
+    }
+  }
+
+  return {
+    prime,
+    play,
+    onData,
+    stop,
+    get playingId() {
+      return playingId
+    },
+    get running() {
+      return !!ctx && ctx.state === 'running'
+    },
   }
 }
 
