@@ -53,6 +53,6 @@ class QwenEngine:
             text=text, language="English", ref_audio=str(voice.ref_wav),
             ref_text=voice.ref_text, instruct=instruct,
         ):
-            audio, sr = item[0], item[-1]
+            audio, sr = item[0], item[1]
             chunks.append(np.asarray(audio).reshape(-1))
         return np.concatenate(chunks), sr
