@@ -13,7 +13,7 @@ MAX_WORDS = 60
 FORMAT_CHARS = "[](){}<>`*#|\\"
 SOURCE_TALK_RE = re.compile(r"\b(slides?|course|instructor)\b", re.I)
 WAIT_RE = re.compile(r"\bwait\b", re.I)
-HTTP_CAPS_RE = re.compile(r"\bHTTPS?\b(?![:/])")
+HTTP_CAPS_RE = re.compile(r"\bHTTPS?\b(?!\s*[:/.;])")
 DIGIT_RE = re.compile(r"\d+(?:[.,]\d+)*")
 NUMBER_WORDS: dict[str, int] = {
     "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
@@ -37,7 +37,12 @@ _NUMBER_WORD_RE = re.compile(r"\b(" + "|".join(NUMBER_WORDS) + r")\b", re.I)
 _WORD_RE = re.compile(r"[a-z]+")
 _SIMPLE_NUMBER_WORDS = {w: v for w, v in NUMBER_WORDS.items() if v < 100}
 _ANY_NUMBER_RE = re.compile(r"\b(?:one|zero|" + "|".join(NUMBER_WORDS) + r")\b|\d+(?:[.,]\d+)*", re.I)
-_JOINER_RE = re.compile(r"[ \-]+")
+_JOINER = "[\\s\\-\u2010-\u2015]+"
+_JOINER_RE = re.compile(_JOINER)
+_QUALIFIER_AFTER_RE = re.compile(
+    _JOINER + r"(?:(?:point|dozens?|half|halves|thirds?|quarters?|first|second|fourth|fifth|sixth|seventh|eighth|ninth)\b"
+    r"|and" + _JOINER + r"a\b)", re.I)
+_POINT_BEFORE_RE = re.compile(r"\bpoint" + _JOINER + "$", re.I)
 
 
 def words(text: str) -> list[str]:
@@ -87,7 +92,8 @@ def _numbers_ok(body: str, written: str) -> bool:
             continue
         before = i > 0 and _JOINER_RE.fullmatch(written[ms[i - 1].end():m.start()])
         after = i + 1 < len(ms) and _JOINER_RE.fullmatch(written[m.end():ms[i + 1].start()])
-        if not before and not after:
+        qualified = _QUALIFIER_AFTER_RE.match(written, m.end()) or _POINT_BEFORE_RE.search(written, 0, m.start())
+        if not before and not after and not qualified:
             digits.add(num_value(str(_SIMPLE_NUMBER_WORDS[w])))
     if any(num_value(t) not in digits for t in DIGIT_RE.findall(body)):
         return False
@@ -127,7 +133,7 @@ def _non_speakable(body: str) -> bool:
 
 def run_checks(body: str, written: str, reference: str) -> Checks:
     body = _NEWLINE_RE.sub(" ", body).strip()
-    if _non_speakable(body) or any(c in body for c in FORMAT_CHARS) or "http" in HTTP_CAPS_RE.sub("", body).lower() or "www." in body.lower():
+    if _non_speakable(body) or any(c in body for c in FORMAT_CHARS) or "://" in body or "http" in HTTP_CAPS_RE.sub("", body).lower() or "www." in body.lower():
         return Checks("check_format", body, False)
     short = shorten(body)
     if short is None:

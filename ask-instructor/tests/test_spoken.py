@@ -220,3 +220,34 @@ def test_r37_relaxed_checks(body, written, status):
 def test_r37_rewrite_prompt_number_sentence():
     assert "Write every number exactly as the written answer writes it, digits as digits and words as words, and never count items yourself or state a number the written answer does not. " in REWRITE_SYSTEM
     assert "Write numbers as digits exactly as they appear" not in REWRITE_SYSTEM
+
+
+R37_REVIEW_CASES = [
+    ("We run 2 replicas in the cluster for sure.", "We run two dozen replicas in the cluster.", "check_numbers"),
+    ("It takes 2 seconds to finish the whole job.", "It takes two and a half seconds to finish.", "check_numbers"),
+    ("It takes 2 seconds to finish the whole job.", "It takes two point five seconds to finish.", "check_numbers"),
+    ("It takes 5 seconds to finish the whole job.", "It takes two point five seconds to finish.", "check_numbers"),
+    ("It uses 2 of the memory here today for it.", "It uses two-thirds of the memory here today.", "check_numbers"),
+    ("We have 3 of the memory free now for sure.", "three-quarters of the memory is free now.", "check_numbers"),
+    ("It is 20 in the list overall now for sure.", "It is twenty-first in the list overall now.", "check_numbers"),
+    ("It handles 2 requests per second here in total.", "two\u00a0hundred requests per second here", "check_numbers"),
+    ("It keeps 5 rows in the table for the whole time.", "twenty\u2013five rows in the table", "check_numbers"),
+    ("The pipeline has 4 stages and each stage makes 4 artifacts in turn.", "The pipeline has four stages that make four artifacts.", None),
+    # B: link lookahead and "://"
+    ("It answers with HTTP ://evil.org and nothing else here today.", "It answers with HTTP.", "check_format"),
+    ("It answers with HTTP;//evil.org and nothing else here today.", "It answers with HTTP.", "check_format"),
+    ("It answers with HTTPS.example.com and nothing else here today.", "It answers with HTTPS.", "check_format"),
+    ("See evil://x.org for more on this topic today please.", "See the site.", "check_format"),
+    ("It polls the ingress until it gets an HTTP 200 response back.", "It polls the ingress until it gets an HTTP 200 response.", None),
+    # accented and plus-minus text stays rejected
+    ("Ella est\u00e1 aqu\u00ed y habla de la cola de mensajes ahora mismo.", "She talks about the queue.", "check_format"),
+    ("It keeps about 5 \u00b1 1 rows in the table for the whole time.", "It keeps about five rows in the table.", "check_format"),
+    # E: length > 2 is required for the plural rule
+    ("Many teams run several Xs so the cache stays warm here today.", "X keeps the cache warm for many teams.", "check_names"),
+    # F: waiting is not wait
+    ("Wave 1 has 2 components that have to wait for Wave 0 first.", "Wave 1 has two components that are waiting for Wave 0.", "check_source_talk"),
+]
+
+@pytest.mark.parametrize("body,written,status", R37_REVIEW_CASES)
+def test_r37_review_cases(body, written, status):
+    assert run_checks(body, written, written).status == status
