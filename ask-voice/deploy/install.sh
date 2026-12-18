@@ -39,6 +39,10 @@ done
 [[ "$gpu" =~ ^[0-9]+$ ]] || { echo "install.sh: invalid --gpu" >&2; exit 2; }
 oct='(0|[1-9][0-9]{0,2})'
 [[ "$bind" =~ ^[1-9][0-9]{0,2}(\.$oct){3}:8450$ ]] || { echo "install.sh: invalid --bind" >&2; exit 2; }
+IFS=. read -r o1 o2 o3 o4 <<< "${bind%:*}"
+for o in "$o1" "$o2" "$o3" "$o4"; do
+  [ "$o" -le 255 ] || { echo "install.sh: invalid --bind" >&2; exit 2; }
+done
 [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "install.sh: invalid --revision" >&2; exit 2; }
 [ -n "$archive" ] && [ -f "$archive" ] || { echo "install.sh: archive not found" >&2; exit 2; }
 archive="$(cd "$(dirname "$archive")" && pwd)/$(basename "$archive")"
@@ -53,11 +57,12 @@ if { [ -e "$ROOT/tls/cert.pem" ] && [ ! -e "$ROOT/tls/key.pem" ]; } || { [ ! -e 
 fi
 
 gpu_state=$(nvidia-smi -i "$gpu" --query-gpu=index,name,memory.used,memory.total --format=csv,noheader) || { echo "install.sh: cannot query GPU $gpu with nvidia-smi" >&2; exit 2; }
-gpu_used=$(printf '%s' "$gpu_state" | cut -d, -f3 | tr -dc '0-9')
-if [ -z "$gpu_used" ]; then
-  echo "install.sh: cannot read memory.used for GPU $gpu" >&2
+nl=$'\n'
+if [[ "$gpu_state" == *"$nl"* ]] || ! [[ "$gpu_state" =~ ^[0-9]+,\ [^,]+,\ ([0-9]{1,6})\ MiB,\ [0-9]+\ MiB$ ]]; then
+  echo "install.sh: unexpected nvidia-smi output for GPU $gpu" >&2
   exit 2
 fi
+gpu_used=${BASH_REMATCH[1]}
 if [ "$gpu_used" -gt 2048 ] && [ "$force_busy" != 1 ]; then
   echo "install.sh: GPU $gpu is in use ($gpu_state); pass --force-busy-gpu only if you are sure it is yours" >&2
   exit 2
@@ -68,6 +73,8 @@ echo "  root:      $ROOT"
 echo "  release:   $sha (from $archive)"
 echo "  gpu:       $gpu"
 echo "  gpu state: $gpu_state"
+echo "  gpu processes (pid, name, memory):"
+nvidia-smi -i "$gpu" --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>&1 | sed 's/^/    /' || true
 echo "  bind:      $bind"
 echo "  revision:  $revision"
 echo "  unit file: $UNIT_DIR/ask-voice.service (second confirmation before it is installed)"

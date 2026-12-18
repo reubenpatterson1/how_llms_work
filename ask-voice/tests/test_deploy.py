@@ -14,7 +14,7 @@ FAKES = {
     "systemctl": '#!/bin/sh\necho "systemctl $*" >> "$FAKE_LOG"\n',
     "openssl": '#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -keyout) echo FAKE-KEY > "$2";; -out) echo FAKE-CERT > "$2";; esac; shift; done\n',
     "sha256sum": '#!/bin/sh\nexec shasum -a 256 "$@"\n',
-    "nvidia-smi": '#!/bin/sh\necho "2, Fake GPU, ${FAKE_GPU_USED:-100} MiB, 15360 MiB"\n',
+    "nvidia-smi": '#!/bin/sh\ncase "$*" in *compute-apps*) echo "1234, python, 100 MiB"; exit 0;; esac\n[ "${FAKE_GPU_OUT+x}" ] && { printf "%s" "$FAKE_GPU_OUT"; exit "${FAKE_GPU_RC:-0}"; }\n[ -n "$FAKE_GPU_RC" ] && exit "$FAKE_GPU_RC"\necho "2, Fake GPU, ${FAKE_GPU_USED:-100} MiB, 15360 MiB"\n',
     "id": '#!/bin/sh\n[ -n "$FAKE_UID" ] && echo "$FAKE_UID" || exec /usr/bin/id "$@"\n',
     "curl": (
         '#!/bin/sh\necho "curl $*" >> "$FAKE_LOG"\n'
@@ -115,7 +115,7 @@ def test_install_aborts_unless_yes(tmp_path):
     rc, _ = run_tty(["bash", INSTALL, *ARGS(tmp_path)], ["no"], fake_env(tmp_path)); assert rc == 1 and not (tmp_path / "root" / "releases").exists()
 
 
-@pytest.mark.parametrize("flag,value", [("--bind", "0.0.0.0:8450"), ("--bind", "10.0.0.5:8443"), ("--gpu", "2,3"), ("--revision", "abc"), ("--sha", "HEAD"), ("--bind", "0.00.0.0:8450"), ("--bind", "000.0.0.0:8450"), ("--bind", "0.1.2.3:8450")])
+@pytest.mark.parametrize("flag,value", [("--bind", "0.0.0.0:8450"), ("--bind", "10.0.0.5:8443"), ("--gpu", "2,3"), ("--revision", "abc"), ("--sha", "HEAD"), ("--bind", "0.00.0.0:8450"), ("--bind", "000.0.0.0:8450"), ("--bind", "0.1.2.3:8450"), ("--bind", "999.1.1.1:8450"), ("--bind", "10.0.0.256:8450")])
 def test_install_validates_args(tmp_path, flag, value):
     rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path, overrides={flag: value})], [], fake_env(tmp_path))
     assert rc == 2 and not (tmp_path / "root" / "releases").exists()
@@ -144,6 +144,26 @@ def test_install_prints_gpu_state_and_refuses_busy_gpu(tmp_path):
     assert rc == 2 and "in use" in out and not (tmp_path / "root" / "releases").exists()
     rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path), "--force-busy-gpu"], ["yes", "yes"], env)
     assert rc == 0, out
+
+
+@pytest.mark.parametrize("out,rc", [("", "0"), ("", "1"), ("2, Fake GPU, [N/A], 15360 MiB", "0"), ("2, Fake GPU, 100 MiB, 15360 MiB\n3, Other, 9000 MiB, 15360 MiB", "0"),
+    ("WARN 0000:00:1E.0 99999999999999999999\nWARN 0000:00:1F.0 88888888888888888888\nWARN 0000:00:20.0 77777777777777777777\n2, Fake GPU, 100 MiB, 15360 MiB", "0"),
+    ("2, Fake GPU, 99999999999999999999 MiB, 15360 MiB", "0")])
+def test_install_gpu_guard_fails_closed(tmp_path, out, rc):
+    env = fake_env(tmp_path); env["FAKE_GPU_OUT"] = out; env["FAKE_GPU_RC"] = rc
+    r, o = run_tty(["bash", INSTALL, *ARGS(tmp_path)], [], env)
+    assert r == 2 and not (tmp_path / "root" / "releases").exists()
+
+
+def test_install_gpu_guard_refuses_missing_nvidia_smi(tmp_path):
+    env = fake_env(tmp_path); env["PATH"] = "/usr/bin:/bin"
+    r, o = run_tty(["bash", INSTALL, *ARGS(tmp_path)], [], env)
+    assert r == 2 and not (tmp_path / "root" / "releases").exists()
+
+
+def test_install_accepts_private_bind(tmp_path):
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path, overrides={"--bind": "172.31.5.10:8450"})], ["yes", "yes"], fake_env(tmp_path))
+    assert rc == 0, out and "gpu processes" in out
 
 
 def test_install_refuses_half_tls_pair(tmp_path):
