@@ -1,5 +1,5 @@
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 STYLES = {
@@ -13,7 +13,7 @@ NAME_RE = re.compile(r"[a-z0-9_-]{1,32}")
 class Voice:
     name: str
     ref_wav: Path
-    ref_text: str
+    ref_text: str = field(repr=False)
 
 
 def load_voices(voice_dir: Path) -> dict[str, Voice]:

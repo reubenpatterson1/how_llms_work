@@ -8,3 +8,7 @@ def test_load_voices(tmp_path):
         for f, data in files.items(): (tmp_path / name / f).write_bytes(data)
     v = load_voices(tmp_path)
     assert list(v) == ["reuben"] and v["reuben"].ref_text == "Ref words." and v["reuben"].ref_wav == tmp_path / "reuben" / "ref.wav"
+def test_voice_repr_hides_ref_text(tmp_path):
+    from voice_service.registry import Voice
+    v = Voice("reuben", tmp_path / "ref.wav", "SENTINEL-REF-TRANSCRIPT")
+    assert "SENTINEL-REF-TRANSCRIPT" not in repr(v)
