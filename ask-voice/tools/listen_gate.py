@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -74,7 +75,10 @@ def _parser() -> argparse.ArgumentParser:
 def _out_ok(out: Path) -> bool:
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         return False
-    r = subprocess.run(["git", "-C", str(out.parent), "rev-parse", "--is-inside-work-tree"],
+    anc = out.resolve().parent
+    while not anc.exists():
+        anc = anc.parent
+    r = subprocess.run(["git", "-C", str(anc), "rev-parse", "--is-inside-work-tree"],
                        capture_output=True, text=True)
     return r.returncode != 0
 
@@ -94,12 +98,22 @@ def main(argv, chat=None, engine=None, device_count=None) -> int:
     if not _out_ok(out):
         print("refusing: --out must be empty and outside any git repo", file=sys.stderr)
         return 2
+    if not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", i) for i in ids):
+        print("invalid id (letters, digits, _ and - only)", file=sys.stderr)
+        return 2
+    by_id = {}
+    if not a.carrier:
+        by_id = {str(i["id"]): i for i in _load_items(a.items)}
+        missing = [i for i in ids if i not in by_id]
+        if missing:
+            print("unknown ids: " + ",".join(missing), file=sys.stderr)
+            return 2
     check_gpu(os.environ, device_count or _torch_device_count)
     if engine is None:
         engine = QwenEngine(a.revision, os.environ)
         engine.load()
     voice = Voice("gate", Path(a.ref_wav), Path(a.ref_txt).read_text(encoding="utf-8").strip())
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     if a.carrier:
         entries = []
@@ -112,11 +126,6 @@ def main(argv, chat=None, engine=None, device_count=None) -> int:
         (out / "report.json").write_text(json.dumps(entries, indent=2), encoding="utf-8")
         return 0
 
-    by_id = {str(i["id"]): i for i in _load_items(a.items)}
-    missing = [i for i in ids if i not in by_id]
-    if missing:
-        print("unknown ids: " + ",".join(missing), file=sys.stderr)
-        return 2
     umm = set(x for x in a.umm.split(",") if x)
     chat = chat or _urllib_chat(a.model_url)
     report = []

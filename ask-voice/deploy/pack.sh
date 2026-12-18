@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+cd "$(git rev-parse --show-toplevel)"
+
 sha="${1:-}"
 if ! [[ "$sha" =~ ^[0-9a-f]{7,40}$ ]]; then
   echo "usage: pack.sh <sha> (7-40 lowercase hex characters)" >&2

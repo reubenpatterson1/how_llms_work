@@ -83,3 +83,19 @@ def test_pack(tmp_path):
     assert not [n for n in names if n.startswith("ask-instructor/tests") or n.endswith(".wav")]
     assert subprocess.run(["shasum", "-a", "256", "-c", f"ask-voice-{sha}.tar.sha256"], cwd=tmp_path).returncode == 0
     assert subprocess.run(["bash", "ask-voice/deploy/pack.sh", "not-a-sha"], cwd=R, env=env).returncode != 0
+
+def test_refuses_missing_parent_inside_git(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    assert run(tmp_path, "--out", str(tmp_path / "a" / "b" / "out")) == 2
+    assert not (tmp_path / "a").exists()
+
+def test_bad_input_exits_2_before_gpu_check(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    assert run(tmp_path, "--ids", "r3-zzz") == 2
+    assert run(tmp_path, "--ids", "../evil") == 2
+
+def test_out_dir_mode_700(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    assert run(tmp_path) == 0
+    assert (tmp_path / "out").stat().st_mode & 0o777 == 0o700
