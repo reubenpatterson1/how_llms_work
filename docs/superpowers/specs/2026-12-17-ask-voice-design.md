@@ -1,6 +1,6 @@
 # Ask the instructor, Phase 2: spoken answers in the instructor's cloned voice
 
-Date: 2026-12-17. Worktree `ask-all-parts`. Status: design, revision 2 (2026-12-18: V0.5 listening-gate result, progressive-slice streaming (design B), opt-in auto-start, 600-character render limit, re-based V1 targets; see section 6 "Revision 2"; awaiting the user's approval). Nothing here has been deployed.
+Date: 2026-12-17. Worktree `ask-all-parts`. Status: design, revision 2 (2026-12-18: V0.5 listening-gate result, progressive-slice streaming (design B), opt-in auto-start, 600-character render limit, re-based V1 targets; see section 6 "Revision 2"; amended the same day after an independent design review: gestures, recording guard, lock release, fetch retries, context states, capacity; awaiting the user's approval). Nothing here has been deployed.
 
 Builds on `2026-12-16-ask-all-parts-design.md` (called "the Phase 1 design" below), which lists Phase 2 as out of scope (its section 3.3). Labels:
 
@@ -222,13 +222,15 @@ The `groups` and `two` modes stay in `spoken.chunk` (used by the listening-gate 
 - **One render thread:** a FIFO queue of jobs. It reads **one job's whole stream before starting the next**, so audio never cuts mid-answer because of another learner. Nothing about this changes with streaming; each job is still one speech-service request.
 - Queue cap: 3 jobs waiting. Beyond that, a new job gets `busy`.
 - A job that waits more than 8 s in the render queue before its stream starts gets `busy`.
+- A job that is more than 15 s old (counted from job creation, so rewrite time counts) when the render thread reaches it also gets `busy`. Audio that would start long after the answer is worth less than a clean text-only answer.
 - When a new job for the same invite is queued, that invite's jobs that are still waiting and not rendering are cancelled (`superseded`).
 
-**Speech client:** one `requests.Session`, `POST /v1/stream` with `stream=True`, timeout `(2, 15)` (the read timeout applies between received bytes; frames arrive at least every second or so), server certificate pinned with `verify=<data>/voice/cert.pem`. It refuses text over 600 characters without a request (6.5).
+**Speech client:** one `requests.Session`, `POST /v1/stream` with `stream=True`, timeout `(2, 15)` (the read timeout applies between received bytes; frames arrive at least every second or so), server certificate pinned with `verify=<data>/voice/cert.pem`. It refuses text over 600 characters without a request (6.5). A `503` answer is retried once after 300 ms, because the previous stream's lock may still be releasing.
 - The render thread appends each received frame to the job's PCM buffer, taking the service lock only for the append.
 - A failure before the first frame (connection error, HTTP error, refused text) gives `render_failed`.
 - A failure after at least one frame (connection drop, read timeout, stream without its end marker) gives `partial`. The audio already received stays playable, and `done` becomes true.
-- The job deadline is 45 s from queueing. Past it, the stream is closed: `timeout`, keeping any audio received.
+- The job deadline is 45 s from job creation. Past it, the stream is closed: `timeout`, keeping any audio received.
+- Once a job is final (`done` or `off`), later outcomes are ignored. For example, a `superseded` job is never overwritten by a late check or stream result.
 
 **Store:** a dict keyed by `speech_id` (`secrets.token_hex(16)`) holding `invite_name`, `row_id`, `state` (`pending`, `ready`, `off`), `pcm: bytearray` (16-bit mono little-endian), `rate`, `done`, `reason`, `created`.
 - `state` becomes `ready` once at least `START_BUFFER_MS = 2000` ms of audio are buffered, or once the stream ends with any audio. It is `off` when the job ends with no audio.
@@ -240,14 +242,14 @@ The `groups` and `two` modes stay in `spoken.chunk` (used by the listening-gate 
 
 **Limiter:** voice work runs after `limiter.finish`, so it never blocks the learner's next question. `/speech` does not touch the limiter.
 
-**Speech service** (single GPU): gunicorn with 1 worker and 2 threads. One render or stream at a time behind a lock. A stream holds the lock until its last frame is sent or the client disconnects. A second concurrent request returns `503 {"error":"busy"}` immediately, as a guard, since the ask service already serialises.
+**Speech service** (single GPU): gunicorn with 1 worker and 2 threads. One render or stream at a time behind a lock. A stream holds the lock until its last frame is sent or the client disconnects. A second request waits up to 1 s for the lock, then returns `503 {"error":"busy"}`, as a guard, since the ask service already serialises. The 1 s wait absorbs the short gap between a client closing one stream and the server releasing its lock. A stream releases the lock through the response's close hook, which is idempotent and runs even when the client disconnects before reading a single frame. `/healthz` returns `503 {"error":"stuck"}` while the lock has been held for more than 45 s, so a leaked lock turns voice off instead of making every request `busy`.
 
-**Capacity:** one GPU-second renders about 3.2 s of audio. Measured at V0.5: 43-52 spoken words gave 17.9-21.2 s of audio and took 5.6-6.6 s of GPU time. So an answer needs about 6-9 s of GPU time, about 7-10 answers per minute. Overflow degrades to text-only.
+**Capacity:** one GPU-second renders about 3.2 s of audio. Measured at V0.5: 43-52 spoken words gave 17.9-21.2 s of audio and took 5.6-6.6 s of GPU time (6.4-7.4 s per whole clip including first-audio latency). With one stream at a time, real throughput is about **6-8 answers per minute across all learners**. The 8 s wait limit and the 15 s age limit mean that in practice **about one job waits** behind the one streaming; the queue cap of 3 rarely binds. Overflow degrades to text-only (`busy`). V5 reports the busy rate and start-ready time under load. Latency under class load has not been measured yet: the rewrite timings come from the idle test copy of the answer model.
 
 ### 6.5 APIs
 
 **Speech service** (TLS, self-signed certificate, binds to the node's private IP on port **8450**):
-- `GET /healthz`: `200 ok` once the model is loaded and warmed, `503` before then. No key.
+- `GET /healthz`: `200 ok` once the model is loaded and warmed, `503 {"error":"not_ready"}` before then, `503 {"error":"stuck"}` while the lock has been held for more than 45 s. No key.
 - `POST /v1/render`:
   - Header `X-Voice-Key` (compared with `hmac.compare_digest`).
   - JSON `{"text": 1-600 chars, "voice": "reuben", "style": "teacher_warm"}`. `voice` and `style` must be registered names: voices come from `VOICE_DIR/<name>/ref.wav` + `ref.txt`, and the only style is `teacher_warm`, mapped to the exact spike instruct.
@@ -264,7 +266,7 @@ The `groups` and `two` modes stay in `spoken.chunk` (used by the listening-gate 
   - The service takes the lock, starts `generate_voice_clone_streaming` and pulls its first chunk. Only then does it send `200 application/octet-stream` with headers `X-Sample-Rate: <int>` and `X-Audio-Format: pcm_s16le_framed`. So the sample rate is known, and any failure before the first audio is still a normal JSON error (500 `failed`).
   - The body is a sequence of frames. Each frame is a 4-byte little-endian unsigned length `N > 0` followed by `N` bytes of mono 16-bit little-endian PCM (`N` even); there is one frame per generated chunk. The stream ends with a 4-byte zero length, the end marker. A stream that ends without the end marker failed mid-generation.
   - The PCM conversion is the one `/v1/render` uses (clip to [-1, 1], `round(x * 32767)`). Concatenated, the frames equal the samples `/v1/render` would return for the same generation.
-  - The lock is released when the generator finishes, raises, or is closed because the client disconnected.
+  - The lock is released exactly once: when the generator finishes or raises, or when the response is closed (client disconnect, including before the first frame is read).
   - Logs one line when the stream ends: status, text length, audio seconds, ms, and whether it completed. Never the text, never the key.
 - Startup:
   - refuses to start unless `CUDA_VISIBLE_DEVICES` is set to exactly one index and `torch.cuda.device_count() == 1`, which protects other users' GPUs;
@@ -321,20 +323,23 @@ Listening gate H-V2 approves, changes or drops each entry. That is a data edit, 
 ### 6.7 Widget (`widget.js`, `ASK_WIDGET_VERSION=3`)
 
 - **Request.** `answer()` sends `voice: true` only when `me.voice === true`.
-- **Fetching** (one loop per answer bubble, `streamSpeech`). When `r.data.speech_id` is present, poll `api.speech(id)` (`GET /api/ask/speech?id=`, JSON) immediately and then every 500 ms. Whenever `samples` exceeds what the bubble holds, fetch `api.speechSlice(id, from)` (binary, `&from=<held samples>`). Convert the 16-bit samples to `Float32` (÷ 32768) and append them to the bubble's buffer. The loop stops when:
+- **Fetching** (one loop per answer bubble, `streamSpeech`). When `r.data.speech_id` is present, poll `api.speech(id)` (`GET /api/ask/speech?id=`, JSON) immediately and then every 500 ms. Whenever `samples` exceeds what the bubble holds, fetch `api.speechSlice(id, from)` (binary, `&from=<held samples>`). Keep the samples as `Int16` (half the memory of `Float32`; converted ÷ 32768 only when scheduled) and append them to the bubble's buffer. The status of a tick is applied only after its slice has been fetched, so `ready` in the browser means the browser holds the 2 s. Each speech request times out after 6 s. The loop stops when:
   - `done` is true and every sample is held;
-  - the state is `off`, or a request fails (both treated as `off` if nothing is playable yet);
+  - the state is `off`, a request returns `404 gone`, or three requests in a row fail (timeouts, network errors, other statuses; a single failure is retried on the next tick). These are treated as `off` if nothing is playable yet, and as the end of the audio otherwise;
   - it is still `pending` after 20 s (treated as `off`);
   - 60 s have passed since it started;
   - the panel closes.
 
-  The loop keeps running after Stop, so Listen can replay the whole answer from memory.
+  The loop keeps running after Stop, so Listen can replay the whole answer from memory. The widget keeps audio for the 5 most recent answers with voice; when a sixth arrives, the oldest one's loop stops, its buffer is dropped and its Listen button and label are removed.
 - **Listen button.** Appended into the `.aq-thumbs` row when both the reveal has ended and the state is `ready`. The row reads `[Listen]`, then the label `AI-generated voice`, then 👍 👎.
   - Button `data-ask="listen"`, text `Listen`, `aria-label="Listen to this answer in an AI-generated voice"`.
   - While playing, the text is `Stop`. While waiting for more audio (underrun), the text stays `Stop` and the button shows `aq-dots`.
 - **On `off`.** Nothing is shown, and the text answer is untouched.
 - **Playback** (`createPlayer`).
-  - One `AudioContext` per page, created with `{ sampleRate: 24000 }`, the model's native rate, so slices are not resampled one by one. If that constructor throws, it falls back to `new AudioContext()`. It is created on the first Listen click, or in the submit gesture when auto-start is on (below).
+  - One `AudioContext` per page, created with `{ sampleRate: 24000 }`, the model's native rate, so slices are not resampled one by one. If that constructor throws, it falls back to `new AudioContext()`. It is created on the first Listen click, or in a learner gesture when auto-start is on (below).
+  - Whenever playback or priming finds the context in any state other than `running` (`suspended`, or Safari's `interrupted`), it calls `resume()`. If the context is still not running after a Listen click's `resume()`, playback stops and the button returns to `Listen`.
+  - Priming and playback set `navigator.audioSession.type = 'playback'` when that API exists (Safari), guarded so it never throws, so the iPhone silent switch does not mute the voice. Priming never throws: any error inside it is swallowed, so the text path (G4) cannot break.
+  - Safari support (desktop and iOS) is to be verified at V4; Chrome is the tested browser.
   - Play: send `api.speech(id, p)` once per answer (`p=1` for a click, `p=2` for auto-start) without waiting for it. Schedule all held audio from sample 0 as `AudioBuffer`s (`createBuffer(1, n, rate)`, filled from the held `Float32` data). The first starts at `ctx.currentTime + 0.05`, and each later one at the previous one's end (`start + n / rate`). That is exact sample time, so playback is gapless.
   - When new samples arrive while playing, they are scheduled at the current end time.
   - **Underrun.** If the last scheduled source ends while `done` is false, or new audio arrives after its end time has passed, the player waits and shows `aq-dots`. It resumes at `ctx.currentTime + 0.05` once at least 1000 ms of unscheduled audio are held, or `done` is true.
@@ -344,9 +349,9 @@ Listening gate H-V2 approves, changes or drops each entry. That is a data edit, 
 - **Auto-start (opt-in; user decision 2026-12-18).**
   - A checkbox labelled `Play answers automatically` appears directly after the intro text, only when `me.voice === true`. It is unchecked by default.
   - Its value is stored in `localStorage` under `askVoiceAutoplay` (`'1'` or `'0'`), per device and browser. If `localStorage` throws, the setting works for the page session only and is treated as off on load.
-  - When it is on and a question is submitted, the widget primes audio **synchronously inside the learner's own submit gesture** (send button click, Enter key, or mic release). Priming creates the context if needed and calls `resume()`. It plays no silent unlock buffer. Whether `resume()` inside the gesture is enough on iOS Safari is checked at V4; if it is not, the suspended-context fallback below applies.
-  - When that answer's status becomes `ready`, it is still the latest answer, and `ctx.state === 'running'`, the widget inserts the voice row (`Stop` button plus label) into the bubble. Thumbs are appended to the same row when the reveal ends. Then it plays with `p=2`, even if the text is still revealing.
-  - If the context is not running (no gesture, browser refused), the widget silently falls back to the normal Listen button after the reveal, and does not retry.
+  - When it is on and a question is submitted, the widget primes audio **synchronously inside the learner's own gesture**. There is no send button; the gestures are the Enter key in the text box and the mic press and release (pointer down and up, Space or Enter key down and up on the mic). The spoken path reaches `ask()` only after awaits (recording stop, transcription), so priming runs in the mic handlers themselves, as well as at the start of `ask()`. Priming creates the context if needed and calls `resume()`. It plays no silent unlock buffer. Whether `resume()` inside the gesture is enough on iOS Safari is checked at V4; if it is not, the suspended-context fallback below applies.
+  - When that answer's status becomes `ready`, it is still the latest answer, `ctx.state === 'running'`, and the mic is neither recording nor waiting for a transcription, the widget inserts the voice row (`Stop` button plus label) into the bubble. Thumbs are appended to the same row when the reveal ends. Then it plays with `p=2`, even if the text is still revealing.
+  - If the context is not running (no gesture, browser refused), or the mic is recording or transcribing, the widget silently falls back to the normal Listen button after the reveal, and does not retry.
   - Stop, mic press, a new question and panel close cancel auto-started audio like any other.
   - Turning the setting on or off affects only answers asked afterwards.
 - **No autoplay** unless the auto-start setting is on.
@@ -384,16 +389,18 @@ Every row ends in the same place for the learner: the text answer, as today, wit
 | Failure | Detection | Result | Logged |
 | --- | --- | --- | --- |
 | Speech service down, or no route between hosts | Cached `/healthz` fails | No `speech_id`; `/me voice:false` | `unhealthy` |
-| Queue full or wait over 8 s | Queue logic | `off` | `busy` |
+| Queue full, wait over 8 s, or job older than 15 s at render start | Queue logic | `off` | `busy` |
 | Rewrite timeout, 4xx/5xx, or invalid output twice | `GemmaError`, schema | `off` | `rewrite_failed` |
 | Any check C1-C6 or the judge fails | `voice.py` | `off` | `check_*` |
 | Stream fails before its first frame (HTTP error, connect or read timeout, text over 600) | `SpeechError` | `off` | `render_failed` |
 | Stream fails after at least one frame (drop, read timeout, no end marker) | `SpeechError` mid-stream | Audio received so far plays; `done` | `partial` |
 | Playback catches up with generation | Player: last source ended, `!done` | Waits with `aq-dots`; resumes at ≥ 1000 ms held or `done` | Not logged (client side) |
-| Auto-start on, but the AudioContext is not running | `ctx.state !== 'running'` at ready | Listen button after the reveal; no silent retry | Not logged; `voice_played` stays NULL until a click |
+| Auto-start on, but the AudioContext is not running, or the mic is recording or transcribing | `ctx.state !== 'running'` or mic state at ready | Listen button after the reveal; no silent retry | Not logged; `voice_played` stays NULL until a click |
+| One status or slice request fails | Widget fetch loop | Retried on the next 500 ms tick; three in a row end the loop | Not logged (client side) |
+| Speech-service lock leaked | Lock held > 45 s | `/healthz` 503 `stuck`, so `/me voice:false` within 5 s | `unhealthy` |
 | Job passes 45 s | Deadline | `off` or `partial` | `timeout` |
 | Ask service restarts mid-job | Store lost | Poll returns 404, treated as off | Row keeps `voice_status` NULL |
-| Relay lacks `speech` (old relay) | Poll returns 404 | Off | Server side shows `ok`, `voice_played` 0 |
+| Relay lacks `speech` (old relay) | Poll returns 404 | Off | Server side shows `ok`, `voice_played` NULL |
 | Browser has no Web Audio, or buffer creation fails | Exception in playback | The button resets to Listen and shows nothing more | Not logged (client side) |
 | vLLM slowed by rewrite load | KPI V7 | If V7 fails, rollout stops | n/a |
 | Voice misconfigured at start (`ASK_VOICE≠0` but URL, key or cert missing or invalid) | `wsgi.build_deps` | Service starts with voice disabled and logs an error; the text service is never blocked by voice config | Startup log |
@@ -440,7 +447,7 @@ Every row ends in the same place for the learner: the text answer, as today, wit
   - Umm selection by fixed `speech_id`s, at the right position, at most once;
   - one generation per answer: the whole final text is sent once to `/v1/stream`;
   - eligibility matrix (`0`, `owner`, `1` × role × basis × leaked × health);
-  - queue cap, 8 s wait, `superseded`, whole stream read before the next job;
+  - queue cap, 8 s wait, 15 s age limit, `superseded` never overwritten by a later result, whole stream read before the next job;
   - stream frames appended in order; `ready` at 2000 ms buffered or at the end; `render_failed` before the first frame, `partial` after it; 45 s deadline closes the stream (`timeout`, audio kept); with a fake clock and a fake speech client;
   - slice route: `from` bounds, empty slice at the end, 404 beyond;
   - store TTL and eviction;
@@ -450,12 +457,12 @@ Every row ends in the same place for the learner: the text answer, as today, wit
   - migration adds the columns idempotently;
   - `Settings` defaults keep `conftest.py` working.
 - **T2 latency of the deterministic path:** p95 of C1-C6 below **50 ms** over 1000 runs on a 1200-character written answer plus 3 cited slides of text (expected about 1 ms).
-- **T3 relay** (`architect/tests/test_ask_relay.py`): `speech` GET is relayed with `(3, 5)`; a binary `audio/wav` body and its `Content-Type` pass through byte for byte; `speech` POST gives 404.
+- **T3 relay** (`architect/tests/test_ask_relay.py`): `speech` GET is relayed with `(3, 5)`; a binary `application/octet-stream` slice body and its `Content-Type` pass through byte for byte, with `from` forwarded; `speech` POST gives 404.
 - **T4 `ask-voice` pytest** (fake engine; `faster_qwen3_tts` is imported lazily):
   - key check, request validation, `busy` 503 under a held lock;
   - `not_ready` before warm-up;
   - WAV header and sample rate correct;
-  - `/v1/stream`: framing (length-prefixed frames, zero end marker), `X-Sample-Rate`, concatenated frames equal the `/v1/render` samples, no end marker when the engine fails mid-stream, lock released after completion, failure and client close;
+  - `/v1/stream`: framing (length-prefixed frames, zero end marker), `X-Sample-Rate`, concatenated frames equal the `/v1/render` samples, no end marker when the engine fails mid-stream, lock released after completion, failure and client close (including close before any frame is read), `/healthz` `stuck` after 45 s;
   - pronunciation map boundaries and ordering;
   - refuses to start without a single-index `CUDA_VISIBLE_DEVICES`;
   - text never appears in captured logs.
@@ -465,6 +472,8 @@ Every row ends in the same place for the learner: the text answer, as today, wit
   - no audio before a click while auto-start is off (the default);
   - slices are scheduled back to back at exact sample times; an underrun shows `aq-dots` and resumes;
   - auto-start: hidden without `me.voice`, off by default, persisted in `localStorage`, starts without a click within one poll of `ready` and sends `p=2`, falls back to the Listen button when the context stays suspended;
+  - a spoken (mic) question auto-starts when the setting is on; a ready answer does not auto-start while the mic is recording;
+  - one failed poll does not end playback; three in a row do;
   - Stop, mic press and panel close stop playback;
   - the label text is present;
   - old-server responses are unchanged;
@@ -477,16 +486,16 @@ The voice harness `ask-instructor/eval/voice_eval.py` runs in the new image on t
 
 | ID | Measure | Pass |
 | --- | --- | --- |
-| V1 | Latency, sequential, all eligible E2 answers (re-based 2026-12-18 for streaming; reasons below) | `ms_rewrite` p50 ≤ 1.2 s, p95 ≤ 2.0 s. First frame (`ms_first_audio`) p95 ≤ 2.5 s. Start-ready (`ms_first_chunk`: 2000 ms buffered, or the stream ended with audio) p50 ≤ 2.5 s, p95 ≤ 3.5 s. Whole clip generated (`ms_done`) p50 ≤ 8.0 s, p95 ≤ 11.0 s. Start-ready at or before the reveal ends (reveal = words × 60 ms) for ≥ 90% of answers. Real-time factor ≥ 2.5x. Underrun-free for ≥ 95% of jobs: for every frame k that arrives after start-ready (`arrival_k > ms_first_chunk`), `arrival_k + 500 ≤ ms_first_chunk + 1000 × samples_before_k / rate` (playback starting at start-ready, slices seen up to one 500 ms poll late). Click-to-sound ≤ 300 ms and auto-start within one poll of `ready`, both in the e2e test. Largest text sent (`max_chars`) reported. |
+| V1 | Latency, sequential, all eligible E2 answers (re-based 2026-12-18 for streaming; reasons below) | `ms_rewrite` p50 ≤ 1.2 s, p95 ≤ 2.0 s. First frame (`ms_first_audio`) p95 ≤ 3.0 s. Start-ready (`ms_first_chunk`: 2000 ms buffered, or the stream ended with audio) p50 ≤ 2.5 s, p95 ≤ 3.5 s. Whole clip generated (`ms_done`) p50 ≤ 8.0 s, p95 ≤ 11.0 s. Start-ready at or before the reveal ends (reveal = words × 60 ms) for ≥ 90% of answers. Real-time factor ≥ 2.5x. Underrun-free for ≥ 95% of jobs: for every frame k that arrives after start-ready (`arrival_k > ms_first_chunk`), `arrival_k + 500 ≤ ms_first_chunk + 1000 × samples_before_k / rate` (playback starting at start-ready, slices seen up to one 500 ms poll late). Click-to-sound ≤ 300 ms and auto-start within one poll of `ready`, both in the e2e test. Largest text sent (`max_chars`) reported. |
 | V2 | Word cap | 100% of spoken bodies ≤ 60 words; report retry and shorten rates |
 | V3 | Faithfulness: seeded set `eval/voice_seeded.json`, about 100 items: 40 clean; 15 invented numbers; 10 changed numbers; 15 invented names or acronyms; 10 source-talk or contradiction; 5 over-cap; 5 canary; plus 15 semantic flips | Recall **100%** on every deterministic category. Semantic flips are reported, not gated. On real rewrites of E2 answers, false rejects (a human confirms each rejection) ≤ 10%. A human reads 30 passed spoken texts against their written answers: 0 added facts. |
-| V4 | Fault injection: speech service stopped; `/v1/render` returns 503; render delayed past the timeout (speech client fault hook, like the Phase 1 `--fault`); rewrite returns garbage; rewrite times out; a check fails | 100% of text answers are identical in content and schema to a voice-off run. `/answer` latency is within the P7 bounds. No `speech_id`, or poll `off`. Correct `voice_status` every time. |
-| V5 | Concurrency: 8 learners at once, then 12 | Answer latency within P7b. Overflow gives `busy`, never 5xx. `partial` = 0 without injected faults. |
+| V4 | Fault injection: speech service stopped; `/v1/stream` returns 503; the stream stalls after one frame (`partial` expected); stream delayed past the timeout (speech client fault hook, like the Phase 1 `--fault`); rewrite returns garbage; rewrite times out; a check fails | 100% of text answers are identical in content and schema to a voice-off run. `/answer` latency is within the P7 bounds. No `speech_id`, or poll `off`. Correct `voice_status` every time. |
+| V5 | Concurrency: 8 learners at once, then 12 | Answer latency within P7b. Overflow gives `busy`, never 5xx. `partial` = 0 without injected faults. Reported, not gated: busy rate and `ms_first_chunk` p50/p95 under load (the first measurement of voice latency under class load). |
 | V6 | Kill switches: `ASK_VOICE=0`; speech service stopped | `/me voice:false`; no `speech_id`; 0 requests reach the speech service (its request log); text unchanged |
 | V7 | Phase 1 gates with `ASK_VOICE=1` | E2 and E1 pass P1-P15 exactly as in the Phase 1 runbook. P7 and P7b each within +10% of the voice-off run. Canary and leak: a seeded leak item gives `leaked` true, no `speech_id`, `spoken` NULL. |
 | V8 | GPU isolation | `nvidia-smi` shows the speech service only on GPU 2, ≤ 10 GB; no process change on GPUs 0, 1 and 3 |
 
-**Why these V1 targets (my call, 2026-12-18).** Measured: rewrite 0.76-0.82 s (V0.5); first audio from the speech service 0.36-0.76 s (spike); generation about 3.2x real time and about 0.13 s per spoken word (V0.5). Expected first frame ≈ 0.8 + 0.6 ≈ 1.4 s, and about 2.2 s with a retried rewrite, so p95 ≤ 2.5 s. Start-ready adds 2 s / 3.2 ≈ 0.6 s: about 2.0 s typical and 2.9 s with a retry, so p50 ≤ 2.5 s and p95 ≤ 3.5 s leave about 0.5 s of margin. The whole clip took 6.4-7.4 s at V0.5 for 43-52 spoken words, and the longest text (about 70 words) needs about 9.9 s, about 10.7 s with a retry, so p50 ≤ 8.0 s and p95 ≤ 11.0 s. The whole-clip time no longer decides when the learner hears audio; it is kept as a KPI because it bounds GPU occupancy and queue waits. A 60-word answer reveals in 3.6 s, so start-ready at about 2-2.5 s keeps revision 1's ≥ 90% ready-by-reveal gate.
+**Why these V1 targets (my call, 2026-12-18).** Measured: rewrite 0.76-0.82 s (V0.5); first audio from the speech service 0.36-0.76 s (spike); generation about 3.2x real time and about 0.13 s per spoken word (V0.5). Expected first frame ≈ 0.8 + 0.6 ≈ 1.4 s, and up to about 2.4 s with a retried rewrite (0.8 + 0.8 + 0.76 at the worst measured values), before any gunicorn/TLS overhead. So p95 ≤ 3.0 s, over all answers including retried ones: excluding retries would hide exactly the slow cases learners notice. Start-ready adds 2 s / 3.2 ≈ 0.6 s: about 2.0 s typical and 2.9 s with a retry, so p50 ≤ 2.5 s and p95 ≤ 3.5 s leave about 0.5 s of margin. The whole clip took 6.4-7.4 s at V0.5 for 43-52 spoken words, and the longest text (about 70 words) needs about 9.9 s, about 10.7 s with a retry, so p50 ≤ 8.0 s and p95 ≤ 11.0 s. The whole-clip time no longer decides when the learner hears audio; it is kept as a KPI because it bounds GPU occupancy and queue waits. A 60-word answer reveals in 3.6 s, so start-ready at about 2-2.5 s keeps revision 1's ≥ 90% ready-by-reveal gate. The underrun KPI is computed server-side from frame arrival times; it cannot see relay or browser jitter, which the owner's listening check at V4 covers.
 
 ### 9.3 Human listening review (the user)
 
@@ -519,7 +528,7 @@ The user runs every step. Ship scripts check `[ -t 0 ]` and require a typed `yes
   - Publish `widget.js` and `log.html` through the course-site procedure.
   - Deploy the one-line relay change and restart `llm-architect.service`.
   - The order of these doesn't matter (6.7, 7).
-  - The owner asks 5 questions on Part 4 with their own invite and checks Listen, Stop, the label and the log columns. They also listen, in Chrome and Safari (desktop and iOS), for clicks or gaps at slice boundaries, and check the auto-start setting: off by default; when on, playback starts without a click and the log shows `· auto`.
+  - The owner asks 5 questions on Part 4 with their own invite and checks Listen, Stop, the label and the log columns. They also listen, in Chrome and Safari (desktop and iOS), for clicks or gaps at slice boundaries, and check the auto-start setting: off by default; when on, playback starts without a click, also for a spoken question, and the log shows `· auto`. On an iPhone they also check: the silent switch on (voice still audible), Listen right after using the mic, and AirPods.
 - **V5, confirmation.** Watch the log's voice columns for the first learners; `ASK_VOICE=0` and a restart is the rollback.
 
 **Rollback.**
@@ -568,17 +577,18 @@ Test code and fixtures; helper names below the interfaces above; README prose; t
 - Timing: stream into memory as soon as the checked spoken text is ready; start-ready at 2000 ms buffered (about 2-3 s after the answer returns); play on a Listen click, or automatically only when the learner opted in.
 - Listen appears after the reveal ends and only once the audio is start-ready; with auto-start, the Stop button and label appear when playback starts. A voice failure simply means no button.
 - Chunking: `CHUNK_MODE = "one"` (user decision at V0.5): one generation per answer. `groups` and `two` stay in `spoken.chunk` for the gate tool only. Render text limit 600 characters on both sides.
-- Auto-start: `Play answers automatically`, off by default, stored in `localStorage` per device; audio is primed in the submit gesture; if the context is not running, the widget falls back to the Listen button without retrying. `voice_played` records 1 for a click and 2 for auto-start.
+- Auto-start: `Play answers automatically`, off by default, stored in `localStorage` per device; audio is primed synchronously in the Enter keydown and the mic press/release handlers; no auto-start while the mic records or transcribes; if the context is not running, the widget falls back to the Listen button without retrying. `voice_played` records 1 for a click and 2 for auto-start.
 - Placement: a stateless speech service on test node GPU 2 (`ask-voice`, port 8450, TLS, pinned certificate, `X-Voice-Key`); rewrite and checks live in the ask service.
 - Pronunciation map, voice and style registries live in the speech service, so Phase 3 reuses them.
-- Concurrency: 2 rewrite threads; 1 render thread rendering whole jobs FIFO; queue cap 3; 8 s wait limit; supersede waiting jobs from the same invite; speech service lock with 503 on contention.
+- Concurrency: 2 rewrite threads; 1 render thread rendering whole jobs FIFO; queue cap 3; 8 s wait limit and 15 s age limit; supersede waiting jobs from the same invite; speech service lock with a 1 s acquire timeout, then 503; lock released by an idempotent close hook; `/healthz` `stuck` after 45 s.
 - Timeouts: rewrite 4 s with one retry for cap or JSON only; stream `(2, 15)` (read timeout between bytes); job 45 s; widget pending limit 20 s, fetch loop 60 s.
 - Kill switches: `ASK_VOICE=0|owner|1` (default 0), plus stopping the systemd unit for an instant text-only fallback; bad voice config disables voice rather than blocking start.
 - Faithfulness: deterministic checks C1-C6 on text before synthesis; optional judge off by default and fail-closed.
 - The opener is added by code from `basis`; the "Umm," is inserted by code at a hashed one-in-three rate, never by the model.
 - Declines, leak replacements and errors are not spoken.
-- Storage: spoken text logged (NULL after a canary hit); no audio stored anywhere; PCM in ask-service memory for at most 10 minutes.
-- Audio format: mono PCM16 WAV at the model's native rate; no encoding step.
+- Storage: spoken text logged (NULL after a canary hit); no audio stored anywhere; PCM in ask-service memory for at most 10 minutes; in the browser, `Int16` audio for the 5 most recent answers.
+- Accepted, bounded: relay traffic of two requests per 500 ms tick (status plus slice) per learner while an answer streams, at most 60 s per answer and usually about 8 s. Merging status into the slice response would halve it, but needs a binary header the relay cannot inspect and changes every layer; not adopted.
+- Audio format: mono 16-bit little-endian PCM at the model's native rate, no encoding step. Ask uses raw framed PCM (`/v1/stream`) and raw slices; a WAV file exists only from `/v1/render` (Phase 3, tools).
 - Logging: 7 new columns; thumbs cover the answer as a whole; `voice_played` comes from the single `p=1`/`p=2` status request of the first play.
 - Voice reference: outside git, mode 700/600, `SHA256SUMS`, original kept by the user, spike copy deleted.
 - Deploy: a new venv from a frozen lock, releases plus a `current` symlink, a system unit with `CUDA_VISIBLE_DEVICES=2` and a single-GPU startup guard, `HF_HUB_OFFLINE=1` with a pinned revision.
