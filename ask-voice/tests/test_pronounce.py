@@ -1,8 +1,8 @@
 from voice_service.pronounce import PRONUNCIATIONS, respell
 def test_entries_exact():
     assert PRONUNCIATIONS == {"QLoRA": "cue Laura", "LoRA": "Laura", "KV cache": "K V cache", "KV": "K V", "softmax": "soft max",
-        "vLLM": "V L L M", "JSON": "jay-son", "YAML": "yam-ul", "kubectl": "kube control", "k8s": "kubernetes",
-        "CI/CD": "C I C D", "PoC": "P O C", "Qwen": "chwen"}
+        "vLLM": "V L L M", "JSON": "jay-son", "YAML": "yammel", "kubectl": "kube control", "k8s": "kubernetes",
+        "CI/CD": "C I C D", "PoC": "P O C", "Qwen": "kuen"}
 def test_order_and_boundaries():
     assert respell("QLoRA and LoRA") == "cue Laura and Laura"
     assert respell("the KV cache, then KV.") == "the K V cache, then K V."

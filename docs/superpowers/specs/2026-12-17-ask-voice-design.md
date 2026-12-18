@@ -311,12 +311,12 @@ Initial entries:
 | `softmax` | soft max |
 | `vLLM` | V L L M |
 | `JSON` | jay-son |
-| `YAML` | yam-ul |
+| `YAML` | yammel |
 | `kubectl` | kube control |
 | `k8s` | kubernetes |
 | `CI/CD` | C I C D |
 | `PoC` | P O C |
-| `Qwen` | chwen |
+| `Qwen` | kuen |
 
 Listening gate H-V2 approves, changes or drops each entry. That is a data edit, not a design change.
 
