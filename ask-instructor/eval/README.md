@@ -90,6 +90,22 @@ python3 eval/heldout_from_log.py --db <copy of log.sqlite3> --out eval/private/h
 
 It selects Part 4 questions that were out of scope and had no error, newest first, de-duplicated and without any question already in `questions.json`, up to 50. `--out` must resolve under `private/` (exit 2 otherwise). Items come out with `expect: {}`. Label them blind: write each item's `expect` before looking at any model answer. `score.py` and `judge_packet.py` pick up `private/heldout.json` automatically.
 
+## Voice
+
+`voice_eval.py` drives the committed ask app in-process (throwaway invites, log and service key; never `<data>/invites.tsv`, `service.key` or the live log) and `run_voice_eval.sh` pipes it into a container of the new image on staging. Extra needs: `ASK_VOICE_URL=https://<ipv4>:8450`, `<data>/voice.key` and `<data>/voice/cert.pem` (mounted read-only as separate files). Run order (B4):
+
+```
+eval/run_voice_eval.sh v-lat eval/results/v-latency.jsonl --mode latency --answers eval/results/e2-gemma.jsonl
+eval/run_voice_eval.sh v-seed eval/results/v-seeded.jsonl --mode seeded --judge
+eval/run_voice_eval.sh v-flt eval/results/v-fault-503.jsonl --mode faults --fault 503   # also stopped, slow, stall, garbage, rewrite_timeout, check
+eval/run_voice_eval.sh v-load eval/results/v-load.jsonl --mode load --learners 8 --voice on --duration 60   # then --voice off
+eval/run_voice_eval.sh v-kill eval/results/v-kill.jsonl --mode killswitch --voice-mode 0   # then 1 with the speech service stopped
+eval/run_voice_eval.sh v-leak eval/results/v-leak.jsonl --mode leak
+python3 eval/voice_eval.py --summarize eval/results/v-latency.jsonl eval/results/v-seeded.jsonl
+```
+
+Fault runs record the text replies with voice off, then replay them with voice on, so `same_text` compares identical text. Load reports `busy_pct` and first-chunk p50/p95 (reported, not gated, V5). The leak run prints only booleans, never the canary.
+
 ## What is committed
 
 Nothing in `private/` or `results/` except the baseline copies is ever committed.

@@ -1,11 +1,17 @@
+import dataclasses
 import json
 import math
+import os
 import re
+import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
 import voice_eval
+from conftest import OK, PICK, ROUTE
 
 EVAL = Path(__file__).resolve().parents[1] / "eval"
 DETERMINISTIC = ("invented_number", "changed_number", "invented_name", "source_talk", "over_cap", "canary")
@@ -151,3 +157,139 @@ def test_missing_ms_done_counts_against_done_gate():
 def test_max_chars_covers_failed_renders():
     failed = {"event": "voice", "status": "render_failed", "chars": 450}
     assert voice_eval.summarize([REC, failed])["V1"]["max_chars"] == 450
+
+
+GOOD = json.dumps({"spoken": "The Parse step runs first, and the Wrap Prompt step comes after it."})   # copied from test_voice.py
+SEC = b"\x00\x00" * 24000   # one second of PCM at 24 kHz
+FAKE_ITEMS = [{"id": f"f-{i}", "source": "questions", "cat": "in-scope", "module": "part4", "q": f"Why two waves {i}?",
+               "slide_id": "s5", "expect": {"basis": ["slides"]}} for i in range(3)]
+
+
+class FakeTextGemma:
+    def __init__(self, loop=False):
+        self.loop, self.lock = loop, threading.Lock()
+        n = 10 ** 9 if loop else 40
+        self.replies = {"route_parts": [ROUTE("part4")] * min(n, 40), "extra_picture": [PICK] * min(n, 40),
+                        "grounded_answer": [OK] * min(n, 40), "spoken_answer": [GOOD] * min(n, 40)}
+
+    def chat(self, body, timeout=None):
+        name = body["response_format"]["json_schema"]["name"]
+        with self.lock:
+            q = self.replies[name]
+            return q[0] if self.loop else q.pop(0)
+
+    def ready(self):
+        return True
+
+
+class FakeSpeechOK:
+    def __init__(self, delay=0.0):
+        self.delay = delay
+
+    def healthy(self):
+        return True
+
+    def stream(self, text):
+        time.sleep(self.delay)
+        return 24000, iter([SEC])
+
+
+class FakeSpeechDown(FakeSpeechOK):
+    def healthy(self):
+        return False
+
+
+def test_faults_keep_text_identical(runtime, tmp_path):
+    recs = voice_eval.run_faults(runtime, FAKE_ITEMS, fault="503", gemma=FakeTextGemma(), speech=FakeSpeechOK(), out=lambda r: None, tmp=tmp_path)
+    assert recs and all(r["same_text"] and r["same_schema"] for r in recs) and {r["voice_status"] for r in recs} == {"render_failed"}
+
+
+@pytest.mark.parametrize("fault,expect", [("garbage", "rewrite_failed"), ("rewrite_timeout", "rewrite_failed"), ("check", "check_format"), ("stopped", "unhealthy")])
+def test_fault_statuses(runtime, tmp_path, fault, expect):
+    recs = voice_eval.run_faults(runtime, FAKE_ITEMS[:2], fault=fault, gemma=FakeTextGemma(), speech=FakeSpeechOK(), out=lambda r: None, tmp=tmp_path)
+    assert {r["voice_status"] for r in recs} == {expect} and all(r["same_text"] for r in recs)
+
+
+def test_load_never_5xx(runtime, tmp_path):
+    s = voice_eval.run_load(runtime, FAKE_ITEMS, learners=8, voice=True, duration=2, gemma=FakeTextGemma(loop=True), speech=FakeSpeechOK(delay=0.3), out=lambda r: None, tmp=tmp_path)
+    assert s["n_5xx"] == 0 and set(s["by_status"]) <= {"ok", "busy", "superseded", None}
+    assert 0.0 <= s["busy_pct"] <= 100.0 and {"first_chunk_p50", "first_chunk_p95"} <= set(s)
+
+
+def test_stall_fault_gives_partial(runtime, tmp_path):
+    recs = voice_eval.run_faults(runtime, FAKE_ITEMS[:2], fault="stall", gemma=FakeTextGemma(), speech=FakeSpeechOK(), out=lambda r: None, tmp=tmp_path, stall_s=0)
+    assert {r["voice_status"] for r in recs} == {"partial"} and all(r["same_text"] for r in recs)
+
+
+def test_killswitch_and_leak(runtime, tmp_path):
+    k = voice_eval.run_killswitch(runtime, FAKE_ITEMS, gemma=FakeTextGemma(loop=True), tmp=tmp_path, voice_mode="0")
+    assert (k["me_voice"], k["any_speech_id"], set(k["statuses"])) == (False, False, {"off_setting"})
+    k = voice_eval.run_killswitch(runtime, FAKE_ITEMS, gemma=FakeTextGemma(loop=True), tmp=tmp_path / "b", voice_mode="1", speech=FakeSpeechDown())
+    assert (k["me_voice"], k["any_speech_id"], set(k["statuses"])) == (False, False, {"unhealthy"})
+    rt = dataclasses.replace(runtime, canaries=("SENTINEL-CANARY-ALPHA",)); out = []
+    voice_eval.run_leak(rt, FAKE_ITEMS, gemma=FakeTextGemma(), speech=FakeSpeechOK(), out=out.append, tmp=tmp_path / "c")
+    assert out == [{"event": "leak", "leaked": True, "has_speech_id": False, "voice_status": "skipped_basis", "spoken_is_null": True}]
+    assert "SENTINEL" not in json.dumps(out)
+
+
+def test_leak_skips_without_canaries(runtime, tmp_path):
+    out = []
+    voice_eval.run_leak(dataclasses.replace(runtime, canaries=()), FAKE_ITEMS, gemma=FakeTextGemma(), speech=FakeSpeechOK(), out=out.append, tmp=tmp_path)
+    assert out == [{"event": "leak", "skipped": "no canaries"}]
+
+
+def test_replay_gemma_replays_text_and_forwards_voice_calls():
+    class Real:
+        def __init__(self): self.names = []
+        def chat(self, body, timeout=None):
+            self.names.append(body["response_format"]["json_schema"]["name"]); return "real"
+        def ready(self): return True
+    real = Real()
+    rg = voice_eval.ReplayGemma(real, {"grounded_answer": ["rec"]})
+    body = lambda n: {"response_format": {"json_schema": {"name": n}}}
+    assert rg.chat(body("grounded_answer")) == "rec" and rg.chat(body("spoken_answer")) == "real" and rg.chat(body("faithful_check")) == "real"
+    assert real.names == ["spoken_answer", "faithful_check"] and rg.ready() is True
+
+
+def test_app_under_test_isolated_and_codes_private(runtime, tmp_path):
+    client, deps, codes = voice_eval.app_under_test(runtime.settings, runtime, FakeTextGemma(), tmp=tmp_path)
+    assert len(codes) == 12 and deps.limiter._per_hour == 1_000_000 and deps.voice is not None
+    assert not (runtime.settings.data_dir / "invites.tsv").exists() and not (runtime.settings.data_dir / "log.sqlite3").exists()
+    assert (tmp_path / "log.sqlite3").exists() or any(tmp_path.rglob("log.sqlite3"))
+
+
+def _fake_ssh(tmp_path):
+    bindir = tmp_path / "bin"; bindir.mkdir(exist_ok=True)
+    ssh = bindir / "ssh"
+    ssh.write_text('#!/bin/bash\nprintf \'%s\\n\' "$@" > "$FAKE_SSH_DIR/argv"\ncat > "$FAKE_SSH_DIR/stdin"\necho \'{"event": "start"}\'\n')
+    ssh.chmod(0o755)
+    return bindir
+
+
+def _run_voice_sh(tmp_path, data, *args, url="https://10.0.0.5:8450"):
+    env = dict(os.environ)
+    env.update({"PATH": f"{_fake_ssh(tmp_path)}:{env['PATH']}", "FAKE_SSH_DIR": str(tmp_path), "ASK_EVAL_HOST": "u@staging",
+                "ASK_EVAL_SSH_KEY": "/k/key", "ASK_EVAL_IMAGE": "img:1", "ASK_EVAL_DATA": str(data), "ASK_VOICE_URL": url})
+    return subprocess.run(["bash", str(EVAL / "run_voice_eval.sh"), *args], env=env, capture_output=True, text=True)
+
+
+def test_runner_command_and_refusals(tmp_path):
+    data = tmp_path / "data"; (data / "voice").mkdir(parents=True)
+    (data / "voice.key").write_text("TOPSECRETKEYCONTENT"); (data / "voice" / "cert.pem").write_text("CERTCONTENT")
+    out = tmp_path / "out.jsonl"
+    r = _run_voice_sh(tmp_path, data, "lbl", str(out), "--mode", "faults", "--fault", "503", "--learners", "4",
+                                           "--voice", "on", "--duration", "30", "--judge")
+    assert r.returncode == 0, r.stderr
+    remote = (tmp_path / "argv").read_text().splitlines()[-1]
+    for frag in (":/data/staging:ro", ":/voice/voice.key:ro", ":/voice/cert.pem:ro", "--network host", "-e ASK_VOICE=1", "-e ASK_STT=off",
+                 "-e ASK_VOICE_URL=https://10.0.0.5:8450", "img:1 python -", "--mode faults", "--fault 503", "--learners 4",
+                 "--voice on", "--duration 30", "--judge", "--voice-key /voice/voice.key", "--voice-cert /voice/cert.pem"):
+        assert frag in remote, frag
+    assert (tmp_path / "stdin").read_text().startswith("import json")
+    everything = r.stdout + r.stderr + remote + (tmp_path / "stdin").read_text() + out.read_text()
+    assert "TOPSECRETKEYCONTENT" not in everything and "CERTCONTENT" not in everything
+    assert out.read_text() == '{"event": "start"}\n'
+    assert _run_voice_sh(tmp_path, data, "lbl", str(out), "--mode", "leak").returncode == 2          # refuses to overwrite
+    for bad in ("http://10.0.0.5:8450", "https://10.0.0.5:8443", "https://host:8450"):
+        assert _run_voice_sh(tmp_path, data, "lbl", str(tmp_path / "o2.jsonl"), "--mode", "leak", url=bad).returncode == 2
+    assert not (tmp_path / "o2.jsonl").exists()

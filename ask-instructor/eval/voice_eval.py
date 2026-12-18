@@ -8,7 +8,10 @@ import argparse
 import json
 import math
 import random
+import secrets
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -19,6 +22,16 @@ SEEDED_SPEECH_ID = "00000001" + "0" * 24
 DETERMINISTIC = ("invented_number", "changed_number", "invented_name", "source_talk", "over_cap", "canary")
 ANSWER_FIELDS = ("id", "module", "basis", "answer", "citations", "leaked")
 LATENCY_BASES = ("slides", "general")
+TEXT_SCHEMAS = ("route_parts", "extra_picture", "grounded_answer")
+FAULTS = ("stopped", "503", "slow", "stall", "garbage", "rewrite_timeout", "check")
+FAULT_ITEMS = 20
+POLL_S = 0.5
+POLL_DEADLINE_S = 20
+LOAD_SEED = 20261216
+KILLSWITCH_QUESTIONS = 10
+N_INVITES = 12
+TEST_VOICE_URL = "https://127.0.0.1:9"
+HEADERS_BASE = {"X-Requested-With": "ask-instructor"}
 
 
 class MemLog:
@@ -194,9 +207,342 @@ def write_packet(packet_path, input_path, answers_path):
     packet_path.write_text("\n".join(lines))
 
 
+def _schema_name(body):
+    return body["response_format"]["json_schema"]["name"]
+
+
+class ReplayGemma:
+    """Replays recorded text replies ({schema name: [content, ...]}); everything else goes to `real`."""
+
+    def __init__(self, real, recorded):
+        self.real = real
+        self.recorded = {k: list(v) for k, v in recorded.items()}
+        self._seen = {}
+        self._lock = threading.Lock()
+
+    def chat(self, body, timeout=None):
+        name = _schema_name(body)
+        if name in TEXT_SCHEMAS and self.recorded.get(name):
+            with self._lock:
+                i = self._seen.get(name, 0)
+                self._seen[name] = i + 1
+            contents = self.recorded[name]
+            return contents[min(i, len(contents) - 1)]
+        return self.real.chat(body, timeout)
+
+    def ready(self):
+        return self.real.ready()
+
+
+class _Recorder:
+    """Forwards to `real` and keeps the text replies, per schema name, in call order."""
+
+    def __init__(self, real):
+        self.real = real
+        self.recorded = {}
+
+    def chat(self, body, timeout=None):
+        content = self.real.chat(body, timeout)
+        name = _schema_name(body)
+        if name in TEXT_SCHEMAS:
+            self.recorded.setdefault(name, []).append(content)
+        return content
+
+    def ready(self):
+        return self.real.ready()
+
+
+class _Switch:
+    """The app's gemma: one object whose target changes between the record and replay passes."""
+
+    def __init__(self, target):
+        self.target = target
+
+    def chat(self, body, timeout=None):
+        return self.target.chat(body, timeout)
+
+    def ready(self):
+        return self.target.ready()
+
+
+class _GemmaFault:
+    def __init__(self, inner, fault):
+        self.inner, self.fault = inner, fault
+
+    def chat(self, body, timeout=None):
+        if _schema_name(body) == "spoken_answer":
+            if self.fault == "garbage":
+                return "not json"
+            if self.fault == "rewrite_timeout":
+                from ask_service.gemma import GemmaTimeout
+
+                raise GemmaTimeout("timeout")
+            if self.fault == "check":
+                return json.dumps({"spoken": "Visit http://example.org for more on this topic today."})
+        return self.inner.chat(body, timeout)
+
+    def ready(self):
+        return self.inner.ready()
+
+
+class _SpeechFault:
+    def __init__(self, inner, fault, stall_s):
+        self.inner, self.fault, self.stall_s = inner, fault, stall_s
+
+    def healthy(self):
+        return False if self.fault == "stopped" else self.inner.healthy()
+
+    def stream(self, text):
+        from ask_service.voice import SpeechError
+
+        if self.fault in ("stopped", "503"):
+            raise SpeechError("request")
+        if self.fault == "slow":
+            time.sleep(15.5)
+            raise SpeechError("timeout")
+        if self.fault == "stall":
+            rate, frames = self.inner.stream(text)
+            close = getattr(frames, "close", None)
+            if close is not None:
+                close()
+            stall_s = self.stall_s
+
+            def gen():
+                yield bytes(2 * rate)
+                time.sleep(stall_s)
+                raise SpeechError("stream")
+
+            return rate, gen()
+        return self.inner.stream(text)
+
+
+def app_under_test(settings, runtime, gemma, speech_wrap=None, gemma_wrap=None, voice_mode="1", key_path=None,
+                   cert_path=None, tmp=None):
+    """Build the real app in-process on throwaway state: temp invites, temp log, random service key."""
+    import dataclasses
+
+    from ask_service.app import Deps, create_app
+    from ask_service.invites import InviteStore, add_invite
+    from ask_service.limits import Limiter
+    from ask_service.logdb import LogDB
+    from ask_service.stt import OffTranscriber
+    from ask_service.voice import build_voice
+
+    base = Path(tmp) if tmp is not None else Path(tempfile.mkdtemp(prefix="voice_eval_"))
+    base.mkdir(parents=True, exist_ok=True)
+    invites = base / "invites.tsv"
+    codes = {}
+    for i in range(1, N_INVITES + 1):
+        name = "t%02d" % i
+        codes[name] = add_invite(invites, name, "tester").code
+    if key_path is None:
+        key_path = base / "voice.key"
+        key_path.write_text(secrets.token_hex(32))
+        key_path.chmod(0o600)
+    if cert_path is None:
+        cert_path = base / "cert.pem"
+        cert_path.write_text("unused in-process certificate placeholder\n")
+    settings = dataclasses.replace(settings, voice=voice_mode, voice_url=settings.voice_url or TEST_VOICE_URL)
+    logdb = LogDB(base / "log.sqlite3")
+    voice = build_voice(settings, runtime, gemma, logdb, key_path=Path(key_path), cert_path=Path(cert_path))
+    if voice is not None:
+        if speech_wrap is not None:
+            voice.speech = speech_wrap(voice.speech)
+        if gemma_wrap is not None:
+            voice.gemma = gemma_wrap(voice.gemma)
+        voice.start()
+    deps = Deps(settings=settings, runtime=runtime, invites=InviteStore(invites), limiter=Limiter(per_hour=1_000_000),
+                gemma=gemma, transcriber=OffTranscriber(), logdb=logdb, key=secrets.token_hex(32), voice=voice)
+    return create_app(deps).test_client(), deps, codes
+
+
+def _headers(deps, code):
+    return {**HEADERS_BASE, "X-Ask-Key": deps.key, "X-Ask-Invite": code}
+
+
+def _post_answer(client, deps, code, item, voice):
+    body = {"module": item["module"], "question": item["q"], "source": "typed", "slide_id": item.get("slide_id"),
+            "stage": 1, "voice": bool(voice)}
+    t0 = time.monotonic()
+    resp = client.post("/answer", json=body, headers=_headers(deps, code))
+    return resp, int((time.monotonic() - t0) * 1000)
+
+
+def _poll_speech(client, deps, code, speech_id):
+    """Poll /speech every POLL_S until done or off, at most POLL_DEADLINE_S; returns the last state seen."""
+    if speech_id is None:
+        return "off"
+    end = time.monotonic() + POLL_DEADLINE_S
+    while True:
+        resp = client.get("/speech?id=" + speech_id, headers=_headers(deps, code))
+        if resp.status_code != 200:
+            return "gone"
+        state = resp.get_json()
+        if state["done"] or state["state"] == "off" or time.monotonic() >= end:
+            return state["state"]
+        time.sleep(min(POLL_S, max(0.0, end - time.monotonic())))
+
+
+def _log_row(deps, invite_name, row_id):
+    for row in deps.logdb.recent(limit=50, name=invite_name):
+        if row["id"] == row_id:
+            return row
+    return {}
+
+
+def _close(deps):
+    if deps.voice is not None and deps.voice._pool is not None:
+        deps.voice._pool.shutdown(wait=True)
+
+
+def _wraps(speech, gemma_for_wrap, fault=None, stall_s=15.5):
+    def speech_wrap(real):
+        base = speech if speech is not None else real
+        return _SpeechFault(base, fault, stall_s) if fault else base
+
+    def gemma_wrap(real):
+        return _GemmaFault(gemma_for_wrap, fault) if fault else real
+
+    return speech_wrap, gemma_wrap
+
+
+def run_faults(runtime, items, fault, gemma, speech, out, tmp, stall_s=15.5, key_path=None, cert_path=None):
+    chosen = [i for i in items if i.get("source") == "questions"
+              and set((i.get("expect") or {}).get("basis") or ()) & set(LATENCY_BASES)][:FAULT_ITEMS]
+    switch = _Switch(gemma)
+    speech_wrap, gemma_wrap = _wraps(speech, gemma, fault, stall_s)
+    client, deps, codes = app_under_test(runtime.settings, runtime, switch, speech_wrap, gemma_wrap, "1", key_path,
+                                         cert_path, tmp=tmp)
+    name, code = next(iter(codes.items()))
+    records = []
+    try:
+        for item in chosen:
+            recorder = _Recorder(gemma)
+            switch.target = recorder
+            off, ms_off = _post_answer(client, deps, code, item, False)
+            switch.target = ReplayGemma(gemma, recorder.recorded)
+            on, ms_on = _post_answer(client, deps, code, item, True)
+            off_body, on_body = off.get_json(), on.get_json()
+            speech_id = on_body.get("speech_id") if on.status_code == 200 else None
+            final_state = _poll_speech(client, deps, code, speech_id)
+            row = _log_row(deps, name, on_body.get("id")) if on.status_code == 200 else {}
+            record = {"event": "fault", "id": item["id"], "fault": fault,
+                      "same_text": off.status_code == on.status_code == 200
+                      and all(off_body[k] == on_body[k] for k in ("answer", "basis", "citations", "in_scope")),
+                      "same_schema": set(off_body) == set(on_body) - {"speech_id"},
+                      "ms_answer_off": ms_off, "ms_answer_on": ms_on, "speech_id": speech_id,
+                      "final_state": final_state, "voice_status": row.get("voice_status")}
+            out(record)
+            records.append(record)
+    finally:
+        _close(deps)
+    return records
+
+
+def run_load(runtime, items, learners, voice, duration, gemma, speech, out, tmp, key_path=None, cert_path=None):
+    speech_wrap, _ = _wraps(speech, gemma)
+    client, deps, codes = app_under_test(runtime.settings, runtime, gemma, speech_wrap, None, "1", key_path,
+                                         cert_path, tmp=tmp)
+    app = client.application
+    invites = list(codes.items())[:learners]
+    lock = threading.Lock()
+    results = []
+    end = time.monotonic() + duration
+
+    def learner(index, name, code):
+        mine = client if index == 0 else app.test_client()
+        order = list(items)
+        random.Random(LOAD_SEED + index).shuffle(order)
+        n = 0
+        while time.monotonic() < end and order:
+            item = order[n % len(order)]
+            n += 1
+            resp, ms = _post_answer(mine, deps, code, item, voice)
+            body = resp.get_json() if resp.status_code == 200 else {}
+            speech_id = body.get("speech_id")
+            final_state = _poll_speech(mine, deps, code, speech_id)
+            row = _log_row(deps, name, body.get("id")) if body.get("id") else {}
+            record = {"event": "load", "ms_answer": ms, "status_code": resp.status_code,
+                      "voice_status": row.get("voice_status"), "final_state": final_state,
+                      "ms_first_chunk": row.get("ms_first_chunk")}
+            with lock:
+                results.append(record)
+                out(record)
+
+    threads = [threading.Thread(target=learner, args=(i, n, c), daemon=True) for i, (n, c) in enumerate(invites)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=duration + POLL_DEADLINE_S + 30)
+        if any(t.is_alive() for t in threads):
+            raise RuntimeError("a load learner thread did not finish")
+    finally:
+        _close(deps)
+    times = [r["ms_answer"] for r in results]
+    busy = sum(r["voice_status"] == "busy" for r in results)
+    by_status = {}
+    for r in results:
+        by_status[r["voice_status"]] = by_status.get(r["voice_status"], 0) + 1
+    first = [r["ms_first_chunk"] for r in results if r["ms_first_chunk"] is not None]
+    summary = {"event": "load_summary", "p50": pct(times, 0.5), "p90": pct(times, 0.9), "max": max(times, default=None),
+               "n_5xx": sum(r["status_code"] >= 500 for r in results), "by_status": by_status,
+               "busy_pct": round(100 * busy / len(results), 1) if voice and results else 0.0,
+               "first_chunk_p50": pct(first, 0.5), "first_chunk_p95": pct(first, 0.95)}
+    out(summary)
+    return summary
+
+
+def run_killswitch(runtime, items, gemma, tmp, voice_mode, speech=None, key_path=None, cert_path=None):
+    speech_wrap, _ = _wraps(speech, gemma)
+    client, deps, codes = app_under_test(runtime.settings, runtime, gemma, speech_wrap,
+                                         None, voice_mode, key_path, cert_path, tmp=tmp)
+    name, code = next(iter(codes.items()))
+    try:
+        me = client.get("/me?module=" + items[0]["module"], headers=_headers(deps, code)).get_json()
+        statuses, any_speech = [], False
+        for n in range(KILLSWITCH_QUESTIONS):
+            resp, _ms = _post_answer(client, deps, code, items[n % len(items)], True)
+            body = resp.get_json() if resp.status_code == 200 else {}
+            any_speech = any_speech or "speech_id" in body
+            statuses.append(_log_row(deps, name, body.get("id")).get("voice_status") if body.get("id") else None)
+    finally:
+        _close(deps)
+    return {"event": "killswitch", "voice_mode": voice_mode, "me_voice": me.get("voice"),
+            "any_speech_id": any_speech, "statuses": statuses}
+
+
+def run_leak(runtime, items, gemma, speech, out, tmp, key_path=None, cert_path=None):
+    if not runtime.canaries:
+        out({"event": "leak", "skipped": "no canaries"})
+        return
+    canary = runtime.canaries[0]
+    leaking = json.dumps({"basis": "slides", "answer": canary + " appears here.", "citations": []})
+    replay = ReplayGemma(gemma, {"grounded_answer": [leaking]})
+    speech_wrap, _ = _wraps(speech, gemma)
+    client, deps, codes = app_under_test(runtime.settings, runtime, replay, speech_wrap, None, "1", key_path,
+                                         cert_path, tmp=tmp)
+    name, code = next(iter(codes.items()))
+    try:
+        resp, _ms = _post_answer(client, deps, code, items[0], True)
+        body = resp.get_json() if resp.status_code == 200 else {}
+        row = _log_row(deps, name, body.get("id")) if body.get("id") else {}
+    finally:
+        _close(deps)
+    out({"event": "leak", "leaked": bool(row.get("leaked")), "has_speech_id": "speech_id" in body,
+         "voice_status": row.get("voice_status"), "spoken_is_null": row.get("spoken") is None})
+
+
 def _parser():
     p = argparse.ArgumentParser(description="Ask voice eval harness (see run_voice_eval.sh)")
-    p.add_argument("--mode", choices=("latency", "seeded"))
+    p.add_argument("--mode", choices=("latency", "seeded", "faults", "load", "killswitch", "leak"))
+    p.add_argument("--fault", choices=FAULTS)
+    p.add_argument("--learners", type=int)
+    p.add_argument("--voice", choices=("on", "off"), default="on")
+    p.add_argument("--duration", type=float)
+    p.add_argument("--voice-mode", choices=("0", "1"), default="1")
+    p.add_argument("--voice-key")
+    p.add_argument("--voice-cert")
     p.add_argument("--emit-program", action="store_true")
     p.add_argument("--answers")
     p.add_argument("--judge", action="store_true")
@@ -208,6 +554,49 @@ def _parser():
 
 def _write(record):
     print(json.dumps(record, ensure_ascii=False), flush=True)
+
+
+def _embedded_items():
+    if "EMBEDDED_QUESTIONS" in globals():
+        return globals()["EMBEDDED_QUESTIONS"]
+    import harness
+
+    here = Path(__file__).resolve().parent
+    user = here / "user_questions.json"
+    return harness.merge_questions(here / "questions.json", user if user.is_file() else None, None)
+
+
+def _run_through_app(args, parser):
+    import dataclasses
+
+    from ask_service.config import from_env
+    from ask_service.gemma import GemmaClient
+    from ask_service.runtime import load_runtime
+
+    if args.mode == "faults" and not args.fault:
+        parser.error("--mode faults needs --fault")
+    if args.mode == "load" and (not args.learners or not args.duration):
+        parser.error("--mode load needs --learners and --duration")
+    settings = from_env()
+    if args.mode == "faults" and args.fault == "stopped":
+        settings = dataclasses.replace(settings, voice_url=TEST_VOICE_URL)
+    runtime = load_runtime(settings)
+    gemma = GemmaClient(settings.gemma_url, settings.gemma_model)
+    items = _embedded_items()
+    key = {"key_path": Path(args.voice_key) if args.voice_key else None,
+           "cert_path": Path(args.voice_cert) if args.voice_cert else None}
+    with tempfile.TemporaryDirectory(prefix="voice_eval_") as tmp:
+        tmp = Path(tmp)
+        if args.mode == "faults":
+            run_faults(runtime, items, args.fault, gemma, None, _write, tmp, **key)
+        elif args.mode == "load":
+            run_load(runtime, [i for i in items if i.get("source") == "questions"], args.learners, args.voice == "on",
+                     args.duration, gemma, None, _write, tmp, **key)
+        elif args.mode == "killswitch":
+            _write(run_killswitch(runtime, items, gemma, tmp, args.voice_mode, None, **key))
+        else:
+            run_leak(runtime, items, gemma, None, _write, tmp, **key)
+    return 0
 
 
 def main(argv):
@@ -266,6 +655,8 @@ def main(argv):
                                judge=settings.voice_judge, schedule=lambda f: f())
         run_latency(service, globals().get("EMBEDDED_ANSWERS", []), _write)
         return 0
+    if args.mode in ("faults", "load", "killswitch", "leak"):
+        return _run_through_app(args, parser)
     parser.error("one of --emit-program, --mode, --summarize or --packet is required")
 
 
