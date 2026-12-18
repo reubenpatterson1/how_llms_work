@@ -20,6 +20,11 @@ if [ "$(id -u)" = "0" ]; then
   exit 2
 fi
 
+if [ "$(id -un)" != "ec2-user" ]; then
+  echo "install.sh: the unit template hard-codes User=ec2-user and /mnt/qwen/tts; run as ec2-user" >&2
+  exit 2
+fi
+
 sha="" archive="" gpu="" bind="" revision="" force_busy=0
 while [ $# -gt 0 ]; do
   if [ "$1" = "--force-busy-gpu" ]; then force_busy=1; shift; continue; fi

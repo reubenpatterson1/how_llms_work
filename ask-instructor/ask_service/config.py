@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -39,7 +42,8 @@ def from_env(env: Mapping[str, str] = os.environ) -> Settings:
         raise ValueError("ASK_ROUTER_TIMEOUT must be > 0")
     voice = env.get("ASK_VOICE", "0")
     if voice not in ("0", "owner", "1"):
-        raise ValueError(f"ASK_VOICE must be 0, owner or 1, got {voice!r}")
+        log.warning("ASK_VOICE invalid value; voice is off")
+        voice = "0"
     voice_judge = env.get("ASK_VOICE_JUDGE", "0")
     if voice_judge not in ("0", "1"):
         raise ValueError(f"ASK_VOICE_JUDGE must be 0 or 1, got {voice_judge!r}")

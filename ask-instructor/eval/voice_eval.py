@@ -349,6 +349,8 @@ def app_under_test(settings, runtime, gemma, speech_wrap=None, gemma_wrap=None, 
     settings = dataclasses.replace(settings, voice=voice_mode, voice_url=settings.voice_url or TEST_VOICE_URL)
     logdb = LogDB(base / "log.sqlite3")
     voice = build_voice(settings, runtime, gemma, logdb, key_path=Path(key_path), cert_path=Path(cert_path))
+    if voice is None and voice_mode == "1":
+        raise RuntimeError("voice service was not built (check the voice key and cert paths); refusing to measure voice-off")
     if voice is not None:
         if speech_wrap is not None:
             voice.speech = speech_wrap(voice.speech)

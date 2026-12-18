@@ -15,7 +15,7 @@ FAKES = {
     "openssl": '#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -keyout) echo FAKE-KEY > "$2";; -out) echo FAKE-CERT > "$2";; esac; shift; done\n',
     "sha256sum": '#!/bin/sh\nexec shasum -a 256 "$@"\n',
     "nvidia-smi": '#!/bin/sh\ncase "$*" in *compute-apps*) echo "1234, python, 100 MiB"; exit 0;; esac\n[ "${FAKE_GPU_OUT+x}" ] && { printf "%s" "$FAKE_GPU_OUT"; exit "${FAKE_GPU_RC:-0}"; }\n[ -n "$FAKE_GPU_RC" ] && exit "$FAKE_GPU_RC"\necho "2, Fake GPU, ${FAKE_GPU_USED:-100} MiB, 15360 MiB"\n',
-    "id": '#!/bin/sh\n[ -n "$FAKE_UID" ] && echo "$FAKE_UID" || exec /usr/bin/id "$@"\n',
+    "id": '#!/bin/sh\ncase "$*" in *-un*) echo "${FAKE_USER:-ec2-user}"; exit 0;; esac\n[ -n "$FAKE_UID" ] && echo "$FAKE_UID" || exec /usr/bin/id "$@"\n',
     "curl": (
         '#!/bin/sh\necho "curl $*" >> "$FAKE_LOG"\n'
         'out=""; hdr=""; url=""\n'
@@ -183,6 +183,12 @@ def test_install_refuses_root(tmp_path):
     env = fake_env(tmp_path); env["FAKE_UID"] = "0"
     rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], [], env)
     assert rc == 2 and "not root" in out and not (tmp_path / "root" / "releases").exists()
+
+
+def test_install_refuses_non_ec2_user(tmp_path):
+    env = fake_env(tmp_path); env["FAKE_USER"] = "alice"
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], [], env)
+    assert rc == 2 and "ec2-user" in out and not (tmp_path / "root" / "releases").exists()
 
 
 def test_install_never_overwrites_secrets(tmp_path):

@@ -255,19 +255,19 @@ def test_no_store_and_only_content_type_passed_back(client, env, calls):
 
 
 def test_speech_relayed_binary_with_p(client, env, calls):
-    wav = b"RIFF\x24\x00\x00\x00WAVEfmt " + bytes(range(256))
-    calls.reply(200, wav, "audio/wav")
-    r = client.get("/api/ask/speech?id=abc&n=1&p=1", headers={"X-Ask-Invite": "CODE"})
-    assert (r.status_code, r.data, r.headers["Content-Type"], r.headers["Cache-Control"]) == (200, wav, "audio/wav", "no-store")
+    pcm = bytes(range(256))
+    calls.reply(200, pcm, "application/octet-stream")
+    r = client.get("/api/ask/speech?id=abc&from=0&p=1", headers={"X-Ask-Invite": "CODE"})
+    assert (r.status_code, r.data, r.headers["Content-Type"], r.headers["Cache-Control"]) == (200, pcm, "application/octet-stream", "no-store")
     assert (calls.last.method, calls.last.url, calls.last.timeout) == ("GET", "https://box.test:8443/speech", (3, 5))
-    assert calls.last.params == [("id", "abc"), ("n", "1"), ("p", "1")] and calls.last.headers["X-Ask-Invite"] == "CODE"
+    assert calls.last.params == [("id", "abc"), ("from", "0"), ("p", "1")] and calls.last.headers["X-Ask-Invite"] == "CODE"
 
 
 def test_speech_status_and_gone_pass_through(client, env, calls):
-    calls.reply(200, b'{"state": "pending", "chunks": 0, "done": false}', "application/json")
-    assert client.get("/api/ask/speech?id=abc").get_json() == {"state": "pending", "chunks": 0, "done": False}
+    calls.reply(200, b'{"state": "ready", "samples": 48000, "rate": 24000, "audio_ms": 2000, "done": false}', "application/json")
+    assert client.get("/api/ask/speech?id=abc").get_json() == {"state": "ready", "samples": 48000, "rate": 24000, "audio_ms": 2000, "done": False}
     calls.reply(404, b'{"error": "gone"}', "application/json")
-    r = client.get("/api/ask/speech?id=abc&n=3"); assert (r.status_code, r.get_json()) == (404, {"error": "gone"})
+    r = client.get("/api/ask/speech?id=abc&from=0"); assert (r.status_code, r.get_json()) == (404, {"error": "gone"})
 
 
 def test_speech_slice_from_param_passes(client, env, calls):

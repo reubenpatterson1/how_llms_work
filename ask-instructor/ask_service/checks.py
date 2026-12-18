@@ -107,8 +107,9 @@ def clean_reply(content: str, blocks: Sequence[PartBlock], canaries: Sequence[st
     answer = answer.strip()
     if not answer:
         return None
-    normalised = _norm(answer)
-    if any(n in normalised for n in (_norm(c) for c in canaries) if n):
+    normalised = " " + re.sub(r"[^a-z0-9]+", " ", _norm(answer)).strip() + " "
+    needles = (re.sub(r"[^a-z0-9]+", " ", _norm(c)).strip() for c in canaries)
+    if any(f" {n} " in normalised for n in needles if n):
         return Checked("none", LEAK_ANSWER, (), True)
     if basis == "general":
         answer = _general(answer)

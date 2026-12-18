@@ -277,6 +277,12 @@ def test_app_under_test_isolated_and_codes_private(runtime, tmp_path):
     assert (tmp_path / "log.sqlite3").exists() or any(tmp_path.rglob("log.sqlite3"))
 
 
+def test_app_under_test_voice_on_without_service_raises(runtime, tmp_path):
+    with pytest.raises(RuntimeError, match="voice"):
+        voice_eval.app_under_test(runtime.settings, runtime, FakeTextGemma(), tmp=tmp_path,
+                                  cert_path=tmp_path / "missing" / "cert.pem")
+
+
 def _fake_ssh(tmp_path):
     bindir = tmp_path / "bin"; bindir.mkdir(exist_ok=True)
     ssh = bindir / "ssh"

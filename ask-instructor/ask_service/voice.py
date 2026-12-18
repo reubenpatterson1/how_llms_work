@@ -391,6 +391,12 @@ class VoiceService:
                 job.shortened = prepared.shortened
                 self._finalize_locked(job, prepared.status)
             return
+        if len(prepared.spoken) > MAX_RENDER_CHARS:
+            with self._lock:
+                job.spoken = prepared.spoken
+                job.shortened = prepared.shortened
+                self._finalize_locked(job, "render_failed")
+            return
         if self.judge:
             try:
                 faithful = parse_faithful(self.gemma.chat(judge_body(self.model, job.written, prepared.spoken),

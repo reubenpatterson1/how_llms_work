@@ -103,9 +103,16 @@ def _names_ok(body: str, reference: str) -> bool:
     return True
 
 
+_TYPOGRAPHIC = frozenset("\u2019\u2018\u201c\u201d\u2013\u2014\u2026")
+
+
+def _non_speakable(body: str) -> bool:
+    return any(not (" " <= c <= "~" or c in _TYPOGRAPHIC) for c in body)
+
+
 def run_checks(body: str, written: str, reference: str) -> Checks:
     body = _NEWLINE_RE.sub(" ", body).strip()
-    if any(c in body for c in FORMAT_CHARS) or "http" in body.lower() or "www." in body.lower():
+    if _non_speakable(body) or any(c in body for c in FORMAT_CHARS) or "http" in body.lower() or "www." in body.lower():
         return Checks("check_format", body, False)
     short = shorten(body)
     if short is None:
@@ -123,8 +130,9 @@ def run_checks(body: str, written: str, reference: str) -> Checks:
 
 
 def check_canary(text: str, canaries: Sequence[str]) -> bool:
-    t = _norm(text)
-    return any(n and n in t for n in (_norm(c) for c in canaries))
+    t = " " + re.sub(r"[^a-z0-9]+", " ", _norm(text)).strip() + " "
+    needles = (re.sub(r"[^a-z0-9]+", " ", _norm(c)).strip() for c in canaries)
+    return any(n and f" {n} " in t for n in needles)
 
 
 REWRITE_SYSTEM = (

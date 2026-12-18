@@ -1,6 +1,6 @@
 # ask-voice
 
-Speech service for "Ask the instructor" Phase 2. It is stateless: text in, WAV out. Phase 3 (video generation) can reuse it as is. It runs on one dedicated GPU of the test node (GPU 2) behind TLS on port 8450.
+Speech service for "Ask the instructor" Phase 2. It is stateless: text in, audio out: it serves both `/v1/render` (a finished WAV) and `/v1/stream` (framed PCM). Phase 3 (video generation) can reuse it as is. It runs on one dedicated GPU of the test node (GPU 2) behind TLS on port 8450.
 
 Nothing here may hold the voice reference, its transcript, keys or certificates; `.gitignore` and `tests/test_hygiene.py` enforce this.
 

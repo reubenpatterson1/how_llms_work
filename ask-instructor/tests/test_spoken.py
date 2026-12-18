@@ -71,6 +71,17 @@ def test_c6_canary():
     assert check_canary("so the SENTINEL–CANARY–ALPHA appears", ["sentinel-canary-alpha"]) is True
     assert check_canary("nothing here at all", ["SENTINEL-CANARY-ALPHA", ""]) is False
 
+def test_c6_canary_punctuation_variants():
+    can = ["quiet orchard lantern"]
+    for t in ["a quiet, orchard lantern here", "a quiet-orchard-lantern here", "quiet. Orchard lantern is it"]:
+        assert check_canary(t, can) is True
+    for t in ["quiet lantern in the orchard", "the quiet old orchard lantern", "quiet orchard lanterns", "xquiet orchard lantern"]:
+        assert check_canary(t, can) is False
+
+def test_c1_non_latin_is_format():
+    assert run_checks("The KV cache keeps tokens warm, said Ру́бен Иванов on ТВ today.", W, REF).status == "check_format"
+    assert run_checks("The KV cache keeps tokens warm \u2014 it\u2019s \u201Csimple\u201D \u2013 for you\u2026", W, REF).status is None
+
 def test_checks_p95_under_50ms():
     written = ("The KV cache stores keys and values for 2 layers. " * 30)[:1200]
     ref = written + "\n" + "\n".join(["Slide text about caches, prefill and 8000 tokens. " * 30] * 3)

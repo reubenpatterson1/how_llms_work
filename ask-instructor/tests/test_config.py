@@ -45,6 +45,13 @@ def test_voice_settings():
     assert (d.voice, d.voice_url, d.voice_judge) == ("0", "", False)
 
 
-@pytest.mark.parametrize("env", [{"ASK_VOICE": "2"}, {"ASK_VOICE": "yes"}, {"ASK_VOICE": "OWNER"}, {"ASK_VOICE_JUDGE": "x"}])
+@pytest.mark.parametrize("env", [{"ASK_VOICE_JUDGE": "x"}])
 def test_bad_voice_values_raise(env):
     with pytest.raises(ValueError): from_env(env)
+
+
+@pytest.mark.parametrize("bad", ["2", "yes", "OWNER", "secretvalue"])
+def test_bad_ask_voice_is_off_and_value_not_logged(bad, caplog):
+    with caplog.at_level("WARNING"):
+        assert from_env({"ASK_VOICE": bad}).voice == "0"
+    assert "ASK_VOICE" in caplog.text and "invalid value" in caplog.text and bad not in caplog.text

@@ -299,6 +299,11 @@ def test_canary_on_spoken_text_stores_null(runtime, tmp_path):
     v, sp, db, _ = svc(rt, tmp_path, replies=[leak]); v.submit(ANA, row(db), SL)
     assert (db.recent()[0]["voice_status"], db.recent()[0]["spoken"], sp.texts) == ("check_canary", None, [])
 
+def test_over_600_chars_rejected_before_enqueue(runtime, tmp_path):
+    long = json.dumps({"spoken": " ".join(["abcdefghijklmnopqrstuvwxyz"] * 25)})   # 25 words, 674 chars
+    v, sp, db, _ = svc(runtime, tmp_path, replies=[long]); v.submit(ANA, row(db), SL)
+    assert (db.recent()[0]["voice_status"], len(v._queue), sp.texts) == ("render_failed", 0, [])
+
 @pytest.mark.parametrize("judge_reply,expect", [('{"faithful": true}', "ok"), ('{"faithful": false}', "check_judge"), (TimeoutError("t"), "check_judge")])
 def test_judge_fails_closed(runtime, tmp_path, judge_reply, expect):
     v, _, db, _ = svc(runtime, tmp_path, replies=[GOOD, judge_reply], judge=True); v.submit(ANA, row(db), SL); v.render_next()
