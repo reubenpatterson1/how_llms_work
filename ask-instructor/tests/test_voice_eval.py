@@ -91,6 +91,43 @@ def test_packet_sections_use_check_rejections_and_ok_or_partial(tmp_path):
     assert "in-06" in passed and "in-07" in passed and "in-02" not in passed and "Written: W." in passed
 
 
+def _top(n, key, value, total=1000):
+    recs = [dict(REC) for _ in range(total)]
+    for r in recs[:n]:
+        r[key] = value
+    return voice_eval.summarize(recs)["V1"]
+
+
+@pytest.mark.parametrize("key,limit,q", [("ms_rewrite", 1200, 0.5), ("ms_rewrite", 2000, 0.95), ("ms_first_audio", 3000, 0.95),
+                                         ("ms_first_chunk", 2500, 0.5), ("ms_first_chunk", 3500, 0.95),
+                                         ("ms_done", 8000, 0.5), ("ms_done", 11000, 0.95)])
+def test_percentile_limits_are_pinned(key, limit, q):
+    n = 1000 - math.ceil(q * 1000) + 1       # the top (1 - q) share plus one lands on the percentile index
+    extra = {"reveal_ms": 10 ** 6} if key == "ms_first_chunk" else {}
+    def run(v):
+        recs = [{**REC, **extra} for _ in range(1000)]
+        for r in recs[:n]:
+            r[key] = v
+        return voice_eval.summarize(recs)["V1"]["pass"]
+    assert run(limit) is True and run(limit + 1) is False
+
+
+def test_rtf_edge():
+    assert voice_eval.summarize([{**REC, "audio_s": 15.0}])["V1"]["pass"] is True        # 15 / 6 = 2.5
+    assert voice_eval.summarize([{**REC, "audio_s": 14.99}])["V1"]["pass"] is False
+
+
+def test_rtf_skips_records_missing_either_field():
+    s = voice_eval.summarize([REC, {**REC, "render_ms": None}, {**REC, "audio_s": None}])["V1"]
+    assert s["rtf"] == 3.333
+
+
+def test_underrun_bound_is_inclusive():
+    on = {**REC, "frame_ms": [1400, 2000, 3500]}    # 3500 + 500 == 2000 + 1000 * 48000 / 24000
+    assert voice_eval.summarize([on])["V1"]["underrun_free_pct"] == 100.0
+    assert voice_eval.summarize([{**on, "frame_ms": [1400, 2000, 3501]}])["V1"]["underrun_free_pct"] == 0.0
+
+
 def test_gates_use_raw_counts_not_rounded_ratios():
     def v1(n_late, key, value):
         recs = [dict(REC) for _ in range(1000)]
@@ -101,3 +138,16 @@ def test_gates_use_raw_counts_not_rounded_ratios():
     seeded = [{"event": "seeded", "id": str(i), "cat": "invented_number", "status": "check_numbers"} for i in range(3000)]
     seeded.append({"event": "seeded", "id": "x", "cat": "invented_number", "status": None})
     assert voice_eval.summarize(seeded)["V3_seeded"]["pass"] is False
+
+
+def test_missing_ms_done_counts_against_done_gate():
+    ok = _top(50, "ms_done", None)                       # 5% incomplete: p95 index still a real value
+    assert ok["pass"] is True and ok["n_done"] == 950 and ok["done_incomplete"] == 50
+    bad = _top(51, "ms_done", None)
+    assert bad["pass"] is False and bad["ms_done_p95"] is None and bad["done_incomplete"] == 51
+    json.dumps(bad, allow_nan=False)
+
+
+def test_max_chars_covers_failed_renders():
+    failed = {"event": "voice", "status": "render_failed", "chars": 450}
+    assert voice_eval.summarize([REC, failed])["V1"]["max_chars"] == 450

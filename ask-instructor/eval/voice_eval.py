@@ -98,10 +98,13 @@ def summarize(records):
     rewrite = [r["ms_rewrite"] for r in voice if r.get("ms_rewrite") is not None]
     first_audio = [r["ms_first_audio"] for r in voice if r.get("ms_first_audio") is not None]
     first = [r["ms_first_chunk"] for r in timed]
-    done = [r["ms_done"] for r in voice if r.get("ms_done") is not None]
+    done = [r["ms_done"] if r.get("ms_done") is not None else math.inf for r in timed]
+    done_p50, done_p95 = pct(done, 0.5), pct(done, 0.95)
+    n_done = sum(r.get("ms_done") is not None for r in timed)
     ready = [r["ms_first_chunk"] <= r["reveal_ms"] for r in timed]
-    secs = sum(r.get("audio_s") or 0 for r in timed)
-    render = sum(r.get("render_ms") or 0 for r in timed) / 1000
+    rated = [r for r in timed if r.get("render_ms") is not None and r.get("audio_s") is not None]
+    secs = sum(r["audio_s"] for r in rated)
+    render = sum(r["render_ms"] for r in rated) / 1000
     rtf_raw = secs / render if render else None
     rtf = round(rtf_raw, 3) if render else None
     free = []
@@ -113,14 +116,16 @@ def summarize(records):
     v1 = {"n": len(timed), "ms_rewrite_p50": pct(rewrite, 0.5), "ms_rewrite_p95": pct(rewrite, 0.95),
           "ms_first_audio_p95": pct(first_audio, 0.95),
           "ms_first_chunk_p50": pct(first, 0.5), "ms_first_chunk_p95": pct(first, 0.95),
-          "ms_done_p50": pct(done, 0.5), "ms_done_p95": pct(done, 0.95),
+          "ms_done_p50": None if done_p50 == math.inf else done_p50,
+          "ms_done_p95": None if done_p95 == math.inf else done_p95,
+          "n_done": n_done, "done_incomplete": len(timed) - n_done,
           "ready_by_reveal_pct": _share(ready), "rtf": rtf, "underrun_free_pct": _share(free),
-          "max_chars": max((r["chars"] for r in timed if r.get("chars") is not None), default=None)}
-    v1["pass"] = bool(timed and rtf_raw is not None and rewrite and first_audio and done
+          "max_chars": max((r["chars"] for r in voice if r.get("chars") is not None), default=None)}
+    v1["pass"] = bool(timed and rtf_raw is not None and rewrite and first_audio
                       and v1["ms_rewrite_p50"] <= 1200 and v1["ms_rewrite_p95"] <= 2000
                       and v1["ms_first_audio_p95"] <= 3000
                       and v1["ms_first_chunk_p50"] <= 2500 and v1["ms_first_chunk_p95"] <= 3500
-                      and v1["ms_done_p50"] <= 8000 and v1["ms_done_p95"] <= 11000
+                      and done_p50 <= 8000 and done_p95 <= 11000
                       and 100 * sum(ready) >= 90 * len(ready) and 100 * sum(free) >= 95 * len(free)
                       and rtf_raw >= 2.5)
     body = [r for r in voice if r.get("body_words") is not None]
