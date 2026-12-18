@@ -1066,13 +1066,13 @@ test('auto-start: mic keydown primes the context and stops playback', async ({ p
   await expect(ask(page, 'listen')).toHaveText('Listen'); await page.keyboard.up('Space')
 })
 
-test('auto-start: turning it off mid-answer does not stop an answer asked while it was on', async ({ page }) => {
+test('auto-start: turning it off mid-answer cancels the pending auto-start; Listen is offered', async ({ page }) => {
   await autoOnInit(page)
   const rec = await start(page, { me: VME, answer: VANS, speech: pendingUntilRelease(), pcm: pcmBytes(3000) })
   await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
   await ask(page, 'autoplay').uncheck(); rec.release = true
-  await expect.poll(() => startsOf(page)).toBe(1)
-  await expect.poll(() => pCount(rec)).toBe(1)
+  await expect(ask(page, 'listen')).toHaveText('Listen'); await page.waitForTimeout(700)
+  expect(await startsOf(page)).toBe(0); expect(pCount(rec)).toBe(0)
 })
 
 test('auto-start: turning it on mid-answer does not auto-start an answer asked while it was off', async ({ page }) => {

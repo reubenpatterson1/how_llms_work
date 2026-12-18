@@ -1172,7 +1172,7 @@ export function mount(doc, win, boot) {
 
     function onReady() {
       if (entry.dropped) return
-      if (autoOn && isOpen && player.running && player.playingId === null && entry === latest && !entry.playedSent && !micBusy()) {
+      if (autoOn && auto.get() && isOpen && player.running && player.playingId === null && entry === latest && !entry.playedSent && !micBusy()) {
         const ui = ensureVoiceRow(ai, entry)
         player.play(entry, ui, 'auto')
       } else {
