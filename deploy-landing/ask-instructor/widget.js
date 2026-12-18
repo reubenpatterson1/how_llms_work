@@ -299,7 +299,7 @@ export function streamSpeech({ api, entry, intervalMs, pendingLimitMs, limitMs, 
     if (fails >= LIMITS.speechMaxFails) fail()
   }
 
-  async function tick() {
+  async function step() {
     timer = null
     if (stopped) return
     const r = await api.speech(entry.id)
@@ -342,6 +342,20 @@ export function streamSpeech({ api, entry, intervalMs, pendingLimitMs, limitMs, 
     if (entry.status.state === 'pending' && elapsed >= pendingLimitMs) return fail()
     if (elapsed >= limitMs) return fail()
     timer = setTimer(tick, intervalMs)
+  }
+
+  async function tick() {
+    try {
+      await step()
+    } catch {
+      if (!stopped) {
+        try {
+          fail()
+        } catch {
+          // the listener itself threw; nothing more to report
+        }
+      }
+    }
   }
 
   tick()
@@ -400,6 +414,9 @@ export function createPlayer({ api, makeContext, setTimer, clearTimer, nav = nul
   }
 
   function finish() {
+    stalled = false
+    sources = []
+    ui.setWaiting(false)
     ui.setText(TEXT.listen)
     playingId = null
   }
