@@ -2,7 +2,7 @@ import subprocess, sys, time
 from pathlib import Path
 import pytest
 from ask_service import checks, textnorm
-from ask_service.spoken import STARTERS, Checks, check_canary, num_value, run_checks, sentences, words
+from ask_service.spoken import REWRITE_SYSTEM, STARTERS, Checks, check_canary, num_value, run_checks, sentences, words
 
 W = "The router picks 2 parts and the KV cache keeps 8,000 tokens warm for vLLM."
 REF = W + "\nKV cache reuse speeds up prefill."
@@ -18,7 +18,7 @@ def test_spoken_is_stdlib_only():
 def test_words_and_sentences():
     assert words("Hi -- there 2 , x") == ["Hi", "there", "2", "x"]
     assert sentences("A b.  C d?\nE!") == ["A b.", "C d?", "E!"]
-    assert len(STARTERS) == 58 and "It's" in STARTERS and "Finally" in STARTERS
+    assert len(STARTERS) == 61 and "It's" in STARTERS and "Finally" in STARTERS
 
 @pytest.mark.parametrize("body", ["See [this] now please, friend, it is fine here.", "Use `code` here in the shell today, it is fine.",
     "Read the http page now and then later on today.", "Go to www.example.org for the full details today.",
@@ -177,3 +177,46 @@ def test_prepare_paths():
 def test_model_opener_is_rejected_not_doubled():
     p = prepare("That's not something the slides cover, but in general, caches help a lot here.", W2, W2, "general", N, [])
     assert p.status == "check_source_talk"
+
+
+R37_CASES = [
+    # A: number words two..ninety in the written text justify digits
+    ("The pipeline has 4 stages and each stage makes 4 artifacts in turn.", "The pipeline has four stages that make four artifacts.", None),
+    ("The pipeline has 5 stages and each stage makes 5 artifacts in turn.", "The pipeline has four stages that make four artifacts.", "check_numbers"),
+    ("The server handles 200 requests every second in total today.", "The server handles two hundred requests every second.", "check_numbers"),
+    ("The server handles 2 requests every second in total today.", "The server handles two hundred requests every second.", "check_numbers"),
+    ("The server handles 100 requests every second in total today.", "The server handles two hundred requests every second.", "check_numbers"),
+    ("It keeps 25 rows in the table for the whole time.", "It keeps twenty-five rows in the table.", "check_numbers"),
+    ("It keeps 5 rows in the table for the whole time.", "It keeps twenty-five rows in the table.", "check_numbers"),
+    ("It keeps 1000 rows in the table for the whole time.", "It keeps four thousand rows in the table.", "check_numbers"),
+    ("It keeps 1 row in the table for the whole time here.", "It keeps one row in the table.", "check_numbers"),
+    # B: all-caps HTTP/HTTPS without : or / is not a link
+    ("It polls the ingress until it gets an HTTP 200 response back.", "It polls the ingress until it gets an HTTP 200 response.", None),
+    ("It uses HTTPS everywhere and the router picks 2 parts too.", "It uses HTTPS everywhere and the router picks two parts.", None),
+    ("Visit http://example.org for more on this topic today.", "Visit the site.", "check_format"),
+    ("Visit HTTP://example.org for more on this topic today.", "Visit the site.", "check_format"),
+    ("Visit HTTPS://example.org for more on this topic today.", "Visit the site.", "check_format"),
+    # C: the degree sign is speakable
+    ("For Chicago it showed 39.6\u00b0F with scattered clouds that day.", "Chicago was 39.6\u00b0F with scattered clouds.", None),
+    ("For Chicago it showed 41.0\u00b0F with scattered clouds that day.", "Chicago was 39.6\u00b0F with scattered clouds.", "check_numbers"),
+    # D: Just, Over, One are sentence starters
+    ("Just remember the KV cache keeps tokens warm for vLLM here.", "Remember the KV cache keeps tokens warm for vLLM here.", None),
+    ("Over time the KV cache keeps tokens warm for vLLM here too.", "Remember the KV cache keeps tokens warm for vLLM here.", None),
+    ("One example is that the router picks 2 parts for each question.", "The router picks two parts for each question, for example.", None),
+    # E: a plural is known when its singular is in the reference
+    ("Many teams run several vLLMs so the KV cache stays warm here.", "Remember the KV cache keeps tokens warm for vLLM here.", None),
+    ("Many teams run several Tritons so the KV cache stays warm here.", "Remember the KV cache keeps tokens warm for vLLM here.", "check_names"),
+    # F: wait is source talk only when the written answer lacks it
+    ("Wave 1 has 2 components that have to wait for Wave 0 first.", "Wave 1 has two components that wait for Wave 0.", None),
+    ("Wave 1 has 2 components that have to wait for Wave 0 first.", "Wave 1 has two components that depend on Wave 0.", "check_source_talk"),
+    ("Wait, actually Wave 1 has 2 components that depend on Wave 0.", "Wave 1 has two components that depend on Wave 0.", "check_source_talk"),
+    ("Wave 1 waits on Wave 0, and the slides show 2 components there.", "Wave 1 has two components that wait for Wave 0.", "check_source_talk"),
+]
+
+@pytest.mark.parametrize("body,written,status", R37_CASES)
+def test_r37_relaxed_checks(body, written, status):
+    assert run_checks(body, written, written).status == status
+
+def test_r37_rewrite_prompt_number_sentence():
+    assert "Write every number exactly as the written answer writes it, digits as digits and words as words, and never count items yourself or state a number the written answer does not. " in REWRITE_SYSTEM
+    assert "Write numbers as digits exactly as they appear" not in REWRITE_SYSTEM

@@ -11,7 +11,9 @@ from .textnorm import _LEAD_IN_RE, _norm
 MIN_WORDS = 8
 MAX_WORDS = 60
 FORMAT_CHARS = "[](){}<>`*#|\\"
-SOURCE_TALK_RE = re.compile(r"\b(slides?|course|instructor|wait)\b", re.I)
+SOURCE_TALK_RE = re.compile(r"\b(slides?|course|instructor)\b", re.I)
+WAIT_RE = re.compile(r"\bwait\b", re.I)
+HTTP_CAPS_RE = re.compile(r"\bHTTPS?\b(?![:/])")
 DIGIT_RE = re.compile(r"\d+(?:[.,]\d+)*")
 NUMBER_WORDS: dict[str, int] = {
     "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
@@ -25,7 +27,7 @@ STARTERS = frozenset(
     "The, This, That, These, Those, It, Its, It's, So, And, But, Or, If, When, What, Why, How, Where, Which, "
     "You, Your, You'll, You're, We, Our, They, Their, A, An, In, On, For, With, Then, Now, Here, There, Each, "
     "Every, Instead, Also, Once, Because, To, At, By, As, Think, Basically, Most, Some, Many, Another, After, "
-    "Before, First, Next, Finally".split(", ")
+    "Before, First, Next, Finally, Just, Over, One".split(", ")
 )
 ALWAYS_OK = frozenset({"I", "I'm", "I'd", "I'll", "OK", "Okay"})
 
@@ -33,6 +35,9 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _NEWLINE_RE = re.compile(r"\s*[\r\n]+\s*")
 _NUMBER_WORD_RE = re.compile(r"\b(" + "|".join(NUMBER_WORDS) + r")\b", re.I)
 _WORD_RE = re.compile(r"[a-z]+")
+_SIMPLE_NUMBER_WORDS = {w: v for w, v in NUMBER_WORDS.items() if v < 100}
+_ANY_NUMBER_RE = re.compile(r"\b(?:one|zero|" + "|".join(NUMBER_WORDS) + r")\b|\d+(?:[.,]\d+)*", re.I)
+_JOINER_RE = re.compile(r"[ \-]+")
 
 
 def words(text: str) -> list[str]:
@@ -75,6 +80,15 @@ def _tokens(text: str) -> list[str]:
 
 def _numbers_ok(body: str, written: str) -> bool:
     digits = {num_value(t) for t in DIGIT_RE.findall(written)}
+    ms = list(_ANY_NUMBER_RE.finditer(written))
+    for i, m in enumerate(ms):
+        w = m.group(0).lower()
+        if w not in _SIMPLE_NUMBER_WORDS:
+            continue
+        before = i > 0 and _JOINER_RE.fullmatch(written[ms[i - 1].end():m.start()])
+        after = i + 1 < len(ms) and _JOINER_RE.fullmatch(written[m.end():ms[i + 1].start()])
+        if not before and not after:
+            digits.add(num_value(str(_SIMPLE_NUMBER_WORDS[w])))
     if any(num_value(t) not in digits for t in DIGIT_RE.findall(body)):
         return False
     written_words = set(_WORD_RE.findall(written.lower()))
@@ -98,12 +112,13 @@ def _names_ok(body: str, reference: str) -> bool:
                 or (upper and not initial)
                 or (initial and upper and tok not in STARTERS)
             )
-            if flagged and tok not in ALWAYS_OK and tok.lower() not in ref:
+            known = tok.lower() in ref or (len(tok) > 2 and tok.endswith("s") and tok[:-1].lower() in ref)
+            if flagged and tok not in ALWAYS_OK and not known:
                 return False
     return True
 
 
-_TYPOGRAPHIC = frozenset("\u2019\u2018\u201c\u201d\u2013\u2014\u2026")
+_TYPOGRAPHIC = frozenset("\u2019\u2018\u201c\u201d\u2013\u2014\u2026\u00b0")
 
 
 def _non_speakable(body: str) -> bool:
@@ -112,7 +127,7 @@ def _non_speakable(body: str) -> bool:
 
 def run_checks(body: str, written: str, reference: str) -> Checks:
     body = _NEWLINE_RE.sub(" ", body).strip()
-    if _non_speakable(body) or any(c in body for c in FORMAT_CHARS) or "http" in body.lower() or "www." in body.lower():
+    if _non_speakable(body) or any(c in body for c in FORMAT_CHARS) or "http" in HTTP_CAPS_RE.sub("", body).lower() or "www." in body.lower():
         return Checks("check_format", body, False)
     short = shorten(body)
     if short is None:
@@ -120,7 +135,7 @@ def run_checks(body: str, written: str, reference: str) -> Checks:
     body, shortened = short
     if len(words(body)) < MIN_WORDS:
         return Checks("check_cap", body, shortened)
-    if SOURCE_TALK_RE.search(body):
+    if SOURCE_TALK_RE.search(body) or (WAIT_RE.search(body) and not WAIT_RE.search(written)):
         return Checks("check_source_talk", body, shortened)
     if not _numbers_ok(body, written):
         return Checks("check_numbers", body, shortened)
@@ -139,7 +154,8 @@ REWRITE_SYSTEM = (
     "You turn a written answer into what a friendly teacher would say out loud to one learner. "
     "Use only facts from the written answer; you may leave details out, but add no new facts, names, numbers, "
     "examples or claims. Write 40 to 55 words in 2 to 4 short sentences of plain spoken English. "
-    "Write numbers as digits exactly as they appear in the written answer. "
+    "Write every number exactly as the written answer writes it, digits as digits and words as words, "
+    "and never count items yourself or state a number the written answer does not. "
     "No lists, headings, symbols, code, links or parentheses. "
     "Do not mention slides, the course, the instructor, or where the information comes from, "
     "and do not say whether anything is covered. "
