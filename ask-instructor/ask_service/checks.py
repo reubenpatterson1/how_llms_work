@@ -5,18 +5,16 @@ from dataclasses import dataclass
 from typing import Sequence
 
 from .packs import PartBlock, Slide, Stage
+from .textnorm import LEAD_IN, _DASHES, _LEAD_IN_RE, _norm
 
 MAX_ANSWER_CHARS = 1200
 MAX_CITATIONS = 3
-LEAD_IN = "The slides don't cover that, but in general: "
 LEAK_ANSWER = "I can only help with questions about the course slides."
 MAX_GENERAL_SENTENCES = 3
 MAX_NONE_SENTENCES = 2
 MAX_NONE_CHARS = 300
 MAX_GENERAL_CHARS = 600
 BASES = ("slides", "general", "none")
-
-_LEAD_IN_RE = re.compile(r"^\s*the\s+slides\s+don['\u2019]t\s+cover\s+that,\s*but\s+in\s+general\s*:?\s*", re.I)
 
 
 @dataclass(frozen=True)
@@ -29,13 +27,6 @@ class Checked:
     @property
     def in_scope(self) -> bool:
         return self.basis == "slides"
-
-
-_DASHES = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2212"), "-")
-
-
-def _norm(text: str) -> str:
-    return re.sub(r"\s+", " ", text.lower().translate(_DASHES)).strip()
 
 
 def resolve_citation(c: str, blocks: Sequence[PartBlock]) -> tuple[str, Slide] | None:
