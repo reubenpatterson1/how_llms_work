@@ -18,6 +18,11 @@ Evaluation of the Ask service: a question set, an in-image harness, a runner, a 
 
 Staging data layout (runbook R2) under `<data>/staging/`: packs part1-3 from `build/packs`, a part4 copy relabelled `Part 4` with `title` and `aliases`, `canaries.txt`, `packless.json`, and `rules.txt` edited per `rules-edit.draft.md`. Set `ASK_EVAL_HOST`, `ASK_EVAL_SSH_KEY`, `ASK_EVAL_IMAGE=ask-service:<sha>` and `ASK_EVAL_DATA=<data>`. `ASK_EVAL_HOST` is the ask host. Only `/data/staging` is mounted, read-only, in a throwaway container. The eval shares the live model server, so run it outside class hours.
 
+Optional model endpoint: set `ASK_EVAL_MODEL_URL` and/or `ASK_EVAL_MODEL_NAME` to pass `ASK_GEMMA_URL` / `ASK_GEMMA_MODEL` into the eval container (unset keeps the service defaults).
+`ASK_EVAL_MODEL_URL` must match `^http://127\.0\.0\.1:[0-9]{2,5}/v1$` (loopback only) and `ASK_EVAL_MODEL_NAME` must match `^[A-Za-z0-9_.-]+$`; otherwise the script exits 2.
+For a model reached through a reverse SSH tunnel, the URL is its loopback port on the ask host (for example `http://127.0.0.1:8002/v1` with name `qwen4`).
+The `<model>` argument of `run_eval.sh` (the harness `--model`) is only a label recorded in the results; it does not select the endpoint.
+
 ## Run order
 
 Run E1, then E2, then E3 three times, then E5. Use the Gemma model name `gemma4`.
