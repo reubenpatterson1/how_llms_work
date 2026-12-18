@@ -33,6 +33,56 @@ def _spawn_thread(fn: Callable[[], None]) -> None:
     threading.Thread(target=fn, daemon=True).start()
 
 
+def _read_exact(resp, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = resp.raw.read(n - len(buf))
+        if not chunk:
+            raise SpeechError("truncated")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class _Frames:
+    """Iterator of PCM frames; close() closes the response even before the first read."""
+
+    def __init__(self, resp):
+        self._resp = resp
+        self._gen = self._run()
+        self._closed = False
+
+    def _run(self) -> Iterator[bytes]:
+        try:
+            while True:
+                n = int.from_bytes(_read_exact(self._resp, 4), "little")
+                if n == 0:
+                    return
+                if n % 2 or n > MAX_FRAME_BYTES:
+                    raise SpeechError("bad_frame")
+                yield _read_exact(self._resp, n)
+        except SpeechError:
+            raise
+        except Exception:
+            raise SpeechError("stream") from None
+        finally:
+            self._close_resp()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self) -> bytes:
+        return next(self._gen)
+
+    def _close_resp(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._resp.close()
+
+    def close(self) -> None:
+        self._gen.close()
+        self._close_resp()
+
+
 class SpeechClient:
     def __init__(self, base_url: str, key: str, cert_path: Path, session=None, clock=time.monotonic,
                  spawn=None, sleep=time.sleep):
@@ -56,14 +106,19 @@ class SpeechClient:
                 self._in_flight = True
             value = self._healthy
         if start:
-            self.spawn(self.refresh)
+            try:
+                self.spawn(self.refresh)
+            except BaseException:
+                with self._lock:
+                    self._in_flight = False
+                raise
         return value
 
     def refresh(self) -> bool:
         try:
             r = self.session.get(f"{self.base}/healthz", timeout=HEALTH_TIMEOUT, verify=str(self.cert_path))
             ok = r.status_code == 200
-        except Exception:
+        except Exception:  # includes OSError from a missing cert file
             ok = False
         with self._lock:
             self._healthy = ok
@@ -81,7 +136,7 @@ class SpeechClient:
                 verify=str(self.cert_path),
                 stream=True,
             )
-        except requests.RequestException:
+        except (requests.RequestException, OSError):
             raise SpeechError("request") from None
 
     def stream(self, text: str) -> tuple[int, Iterator[bytes]]:
@@ -101,35 +156,10 @@ class SpeechClient:
         if rate is None or not MIN_RATE <= rate <= MAX_RATE:
             resp.close()
             raise SpeechError("bad_response")
-        return rate, self._frames(resp)
-
-    @staticmethod
-    def _read_exact(resp, n: int) -> bytes:
-        buf = b""
-        while len(buf) < n:
-            chunk = resp.raw.read(n - len(buf))
-            if not chunk:
-                raise SpeechError("truncated")
-            buf += chunk
-        return buf
-
-    def _frames(self, resp) -> Iterator[bytes]:
-        try:
-            while True:
-                n = int.from_bytes(self._read_exact(resp, 4), "little")
-                if n == 0:
-                    return
-                if n % 2 or n > MAX_FRAME_BYTES:
-                    raise SpeechError("bad_frame")
-                yield self._read_exact(resp, n)
-        except SpeechError:
-            raise
-        except Exception:
-            raise SpeechError("stream") from None
-        finally:
-            resp.close()
+        return rate, _Frames(resp)
 
 
+# Memory is bounded by Task 8's 45 s job deadline x STORE_MAX jobs (about 7 MB of PCM per job).
 @dataclass
 class Job:
     speech_id: str
