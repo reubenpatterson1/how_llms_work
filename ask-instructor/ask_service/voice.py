@@ -172,7 +172,7 @@ class SpeechClient:
         return rate, _Frames(resp)
 
 
-# Memory is bounded by Task 8's 45 s job deadline x STORE_MAX jobs (about 7 MB of PCM per job).
+# Memory is bounded by STORE_MAX jobs x (the 60 s PCM cap plus at most one frame of MAX_FRAME_BYTES, 4 MiB).
 @dataclass
 class Job:
     speech_id: str
@@ -322,12 +322,18 @@ class VoiceService:
         job.done = True
         job.rendering = False
         if reason == "superseded" and job.ms_rewrite is None:
-            self.logdb.update_voice(job.row_id, voice_status=reason)
+            self._log_write(job.row_id, voice_status=reason)
             return
-        self.logdb.update_voice(
+        self._log_write(
             job.row_id, voice_status=reason, spoken=(None if reason == "check_canary" else job.spoken),
             voice_retried=job.retried, voice_shortened=job.shortened, ms_rewrite=job.ms_rewrite,
             ms_first_chunk=job.ms_first_chunk)
+
+    def _log_write(self, row_id: str, **fields) -> None:
+        try:
+            self.logdb.update_voice(row_id, **fields)
+        except Exception as exc:
+            log.warning("voice log write failed: %s", type(exc).__name__)
 
     def _finalize(self, job: Job, reason: str) -> None:
         with self._lock:
@@ -482,7 +488,7 @@ class VoiceService:
                 return None
             if played in (1, 2) and job.played is None:
                 job.played = played
-                self.logdb.update_voice(job.row_id, voice_played=played)
+                self._log_write(job.row_id, voice_played=played)
             return {"state": job.state, "samples": job.samples, "rate": job.rate,
                     "audio_ms": job.audio_ms, "done": job.done}
 

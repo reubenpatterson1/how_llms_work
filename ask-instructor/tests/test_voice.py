@@ -411,17 +411,36 @@ def test_unexpected_exception_mid_stream_is_partial_and_closes(runtime, tmp_path
     sid = v.submit(ANA, row(db), SL); v.render_next()
     j = v._store.get(sid); assert (j.reason, j.samples, sp.closed) == ("partial", 24000, 1)
 
+class _Stop(BaseException): pass
+
 def test_render_loop_survives_exception(runtime, tmp_path):
-    import threading, time
+    import threading
     v, _, db, _ = svc(runtime, tmp_path, replies=[GOOD]); real, calls = v.render_next, []
     def flaky(timeout=0):
         calls.append(1)
         if len(calls) == 1: raise RuntimeError("boom")
-        return real(timeout=0)
+        r = real(timeout=0)
+        if r or len(calls) > 1000: raise _Stop
+        return r
     v.render_next = flaky
     sid = v.submit(ANA, row(db), SL)
-    threading.Thread(target=v._render_loop, daemon=True).start()
-    for _ in range(100):
-        if v._store.get(sid).done: break
-        time.sleep(0.05)
-    assert v._store.get(sid).reason == "ok" and len(calls) >= 2
+    def target():
+        try: v._render_loop()
+        except _Stop: pass
+    t = threading.Thread(target=target, daemon=True); t.start(); t.join(10)
+    assert not t.is_alive() and v._store.get(sid).reason == "ok" and len(calls) >= 2
+
+def test_log_write_error_does_not_escape(runtime, tmp_path, monkeypatch, caplog):
+    import sqlite3
+    from ask_service import voice as voice_mod
+    def boom(*a, **k): raise RuntimeError("prep")
+    monkeypatch.setattr(voice_mod, "prepare", boom)
+    v, _, db, _ = svc(runtime, tmp_path)
+    def bad(*a, **k): raise sqlite3.OperationalError("secret")
+    db.update_voice = bad
+    sid = v.submit(ANA, row(db), SL)
+    j = v._store.get(sid)
+    assert j.final and j.reason == "rewrite_failed"
+    assert "OperationalError" in caplog.text and "secret" not in caplog.text
+    j2 = v.submit(ANA, row(db), SL)   # supersede loop path: j2 is pending, no exception either
+    assert v.status(j2, "Ana", 1)["state"] in ("pending", "off")
