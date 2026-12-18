@@ -13,6 +13,8 @@ class StubEngine:
         self.calls = []
         self.fail = False
         self.parts = 2
+        self.chunks = None
+        self.closed = False
         self.fail_after: int | None = None
         self.hold: threading.Event | None = None
         self.loaded = False
@@ -34,10 +36,14 @@ class StubEngine:
             self.hold.wait()
         if self.fail:
             raise RuntimeError("stub engine failure")
-        for i, part in enumerate(np.array_split(np.zeros(len(text) * 240, np.float32), self.parts)):
-            if self.fail_after is not None and i == self.fail_after:
-                raise RuntimeError("stub engine failure")
-            yield part, self.rate
+        parts = self.chunks if self.chunks is not None else np.array_split(np.zeros(len(text) * 240, np.float32), self.parts)
+        try:
+            for i, part in enumerate(parts):
+                if self.fail_after is not None and i == self.fail_after:
+                    raise RuntimeError("stub engine failure")
+                yield part, self.rate
+        finally:
+            self.closed = True
 
 
 class QwenEngine:

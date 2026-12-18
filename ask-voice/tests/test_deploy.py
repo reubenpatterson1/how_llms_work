@@ -20,7 +20,7 @@ FAKES = {
         '#!/bin/sh\necho "curl $*" >> "$FAKE_LOG"\n'
         'out=""; hdr=""; url=""\n'
         'while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; -D) hdr="$2"; shift;; https://*) url="$1";; esac; shift; done\n'
-        'case "$url" in */healthz) echo ok;; */v1/stream) [ -n "$out" ] && echo PCM > "$out"; [ -n "$hdr" ] && printf "HTTP/1.1 200 OK\\r\\nX-Sample-Rate: 24000\\r\\n" > "$hdr";; *) [ -n "$out" ] && echo RIFF > "$out"; [ -n "$hdr" ] && printf "HTTP/1.1 200 OK\\r\\nX-Audio-Seconds: 2.000\\r\\n" > "$hdr";; esac\n'
+        'case "$url" in */healthz) echo ok;; */v1/stream) [ -n "$FAKE_STREAM_FAIL" ] && exit 22; [ -n "$out" ] && echo PCM > "$out"; [ -n "$hdr" ] && printf "HTTP/1.1 200 OK\\r\\nX-Sample-Rate: 24000\\r\\n" > "$hdr";; *) [ -n "$out" ] && echo RIFF > "$out"; [ -n "$hdr" ] && printf "HTTP/1.1 200 OK\\r\\nX-Audio-Seconds: 2.000\\r\\n" > "$hdr";; esac\n'
     ),
 }
 
@@ -220,4 +220,12 @@ def test_smoke_keeps_key_out_of_argv(tmp_path):
     assert "VOICEKEY-SENTINEL" not in (tmp_path / "fake.log").read_text() + out and not list((tmp_path).glob("**/ask-voice-hdr*"))
     log = (tmp_path / "fake.log").read_text()
     assert "/v1/stream" in log and "-N" in log.split() and not list(tmp_path.glob("ask-voice-smoke-*.pcmf")) and "X-Sample-Rate: 24000" in out
+    assert "stream: first byte %{time_starttransfer}" in Path(SMOKE).read_text() and "Check: first byte should be at least 2 s before total" in out
     assert subprocess.run(["bash", SMOKE, "--bind", "10.0.0.5:8450"], stdin=subprocess.DEVNULL, env=env).returncode == 2
+
+
+def test_smoke_stream_failure_still_prints_wav_cleanup(tmp_path):
+    env = fake_env(tmp_path); env["FAKE_STREAM_FAIL"] = "1"
+    (tmp_path / "root" / "secrets").mkdir(parents=True); (tmp_path / "root" / "secrets" / "voice.key").write_text("VOICEKEY-SENTINEL")
+    rc, out = run_tty(["bash", SMOKE, "--bind", "10.0.0.5:8450"], ["yes"], env)
+    assert rc != 0 and "stream: FAILED" in out and "Listen, then delete it: rm " in out and not list(tmp_path.glob("ask-voice-smoke-*.pcmf"))

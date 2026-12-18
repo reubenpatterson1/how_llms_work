@@ -11,7 +11,7 @@ Nothing here may hold the voice reference, its transcript, keys or certificates;
 - `POST /v1/stream`: same headers, body and limit as `/v1/render`. Returns `200 application/octet-stream` of framed PCM (`X-Audio-Format: pcm_s16le_framed`): each frame is a 4-byte little-endian length followed by that many bytes of mono 16-bit PCM at the rate in `X-Sample-Rate`; a zero-length frame is the end marker, and a stream that ends without it failed part-way. `/v1/render` stays for Phase 3 and tools.
 - `GET /healthz` returns `503 stuck` (`{"error": "stuck"}`) when a request has held the speech lock for more than 45 s.
 - Errors are JSON `{"error": code}`: 400 `bad_request`, 401 `unauthorized`, 503 `busy` or `not_ready`, 500 `failed`.
-- One log line per render: status, text length, audio seconds, render ms. Never the text, never the key.
+- One log line per render or stream: status, text length, audio seconds, render ms (streams add `complete=0|1`, 1 only when the end marker was sent). Never the text, never the key.
 
 ## Host layout (`/mnt/qwen/tts`)
 

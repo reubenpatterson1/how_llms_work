@@ -1,6 +1,7 @@
 import io, json, logging, struct, threading, time, wave
+import numpy as np
 import pytest
-from voice_service.app import build, check_gpu, create_app
+from voice_service.app import _Stream, build, check_gpu, create_app
 from voice_service.engine import StubEngine
 from voice_service.registry import Voice
 
@@ -176,9 +177,9 @@ def test_stream_failure_mid_stream_has_no_end_marker_and_releases_lock(tmp_path)
     eng.fail_after = None; assert post_stream(c).status_code == 200
 
 def test_stream_client_close_releases_lock(tmp_path):
-    c, _ = mk(tmp_path); r = post_stream(c, buffered=False)
+    c, eng = mk(tmp_path); r = post_stream(c, buffered=False)
     next(iter(r.response)); r.close()
-    assert post(c).status_code == 200
+    assert post(c).status_code == 200 and eng.closed
 
 def test_stream_closed_before_reading_releases_lock(tmp_path):
     c, _ = mk(tmp_path); r = post_stream(c, buffered=False); r.close()
@@ -204,3 +205,46 @@ def test_healthz_stuck_after_45s(tmp_path):
 def test_stream_logs_one_line_without_text(tmp_path, caplog):
     caplog.set_level(logging.INFO); c, _ = mk(tmp_path); post_stream(c, {**B, "text": "TOPSECRET-SPOKEN-TEXT words"}).data
     assert caplog.text.count("stream status=200") == 1 and "complete=1" in caplog.text and "TOPSECRET" not in caplog.text and KEY not in caplog.text
+
+def test_stream_holds_lock_while_body_is_open(tmp_path):
+    clk = [1000.0]; ev = threading.Event(); ev.set(); eng = StubEngine()
+    c = create_app(eng, {"reuben": Voice("reuben", tmp_path / "ref.wav", "Ref words.")}, KEY, ev, clock=lambda: clk[0]).test_client()
+    r = post_stream(c, buffered=False); next(iter(r.response))
+    assert post(c).get_json() == {"error": "busy"}
+    clk[0] += 45.0; assert c.get("/healthz").status_code == 200
+    clk[0] += 0.1; assert c.get("/healthz").get_json() == {"error": "stuck"}
+    r.close(); assert post(c).status_code == 200 and c.get("/healthz").status_code == 200
+
+def test_stream_empty_first_chunk_is_skipped(tmp_path):
+    eng = StubEngine(); eng.chunks = [np.zeros(0, np.float32), np.zeros(10, np.float32)]; c, _ = mk(tmp_path, engine=eng)
+    r = post_stream(c); fr, clean = frames_of(r.data)
+    assert r.status_code == 200 and [len(f) for f in fr] == [20] and clean
+
+def test_stream_all_empty_is_500(tmp_path):
+    eng = StubEngine(); eng.chunks = [np.zeros(0, np.float32)]; c, _ = mk(tmp_path, engine=eng)
+    r = post_stream(c); assert (r.status_code, r.get_json()) == (500, {"error": "failed"})
+    eng.chunks = None; assert post_stream(c).status_code == 200
+
+def test_stream_close_is_idempotent(caplog):
+    caplog.set_level(logging.INFO); rel = []; ch = iter([b"ab"])
+    class G:
+        n = 0
+        def close(self): G.n += 1
+    s = _Stream(G(), lambda: rel.append(1), (5, 24000, time.monotonic())); s.close(); s.close()
+    assert rel == [1] and G.n == 1 and caplog.text.count("stream status=200") == 1
+
+def test_stream_close_survives_zero_rate(caplog):
+    caplog.set_level(logging.INFO); rel = []
+    class G:
+        def close(self): pass
+    _Stream(G(), lambda: rel.append(1), (5, 0, time.monotonic())).close()
+    assert rel == [1] and caplog.text.count("stream status=200") == 1
+
+def test_stream_engine_error_is_logged_without_text(tmp_path, caplog):
+    caplog.set_level(logging.INFO); eng = StubEngine(); eng.fail_after = 1; c, _ = mk(tmp_path, engine=eng)
+    post_stream(c, {**B, "text": "TOPSECRET words"}).data
+    assert "stream engine error RuntimeError" in caplog.text and "TOPSECRET" not in caplog.text
+
+def test_stream_rejection_logs_complete_field(tmp_path, caplog):
+    caplog.set_level(logging.INFO); c, _ = mk(tmp_path); post_stream(c, key="wrong")
+    assert "stream status=401" in caplog.text and "complete=0" in caplog.text

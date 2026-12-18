@@ -57,7 +57,8 @@ class _Stream:
                 yield struct.pack("<I", len(b)) + b
             self.complete = True
             yield b"\x00\x00\x00\x00"
-        except Exception:
+        except Exception as e:
+            log.warning("stream engine error %s", type(e).__name__)
             return
         finally:
             self.close()
@@ -72,7 +73,7 @@ class _Stream:
         finally:
             self.release()
             log.info("stream status=%d chars=%d audio_s=%.2f ms=%d complete=%d", 200, self.chars,
-                     self.pcm_bytes / 2 / self.rate, int((time.monotonic() - self.t0) * 1000), int(self.complete))
+                     self.pcm_bytes / 2 / self.rate if self.rate else 0.0, int((time.monotonic() - self.t0) * 1000), int(self.complete))
 
 
 def create_app(engine, voices: dict[str, Voice], key: str, ready: threading.Event, clock=time.monotonic) -> Flask:
@@ -94,7 +95,8 @@ def create_app(engine, voices: dict[str, Voice], key: str, ready: threading.Even
         return jsonify(error="not_ready"), 503
 
     def reply(name, status, error, chars=0):
-        log.info("%s status=%d chars=%d audio_s=%.2f ms=%d", name, status, chars, 0.0, 0)
+        log.info("%s status=%d chars=%d audio_s=%.2f ms=%d%s", name, status, chars, 0.0, 0,
+                 " complete=0" if name == "stream" else "")
         return jsonify(error=error), status
 
     def admit(name):

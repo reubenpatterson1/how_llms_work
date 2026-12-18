@@ -29,6 +29,8 @@ def stream_pcm(engine, voice: Voice, text: str, style: str) -> tuple[int, Iterat
     it = engine.stream(respell(text), voice, STYLES[style])
     try:
         first = next(it)
+        while not len(first[0]):
+            first = next(it)
     except StopIteration:
         raise RuntimeError("no audio")
 
