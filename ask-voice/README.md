@@ -46,6 +46,7 @@ The unit sets `CUDA_DEVICE_ORDER=PCI_BUS_ID` and `CUDA_VISIBLE_DEVICES=<gpu>`: t
 
 - A render that hangs (GPU fault) keeps the service answering `503 busy` until the unit is restarted: `sudo systemctl restart ask-voice`.
 - Never paste startup tracebacks or journal output into Jira (Jira comments are public) or git.
+- Accepted risk for the first release (spec 8, "Steered-answer abuse"): a learner can steer the written answer, and therefore what this service speaks in the cloned voice; there is no novelty limit yet, so start live tests with `ASK_VOICE=owner` and audit the `spoken` log column.
 
 ## Rollback (spec 10)
 

@@ -234,7 +234,7 @@ The `groups` and `two` modes stay in `spoken.chunk` (used by the listening-gate 
 
 **Store:** a dict keyed by `speech_id` (`secrets.token_hex(16)`) holding `invite_name`, `row_id`, `state` (`pending`, `ready`, `off`), `pcm: bytearray` (16-bit mono little-endian), `rate`, `done`, `reason`, `created`.
 - `state` becomes `ready` once at least `START_BUFFER_MS = 2000` ms of audio are buffered, or once the stream ends with any audio. It is `off` when the job ends with no audio.
-- Memory per job: about 20 s × 24000 samples/s × 2 bytes ≈ 1 MB; the longest clip (about 30 s) is about 1.4 MB; 32 jobs ≤ about 46 MB.
+- Memory per job: about 20 s × 24000 samples/s × 2 bytes ≈ 1 MB typically. The bound is the PCM cap `MAX_PCM_SECONDS = 60`: about 2.9 MB per job, so 32 jobs ≤ about 92 MB, plus at most one 4 MiB frame (`MAX_FRAME_BYTES`) per job being received.
 - Time to live 600 s; at most 32 jobs.
 - When full, evict the oldest job that is `done` or `off`. If none can be evicted, new jobs get `busy`.
 - Purged on every access, as `purge_tids` does today.
@@ -292,7 +292,7 @@ The `groups` and `two` modes stay in `spoken.chunk` (used by the listening-gate 
 
 **Relay:**
 - `"speech": "GET"` is added to `ALLOWED`, with the default `(3, 5)` timeout. It already passes all query parameters (`params=list(request.args.items(multi=True))`), so `from` and `p` need no relay change.
-- A slice is at most the whole clip: at most about 70 words, about 30 s, about 1.4 MB at 24 kHz; typically about 1.5 s of new audio per 500 ms poll (about 75 KB). The relay is fully buffered. Each slice is a complete response, so buffering is harmless, and the 5 s value is a read timeout between bytes on the in-VPC hop.
+- A slice is at most the whole buffered clip: at most about 2.9 MB at 24 kHz (the 60 s PCM cap, `MAX_PCM_SECONDS`); a real answer of at most about 70 words is about 30 s, about 1.4 MB; typically about 1.5 s of new audio per 500 ms poll (about 75 KB). The relay is fully buffered. Each slice is a complete response, so buffering is harmless, and the 5 s value is a read timeout between bytes on the in-VPC hop.
 
 ### 6.6 Pronunciation map (speech service, spoken text only; my call)
 
@@ -326,9 +326,9 @@ Listening gate H-V2 approves, changes or drops each entry. That is a data edit, 
 - **Fetching** (one loop per answer bubble, `streamSpeech`). When `r.data.speech_id` is present, poll `api.speech(id)` (`GET /api/ask/speech?id=`, JSON) immediately and then every 500 ms. Whenever `samples` exceeds what the bubble holds, fetch `api.speechSlice(id, from)` (binary, `&from=<held samples>`). Keep the samples as `Int16` (half the memory of `Float32`; converted ÷ 32768 only when scheduled) and append them to the bubble's buffer. The status of a tick is applied only after its slice has been fetched, so `ready` in the browser means the browser holds the 2 s. Each speech request times out after 6 s. The loop stops when:
   - `done` is true and every sample is held;
   - the state is `off`, a request returns `404 gone`, or three requests in a row fail (timeouts, network errors, other statuses; a single failure is retried on the next tick). These are treated as `off` if nothing is playable yet, and as the end of the audio otherwise;
-  - it is still `pending` after 20 s (treated as `off`);
+  - it is still `pending` after 20 s (treated as `off` if nothing is held; if any audio is held, the shipped widget marks it `ready` with the audio held and ends the loop, so Listen plays that audio. This is an accepted rare edge case: a stream that has sent audio but not yet 2 s of it after 20 s);
   - 60 s have passed since it started;
-  - the panel closes.
+  - the panel closes. `close()` likewise marks an answer that is still pending as `ready` if any audio is held (otherwise `off`), the same accepted edge case.
 
   The loop keeps running after Stop, so Listen can replay the whole answer from memory. The widget keeps audio for the 5 most recent answers with voice; when a sixth arrives, the oldest one's loop stops, its buffer is dropped and its Listen button and label are removed.
 - **Listen button.** Appended into the `.aq-thumbs` row when both the reveal has ended and the state is `ready`. The row reads `[Listen]`, then the label `AI-generated voice`, then 👍 👎.
@@ -340,7 +340,7 @@ Listening gate H-V2 approves, changes or drops each entry. That is a data edit, 
   - Whenever playback or priming finds the context in any state other than `running` (`suspended`, or Safari's `interrupted`), it calls `resume()`. If the context is still not running after a Listen click's `resume()`, playback stops and the button returns to `Listen`.
   - Priming and playback set `navigator.audioSession.type = 'playback'` when that API exists (Safari), guarded so it never throws, so the iPhone silent switch does not mute the voice. Priming never throws: any error inside it is swallowed, so the text path (G4) cannot break.
   - Safari support (desktop and iOS) is to be verified at V4; Chrome is the tested browser.
-  - Play: send `api.speech(id, p)` once per answer (`p=1` for a click, `p=2` for auto-start) without waiting for it. Schedule all held audio from sample 0 as `AudioBuffer`s (`createBuffer(1, n, rate)`, filled from the held `Float32` data). The first starts at `ctx.currentTime + 0.05`, and each later one at the previous one's end (`start + n / rate`). That is exact sample time, so playback is gapless.
+  - Play: send `api.speech(id, p)` once per answer (`p=1` for a click, `p=2` for auto-start) without waiting for it. Schedule all held audio from sample 0 as `AudioBuffer`s (`createBuffer(1, n, rate)`, filled from the held `Int16` data, converted ÷ 32768). The first starts at `ctx.currentTime + 0.05`, and each later one at the previous one's end (`start + n / rate`). That is exact sample time, so playback is gapless.
   - When new samples arrive while playing, they are scheduled at the current end time.
   - **Underrun.** If the last scheduled source ends while `done` is false, or new audio arrives after its end time has passed, the player waits and shows `aq-dots`. It resumes at `ctx.currentTime + 0.05` once at least 1000 ms of unscheduled audio are held, or `done` is true.
   - Playback ends after the last sample once `done` is true; the button returns to `Listen`.
@@ -433,6 +433,18 @@ Every row ends in the same place for the learner: the text answer, as today, wit
   - The rewrite sees only the checked written answer, never the learner's question, rules or canaries.
   - The style instruct is fixed server-side and is not a request field.
   - The canary check runs again on the spoken text.
+- **Accepted risk: steered-answer abuse (prompt injection amplified into the cloned voice).**
+  - Every check (C1-C6, and the optional judge) compares the spoken text with the written answer, and a learner can influence the written answer through the question. Lowercase content that is not in the written answer passes all checks (probed), and content steered into the written answer is spoken by design.
+  - Impact: up to about 70 words can be spoken in the instructor's cloned voice, and the streamed PCM is easy to record in the browser.
+  - Status: **ACCEPTED for the first release by the user on 2026-12-18**, to be measured in live testing (ship unbounded, observe, revisit). There is no novelty limit and no slides-only restriction in the first release.
+  - Candidate mitigations: (a) a novelty limit on lowercase content words missing from the reference text, tuned on the V3 set; (b) voice only for `slides`-basis answers.
+  - Trigger to revisit: any live-test or adversarial-probe success (plan B5 step 7, B6).
+  - Mitigating factors:
+    - invite-only release;
+    - `ASK_VOICE=owner` mode, recommended for the first live tests so only owner-role invites (the owner and security admins) can hear voice;
+    - the "AI-generated voice" label is always shown;
+    - the spoken text is logged in the `spoken` column, so the owner can audit every utterance in `log.html`;
+    - the kill switch `ASK_VOICE=0`.
 - **Jira is public.** Jira comments name no IPs, ports, paths to secrets, or file contents.
 
 ## 9. Test plan and KPIs
@@ -507,7 +519,7 @@ The voice harness `ask-instructor/eval/voice_eval.py` runs in the new image on t
 The user runs every step. Ship scripts check `[ -t 0 ]` and require a typed `yes`. Placeholders: `<test-node>`, `<ask-host>`, `<data>`, `<sha>`.
 
 - **V0, local.** Prerequisite: PR #30 (`ask-eval-model-url`) is merged to `main`, and the voice branch starts from that `main`. Phase 1 is already in production on Qwen4 (image `1458efe`, served as `gemma4` at `127.0.0.1:8000` on the ask host), so the rewrite call runs against that model; re-measure its latency under load before V1. T1-T6 green.
-- **V0.5, listening gate (before any widget or queue work).** On the test node, render 3-4 of the approved r3 answers using the final design's settings (code-inserted opener and "Umm", sentence-group chunks, 60-word cap) and have the user listen for audible joins and for the sound the user approved in the r3 renders. If chunks join audibly, fall back to two chunks per answer, then to one whole-clip render, and update this document before continuing. **Result (2026-12-18):** sentence-group and two-chunk renders joined audibly; only `one` passed ("one is the clear winner across the clips"). This document was updated accordingly (revision 2: G1, G2, 4, 6, 6.1-6.5, 6.7, 6.8, 7, 8, 9.1-9.3, 10 V4, 13). The user then chose design B (progressive slices) with opt-in auto-start (section 6, Revision 2). On the test node, the user runs `/mnt/qwen/tts/bin/pip freeze > requirements.lock.txt` (venv path as on the node). The user also records the Python version, `nvidia-smi` driver and CUDA versions, and the model snapshot hash. These are committed as `ask-voice/requirements.lock.txt` and `ask-voice/HOST.md`. Neither contains secrets.
+- **V0.5, listening gate (before any widget or queue work).** On the test node, render 3-4 of the approved r3 answers using the final design's settings (code-inserted opener and "Umm", sentence-group chunks, 60-word cap) and have the user listen for audible joins and for the sound the user approved in the r3 renders. If chunks join audibly, fall back to two chunks per answer, then to one whole-clip render, and update this document before continuing. **Result (2026-12-18):** sentence-group and two-chunk renders joined audibly; only `one` passed ("one is the clear winner across the clips"). This document was updated accordingly (revision 2: G1, G2, 4, 6, 6.1-6.5, 6.7, 6.8, 7, 8, 9.1-9.3, 10 V4, 13). The user then chose design B (progressive slices) with opt-in auto-start (section 6, Revision 2). On the test node, the user runs `/mnt/qwen/tts/venv-tts/bin/pip freeze > requirements.lock.txt` (the spike venv on the node). **Still pending (plan B1 step 8):** the committed lock and `HOST.md` are placeholders, and `install.sh` refuses the placeholder lock, so V1 cannot start until they are committed. The user also records the Python version, `nvidia-smi` driver and CUDA versions, and the model snapshot hash. These are committed as `ask-voice/requirements.lock.txt` and `ask-voice/HOST.md`. Neither contains secrets.
 - **V1, test node** (`ask-voice/deploy/install.sh`, idempotent, never overwrites existing key, certificate or voice files):
   - Creates `/mnt/qwen/tts/{releases,voices/reuben,secrets,tls}`.
   - Creates or keeps the venv `/mnt/qwen/tts/venv-svc` from the lock file. **My call:** a new venv, so the spike venv stays untouched as a known-good reference.
@@ -523,12 +535,11 @@ The user runs every step. Ship scripts check `[ -t 0 ]` and require a typed `yes
   - Check: on the node, `curl --cacert` to `/healthz` returns `ok`, and one `/v1/render` smoke test writes to `/tmp`; the user listens, then deletes it. V8 is checked.
 - **V2, network (USER APPROVAL REQUIRED).** The user confirms a private route exists and adds inbound TCP 8450 from `<ask-host-private-ip>/32` to the test node's security group. Check from the ask host: `curl --cacert <cert> https://<private-ip>:8450/healthz` returns `ok`.
 - **V3, ask host staging.** The user places `<data>/voice.key` and `<data>/voice/cert.pem`. Build `ask-service:<sha>`. Run V1-V7 and H-V1/H-V2. **If any gate fails, stop.**
-- **V4, production, by invite (the user's decision: same release path as the Ask feature; an optional `ASK_VOICE=owner` private check may come first).**
-  - Restart the container with the Phase 1 flags plus `ASK_VOICE=1`, `ASK_VOICE_URL=https://<private-ip>:8450` and `ASK_WIDGET_VERSION=3`.
-  - Publish `widget.js` and `log.html` through the course-site procedure.
-  - Deploy the one-line relay change and restart `llm-architect.service`.
-  - The order of these doesn't matter (6.7, 7).
-  - The owner asks 5 questions on Part 4 with their own invite and checks Listen, Stop, the label and the log columns. They also listen, in Chrome and Safari (desktop and iOS), for clicks or gaps at slice boundaries, and check the auto-start setting: off by default; when on, playback starts without a click, also for a spoken question, and the log shows `· auto`. On an iPhone they also check: the silent switch on (voice still audible), Listen right after using the mic, and AirPods.
+- **V4, production, by invite (the user's decision: same release path as the Ask feature), with `ASK_VOICE=owner` first for the abuse probe (8, accepted risk "Steered-answer abuse"); widening to all invites is a separate user decision.**
+  - Publish `widget.js` and `log.html` through the course-site procedure **first**, so `widget.js?v=3` is never fetched (and possibly cached) while the old file is still served. Widget v3 against a server without voice behaves like the old widget (6.7, compatibility).
+  - Deploy the one-line relay change and restart `llm-architect.service`, before or after the restart below: without the route, `/speech` fails and the widget treats the answer as `off` (7).
+  - Then restart the container with the Phase 1 flags plus `ASK_VOICE=owner`, `ASK_VOICE_URL=https://<private-ip>:8450` and `ASK_WIDGET_VERSION=3`; after the owner checks, the abuse probe and the user's widening decision, restart with `ASK_VOICE=1`.
+  - The owner asks 5 questions on Part 4 with their own invite and checks Listen, Stop, the label and the log columns. They also listen, in Chrome and Safari (desktop and iOS), for clicks or gaps at slice boundaries, and check the auto-start setting: off by default; when on, playback starts without a click, also for a spoken question, and the log shows `· auto`. On an iPhone they also check: the silent switch on (voice still audible), Listen right after using the mic, the mic still working after a Listen, a spoken question with auto-start on, and AirPods. (The widget sets `navigator.audioSession.type = 'playback'` and never resets it; WebKit's notes say `playback` does not govern the session during mic capture.) A short multi-browser check (3-5 browsers polling long answers through the real relay) covers the relay gap named in 13.
 - **V5, confirmation.** Watch the log's voice columns for the first learners; `ASK_VOICE=0` and a restart is the rollback.
 
 **Rollback.**
@@ -559,7 +570,7 @@ Test code and fixtures; helper names below the interfaces above; README prose; t
 
 ## 12. Questions only the user can answer
 
-**Answered by the user on 2026-12-17:** (1) approved: one inbound rule, TCP 8450 from the ask host /32 only; it is applied at step V2, and the security group is not modified until the user says go at that step; (2) accepted: only the user and the security admins have access to the test node, and the user accepts that risk level; (3) yes, spoken text is stored, never audio; (4) yes, declined (`none`) answers stay silent; (5) release is by invite link, exactly like the Ask feature: every learner with an Ask invite gets voice once staging gates pass, with no separate owner-only stage (the `owner` mode stays available as an optional private check); (6) the 60-word cap is fine for now.
+**Answered by the user on 2026-12-17:** (1) approved: one inbound rule, TCP 8450 from the ask host /32 only; it is applied at step V2, and the security group is not modified until the user says go at that step; (2) accepted: only the user and the security admins have access to the test node, and the user accepts that risk level; (3) yes, spoken text is stored, never audio; (4) yes, declined (`none`) answers stay silent; (5) release is by invite link, exactly like the Ask feature: every learner with an Ask invite gets voice once staging gates pass, with no separate owner-only stage (the `owner` mode stays available as an optional private check) (2026-12-18: after the accepted risk in 8, "Steered-answer abuse", `owner` mode comes first for the abuse probe, and widening to all invites is a separate user decision); (6) the 60-word cap is fine for now.
 
 *Updated after the builder check: the route exists in-VPC (see section 5), so question 1 now asks only for the firewall rule; question 6 is new.*
 
@@ -589,9 +600,10 @@ Test code and fixtures; helper names below the interfaces above; README prose; t
 - Storage: spoken text logged (NULL after a canary hit); no audio stored anywhere; PCM in ask-service memory for at most 10 minutes; in the browser, `Int16` audio for the 5 most recent answers.
 - Accepted, bounded (design review M8): the 45 s job deadline is enforced per received frame, so a trickling upstream can hold the render thread about 15 s past it (one read timeout).
 - Accepted, bounded (design review M4): relay traffic of two requests per 500 ms tick (status plus slice) per learner while an answer streams, at most 60 s per answer and usually about 8 s. Merging status into the slice response would halve it, but needs a binary header the relay cannot inspect and changes every layer; not adopted.
+- Accepted gap (whole-branch review, 2026-12-18): V5 and V7 drive the ask app in-process through the Flask test client, so browser polling through the real relay (`llm-architect.service`, gunicorn with 8 threads) is never measured under class load. Each learner with a streaming answer adds two relay requests per 500 ms tick, and the same relay threads carry `/answer`, so saturation would slow text answers too, not only audio. Covered only by the owner's short multi-browser check at V4 (3-5 browsers polling long answers through the real relay; plan B5 step 6) and by watching the relay log in the first class at V5 (plan B6).
 - Audio format: mono 16-bit little-endian PCM at the model's native rate, no encoding step. Ask uses raw framed PCM (`/v1/stream`) and raw slices; a WAV file exists only from `/v1/render` (Phase 3, tools).
 - Logging: 7 new columns; thumbs cover the answer as a whole; `voice_played` comes from the single `p=1`/`p=2` status request of the first play.
 - Voice reference: outside git, mode 700/600, `SHA256SUMS`, original kept by the user, spike copy deleted.
 - Deploy: a new venv from a frozen lock, releases plus a `current` symlink, a system unit with `CUDA_VISIBLE_DEVICES=2` and a single-GPU startup guard, `HF_HUB_OFFLINE=1` with a pinned revision.
-- Rollout: by invite link like the Ask feature (user's decision), with `owner` mode optional; a new `voice.key` at migration, and voice files shredded from the test node afterwards.
+- Rollout: by invite link like the Ask feature (user's decision), with `owner` mode first for the abuse probe and widening a separate user decision (8, accepted risk); a new `voice.key` at migration, and voice files shredded from the test node afterwards.
 - Added after the builder check: chunk 1 is prefetched when ready and `voice_played` is set only by a `p=1` fetch from the Listen click (revision 2: audio is prefetched as slices, and `voice_played` is set by the first play's `p=1`/`p=2` status request); production reference file is `ref_15s.wav` (the file the approved r3 renders used); V0.5 listening gate added before widget work.

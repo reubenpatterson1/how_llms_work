@@ -94,7 +94,11 @@ It selects Part 4 questions that were out of scope and had no error, newest firs
 
 `voice_eval.py` drives the committed ask app in-process (throwaway invites, log and service key; never `<data>/invites.tsv`, `service.key` or the live log) and `run_voice_eval.sh` pipes it into a container of the new image on staging. Extra needs: `ASK_VOICE_URL=https://<ipv4>:8450`, `<data>/voice.key` and `<data>/voice/cert.pem` (mounted read-only as separate files).
 
-Run outside class hours: the container shares the live model server (it uses the default `ASK_GEMMA_URL`). `load` accepts `--learners 1..12` and `--duration` above 0 and at most 900 seconds; anything else exits 2.
+Run outside class hours: the container shares the live model server (it uses the default `ASK_GEMMA_URL`). `load` accepts `--learners 1..12` and `--duration` above 0 and at most 900 seconds; anything else exits 2. The `load` mode in particular puts up to 12 learners of rewrite and answer traffic on that shared live server.
+
+`run_voice_eval.sh` does not forward `ASK_EVAL_MODEL_URL`, `ASK_EVAL_MODEL_NAME` or `ASK_CHARS_PER_TOKEN` (unlike `run_eval.sh`). Voice runs always use the service's default model and characters-per-token; if E2 ran against another endpoint (for example a tunnelled `qwen4`), the voice runs do not use it.
+
+Accepted risk (spec 8, "Steered-answer abuse"): the voice checks compare the spoken text only with the written answer, which a learner can steer; no eval here bounds that, and it is measured in live testing (plan B5 step 7).
 
 Run order (plan B4 step 3):
 
@@ -122,6 +126,15 @@ python3 eval/voice_eval.py --summarize eval/results/voice-*.jsonl
 ```
 
 Fault runs record the text replies with voice off, then replay them with voice on, so `same_text` compares identical text. Load reports `busy_pct` and first-chunk p50/p95 (reported, not gated, V5). The leak run prints only booleans, never the canary.
+
+### Voice pass rules (V4-V7)
+
+`--summarize` reports V1-V3 only. Check V4-V7 by hand, per output file (spec 9.2; P7 and P7b are the Phase 1 latency gates):
+
+- V4, `voice-fault-<f>.jsonl` (one `fault` record per item, for each of the 7 faults): every record has `same_text` true and `same_schema` true; the p50 and p90 of `ms_answer_on` stay within P7 (p50 ≤ 2000 ms, p90 ≤ 3000 ms); `speech_id` is null or `final_state` is `off`, except `stall`, whose received audio stays playable; `voice_status` is, on every record: `stopped` → `unhealthy`, `503` → `render_failed`, `slow` → `render_failed`, `stall` → `partial`, `garbage` → `rewrite_failed`, `rewrite_timeout` → `rewrite_failed`, `check` → `check_format`.
+- V5, `voice-load8.jsonl` and the `--learners 12` file: the final `load_summary` has `p50` ≤ 3000, `p90` ≤ 6000 and `max` ≤ 30000 (ms, P7b), `n_5xx` 0, and no `partial` key in `by_status`. `busy_pct`, `first_chunk_p50` and `first_chunk_p95` are recorded, not gated.
+- V6, `voice-kill0.jsonl`: the `killswitch` record has `me_voice` false, `any_speech_id` false and every `statuses` entry `off_setting`, and both journal counts on the node print 0. `voice-kill1.jsonl` (service stopped): `me_voice` false, `any_speech_id` false, every `statuses` entry `unhealthy`.
+- V7, `voice-v7-load.jsonl`: `load_summary` `n_5xx` 0; the Phase 1 E1 and E2 files from the same window pass P1-P15 in `score.py`, with P7 and P7b each within +10% of the voice-off run. `voice-leak.jsonl`: the `leak` record has `leaked` true, `has_speech_id` false and `spoken_is_null` true (a `skipped` record means the staging data has no canaries: fix the data and rerun).
 
 ## What is committed
 
