@@ -33,7 +33,8 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 // Routes the API and the greeting files; every request to the relay is recorded.
 async function mockApi(page, o = {}) {
-  const rec = { me: [], transcribe: [], answer: [], feedback: [], api: [] }
+  const rec = { me: [], transcribe: [], answer: [], feedback: [], api: [], speech: [], status: [] }
+  let last = null
   page.on('request', (r) => {
     if (r.url().includes('/api/ask')) rec.api.push(r.url())
   })
@@ -55,6 +56,21 @@ async function mockApi(page, o = {}) {
   await page.route('**/api/ask/feedback', async (route) => {
     rec.feedback.push(route.request())
     await route.fulfill({ status: 204 })
+  })
+  await page.route('**/api/ask/speech**', async (route) => {
+    const url = route.request().url()
+    rec.speech.push(url)
+    const m = url.match(/[?&]from=(\d+)/)
+    if (m) {
+      const K = Number(m[1])
+      if (!o.pcm || !last || K > last.samples) return route.fulfill(json({ error: 'gone' }, 404))
+      return route.fulfill({ status: 200, contentType: 'application/octet-stream', body: o.pcm.subarray(2 * K, 2 * last.samples) })
+    }
+    rec.status.push(url)
+    const k = rec.status.length
+    if (o.speech === undefined) return route.fulfill(json({ error: 'gone' }, 404))
+    last = typeof o.speech === 'function' ? o.speech(k, rec) : o.speech[Math.min(k, o.speech.length) - 1]
+    await route.fulfill(json(last))
   })
   await page.route('**/ask-instructor/greeting.mp4', (route) =>
     o.noGreeting ? route.fulfill({ status: 404, body: '' }) : route.fulfill({ status: 200, contentType: 'video/webm', body: WEBM }))
@@ -690,12 +706,12 @@ test('log page: owner sees rows in the order received', async ({ page }) => {
   expect(first[9]).toBe('s13, s2')
   expect(first[13]).toBe('up')
   expect(first[15]).toBe('1.2')
-  expect(first.slice(16)).toEqual(['learner-ana', 'yes', 'yes'])
+  expect(first.slice(16)).toEqual(['learner-ana', 'yes', 'yes', '', '', ''])
   const second = await rows.nth(1).locator('td').allTextContents()
   expect(second[1]).toBe('Ben')
   expect(second[3]).toBe('—')
   expect(second[14]).toBe('failed')
-  expect(second.slice(16)).toEqual(['', '', ''])
+  expect(second.slice(16)).toEqual(['', '', '', '', '', ''])
   expect(seen).toEqual(['CODE'])
 })
 
@@ -712,7 +728,7 @@ test('log page: route columns, and rows from an older server show blanks', async
   expect(first.slice(10, 13)).toEqual(['part4, part3', 'ok · no_pick · shrinks 1', '0.3'])
   expect(second[8]).toBe('')
   expect(second.slice(10, 13)).toEqual(['', '', ''])
-  expect(await page.locator('thead th').count()).toBe(19)
+  expect(await page.locator('thead th').count()).toBe(22)
   for (const t of [...first, ...second]) { expect(t).not.toContain('NaN'); expect(t).not.toContain('undefined') }
 })
 
@@ -762,4 +778,203 @@ test('log page: filters are sent as name and module', async ({ page }) => {
   await page.locator('#f-apply').click()
   await expect.poll(() => urls.length).toBe(2)
   expect(urls[1].endsWith('?name=Ana&module=part4')).toBe(true)
+})
+
+// ---- voice ----
+
+const pcmBytes = (ms, rate = 24000) => Buffer.alloc(2 * Math.round((ms * rate) / 1000))
+
+const audioSpy = () => {
+  window.__starts = []
+  window.__stops = 0
+  const start = AudioBufferSourceNode.prototype.start
+  const stop = AudioBufferSourceNode.prototype.stop
+  AudioBufferSourceNode.prototype.start = function (when, ...rest) {
+    window.__starts.push({ t: performance.now(), when })
+    return start.call(this, when, ...rest)
+  }
+  AudioBufferSourceNode.prototype.stop = function (...a) {
+    window.__stops += 1
+    return stop.apply(this, a)
+  }
+}
+
+const suspendedAudio = () => {
+  const Base = window.AudioContext
+  window.AudioContext = class extends Base {
+    resume() { return Promise.resolve() }
+    get state() { return 'suspended' }
+  }
+}
+
+const gestureAudio = () => {
+  // window.event is undefined for listeners inside a shadow tree, so the activation event is tracked by capture listeners on window.
+  let gesture = null
+  for (const type of ['pointerdown', 'pointerup', 'keydown', 'keyup', 'click']) {
+    window.addEventListener(type, () => {
+      gesture = type
+      setTimeout(() => { gesture = null }, 0)
+    }, true)
+  }
+  const Base = window.AudioContext
+  window.AudioContext = class extends Base {
+    resume() {
+      if (gesture) {
+        this.__ok = true
+        return super.resume()
+      }
+      return Promise.resolve()
+    }
+    get state() { return this.__ok ? super.state : 'suspended' }
+  }
+}
+
+const VME = { ...ME, voice: true }
+const VANS = { ...ANSWER, speech_id: 'f'.repeat(32) }
+const S = (state, ms, done) => ({ state, samples: ms * 24, rate: 24000, audio_ms: ms, done })
+const READY3 = S('ready', 3000, true)
+
+test('voice: no button, toggle or voice field when me.voice is absent; no speech calls without speech_id', async ({ page }) => {
+  const rec = await start(page); await openPanel(page); await expect(ask(page, 'autoplay')).toHaveCount(0)
+  await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  expect(JSON.parse(rec.answer[0].postData()).voice).toBeUndefined()
+  await expect(ask(page, 'listen')).toHaveCount(0); expect(rec.api.filter((u) => u.includes('/speech'))).toEqual([])
+})
+
+test('voice: voice:true sent only when me.voice; toggle shown and off by default; off shows nothing', async ({ page }) => {
+  const rec = await start(page, { me: VME, answer: VANS, speech: [{ state: 'off', samples: 0, rate: null, audio_ms: 0, done: true }] })
+  await openPanel(page); await expect(ask(page, 'intro')).toContainText("Answers can be played in an AI-generated version of the instructor's voice.")
+  await expect(ask(page, 'autoplay')).not.toBeChecked()
+  await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  expect(JSON.parse(rec.answer[0].postData()).voice).toBe(true); await page.waitForTimeout(700)
+  await expect(ask(page, 'listen')).toHaveCount(0); await expect(ask(page, 'voice-label')).toHaveCount(0)
+})
+
+test('voice: a 20 s pending timeout shows nothing, even if speech is ready later', async ({ page }) => {
+  await page.clock.install()
+  const rec = await start(page, { me: VME, answer: VANS, speech: (k) => (k <= 45 ? S('pending', 0, false) : READY3), pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await page.clock.runFor(21000); const polls = rec.status.length
+  await page.clock.runFor(5000)
+  expect(rec.status.length).toBe(polls); expect(polls).toBeLessThanOrEqual(42)
+  await expect(ask(page, 'listen')).toHaveCount(0)
+})
+
+test('voice: Listen appears only after the reveal ends, with label and order', async ({ page }) => {
+  const long = { ...VANS, answer: Array.from({ length: 30 }, (_, i) => 'w' + i).join(' ') }
+  await start(page, { me: VME, answer: long, speech: [READY3], pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?')
+  await page.waitForTimeout(900); await expect(ask(page, 'listen')).toHaveCount(0)
+  await waitAnswered(page); await expect(ask(page, 'listen')).toHaveText('Listen')
+  await expect(ask(page, 'listen')).toHaveAttribute('aria-label', 'Listen to this answer in an AI-generated voice')
+  const row = await host(page).locator('.aq-thumbs').last().evaluate((el) => [...el.children].map((c) => c.getAttribute('data-ask')))
+  expect(row).toEqual(['listen', 'voice-label', 'up', 'down'])
+  await expect(ask(page, 'voice-label')).toHaveText('AI-generated voice')
+})
+
+test('voice: no audio before the click (auto-start off); sound within 300 ms of the click; one p=1', async ({ page }) => {
+  await page.addInitScript(audioSpy)
+  const rec = await start(page, { me: VME, answer: VANS, speech: [READY3], pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page); await expect(ask(page, 'listen')).toBeVisible()
+  await expect.poll(() => rec.speech.filter((u) => u.includes('&from=0')).length).toBe(1)
+  await page.waitForTimeout(600); expect(await page.evaluate(() => window.__starts.length)).toBe(0)
+  const t0 = await page.evaluate(() => performance.now()); await ask(page, 'listen').click()
+  await expect.poll(() => page.evaluate(() => window.__starts.length)).toBe(1)
+  expect((await page.evaluate(() => window.__starts[0].t)) - t0).toBeLessThanOrEqual(300)
+  await expect(ask(page, 'listen')).toHaveText('Stop')
+  await expect.poll(() => rec.speech.filter((u) => u.includes('&p=')).length).toBe(1)
+  expect(rec.speech.filter((u) => u.includes('&p='))[0].endsWith('&p=1')).toBe(true)
+})
+
+test('voice: audio arriving after the click is scheduled exactly at the end of the earlier audio', async ({ page }) => {
+  await page.addInitScript(audioSpy)
+  const rec = await start(page, { me: VME, answer: VANS, speech: (k, r) => (r.release ? S('ready', 4000, true) : S('ready', 2000, false)), pcm: pcmBytes(4000) })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page); await ask(page, 'listen').click()
+  await expect.poll(() => page.evaluate(() => window.__starts.length)).toBe(1)
+  rec.release = true
+  await expect.poll(() => page.evaluate(() => window.__starts.length)).toBe(2)
+  const w = await page.evaluate(() => window.__starts.map((s) => s.when)); expect(w[1] - w[0]).toBeCloseTo(2.0, 3)
+})
+
+for (const how of ['stop', 'mic', 'close']) {
+  test(`voice: ${how} stops playback`, async ({ page }) => {
+    await page.addInitScript(audioSpy)
+    await start(page, { me: VME, answer: VANS, speech: [S('ready', 5000, true)], pcm: pcmBytes(5000) })
+    await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page); await ask(page, 'listen').click()
+    await expect.poll(() => page.evaluate(() => window.__starts.length)).toBe(1)
+    if (how === 'stop') await ask(page, 'listen').click()
+    if (how === 'mic') { await pressMic(page); await page.mouse.up() }
+    if (how === 'close') await ask(page, 'close').click()
+    await expect.poll(() => page.evaluate(() => window.__stops)).toBeGreaterThanOrEqual(1)
+    if (how !== 'close') await expect(ask(page, 'listen')).toHaveText('Listen')
+  })
+}
+
+test('auto-start: the toggle persists across reloads', async ({ page }) => {
+  await start(page, { me: VME }); await openPanel(page)
+  await ask(page, 'autoplay').check(); expect(await page.evaluate(() => localStorage.getItem('askVoiceAutoplay'))).toBe('1')
+  await page.reload(); await openPanel(page); await expect(ask(page, 'autoplay')).toBeChecked()
+})
+
+test('auto-start on: plays without a click within one poll of ready, sends p=2, shows Stop and label', async ({ page }) => {
+  await page.addInitScript(audioSpy); await page.addInitScript(gestureAudio); await page.addInitScript(() => localStorage.setItem('askVoiceAutoplay', '1'))
+  const rec = await start(page, { me: VME, answer: VANS, speech: (k) => (k <= 2 ? S('pending', 0, false) : READY3), pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?')
+  await expect.poll(() => page.evaluate(() => window.__starts.length)).toBe(1)
+  expect(rec.status.filter((u) => !u.includes('&p=')).length).toBeLessThanOrEqual(4)   // ready came on poll 3
+  await expect(ask(page, 'listen')).toHaveText('Stop'); await expect(ask(page, 'voice-label')).toHaveText('AI-generated voice')
+  await expect.poll(() => rec.speech.filter((u) => u.includes('&p=')).length).toBe(1)
+  expect(rec.speech.filter((u) => u.includes('&p='))[0].endsWith('&p=2')).toBe(true)
+  await ask(page, 'listen').click(); await expect.poll(() => page.evaluate(() => window.__stops)).toBeGreaterThanOrEqual(1)
+})
+
+test('auto-start on: a spoken question auto-starts (priming runs in the mic handlers)', async ({ page }) => {
+  await page.addInitScript(audioSpy); await page.addInitScript(gestureAudio); await page.addInitScript(() => localStorage.setItem('askVoiceAutoplay', '1'))
+  const rec = await start(page, { me: VME, answer: VANS, speech: [READY3], pcm: pcmBytes(3000) })
+  await openPanel(page); await holdMic(page, 700)
+  await expect.poll(() => rec.transcribe.length).toBe(1)
+  await expect.poll(() => page.evaluate(() => window.__starts.length)).toBe(1)
+  await expect.poll(() => rec.speech.filter((u) => u.includes('&p=')).length).toBe(1)
+  expect(rec.speech.filter((u) => u.includes('&p='))[0].endsWith('&p=2')).toBe(true)
+})
+
+test('auto-start on: an answer that becomes ready while the mic is recording is not auto-started; Listen is offered', async ({ page }) => {
+  await page.addInitScript(audioSpy); await page.addInitScript(gestureAudio); await page.addInitScript(() => localStorage.setItem('askVoiceAutoplay', '1'))
+  const rec = await start(page, { me: VME, answer: VANS, speech: (k, r) => (r.release ? READY3 : S('pending', 0, false)), pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await pressMic(page); await expect(ask(page, 'status')).toContainText('Listening')
+  rec.release = true
+  await expect(ask(page, 'listen')).toHaveText('Listen'); await page.waitForTimeout(700)
+  expect(await page.evaluate(() => window.__starts.length)).toBe(0); expect(rec.speech.filter((u) => u.includes('&p=')).length).toBe(0)
+  await page.mouse.up()
+})
+
+test('voice: only the 5 most recent answers keep their Listen button and audio', async ({ page }) => {
+  await start(page, { me: VME, answer: VANS, speech: [READY3], pcm: pcmBytes(3000) })
+  await openPanel(page)
+  for (let i = 1; i <= 6; i++) {
+    await typeQuestion(page, 'Why ' + i + '?'); await waitAnswered(page, i); await expect(ask(page, 'listen')).toHaveCount(Math.min(i, 5))
+  }
+  const first = host(page).locator('.aq-thumbs').first()
+  await expect(first.locator('[data-ask="listen"]')).toHaveCount(0); await expect(first.locator('[data-ask="voice-label"]')).toHaveCount(0)
+})
+
+test('auto-start on but the audio context stays suspended: Listen button, no autoplay, no p=2', async ({ page }) => {
+  await page.addInitScript(audioSpy); await page.addInitScript(suspendedAudio); await page.addInitScript(() => localStorage.setItem('askVoiceAutoplay', '1'))
+  const rec = await start(page, { me: VME, answer: VANS, speech: [READY3], pcm: pcmBytes(3000) })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await expect(ask(page, 'listen')).toHaveText('Listen'); await page.waitForTimeout(700)
+  expect(await page.evaluate(() => window.__starts.length)).toBe(0); expect(rec.speech.filter((u) => u.includes('&p=')).length).toBe(0)
+})
+
+test('log page: voice columns, played and auto markers, blanks for older rows', async ({ page }) => {
+  await logInvite(page)
+  const rows = [{ ...LOG_ROWS[0], spoken: 'Spoken words.', voice_status: 'ok', voice_played: 1, ms_first_chunk: 2140 },
+                { ...LOG_ROWS[1], voice_status: 'check_names' }, { ...LOG_ROWS[0], voice_status: 'partial', voice_played: 2, ms_first_chunk: 1960 }]
+  await page.route('**/api/ask/log**', (route) => route.fulfill(json({ rows })))
+  await page.goto(LOG_URL)
+  const cells = async (i) => (await page.locator('#rows tr').nth(i).locator('td').allTextContents()).slice(19)
+  expect(await cells(0)).toEqual(['Spoken words.', 'ok · played', '2.1']); expect(await cells(1)).toEqual(['', 'check_names', ''])
+  expect(await cells(2)).toEqual(['', 'partial · auto', '2.0'])
+  expect(await page.locator('thead th').count()).toBe(22)
 })

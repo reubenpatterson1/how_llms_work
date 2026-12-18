@@ -608,6 +608,9 @@ button.aq-chip{font-family:inherit;cursor:pointer}
 .aq-thumbs{display:flex;gap:calc(.4 * var(--u));margin-top:calc(.55 * var(--u))}
 .aq-thumb{background:none;border:1px solid #2f4677;border-radius:calc(2 * var(--u));color:#9cc0ff;cursor:pointer;font-size:calc(.9 * var(--u));padding:calc(.15 * var(--u)) calc(.6 * var(--u))}
 .aq-thumb[aria-pressed="true"]{background:#2f6fe4;color:#fff}
+.aq-vlabel{align-self:center;font-size:calc(.7 * var(--u));color:#8fa0bd}
+.aq-listen .aq-dots{margin-left:calc(.3 * var(--u))}
+.aq-auto{display:flex;align-items:center;gap:calc(.3 * var(--u));font-size:calc(.7 * var(--u));color:#8fa0bd}
 `
 
 const PANEL_HTML = `
@@ -679,6 +682,26 @@ export function mount(doc, win, boot) {
   if (!doc.getElementById('root')) return
   let me = boot.me
   const api = createApi({ fetch: win.fetch.bind(win), invite: boot.invite, module: boot.module })
+  let storage = null
+  try { storage = win.localStorage } catch (e) {}
+  const auto = autoplaySetting(storage)
+  const player = createPlayer({
+    api,
+    makeContext: () => {
+      try {
+        return new win.AudioContext({ sampleRate: LIMITS.voiceRate })
+      } catch (e) {
+        return new win.AudioContext()
+      }
+    },
+    setTimer: win.setTimeout.bind(win),
+    clearTimer: win.clearTimeout.bind(win),
+    nav: win.navigator,
+  })
+  const fetchers = new Set()
+  let latest = null
+  const voiced = []
+  let transcribing = false
   const chat = createChat()
 
   const host = doc.createElement('div')
@@ -723,6 +746,14 @@ export function mount(doc, win, boot) {
   let recStartedAt = 0
   let session = null
 
+  function primeIfAuto() {
+    if (me.voice === true && auto.get()) player.prime()
+  }
+
+  function micBusy() {
+    return hold.state === 'recording' || transcribing
+  }
+
   // ---- layout, open, close ----
 
   function layout() {
@@ -744,6 +775,17 @@ export function mount(doc, win, boot) {
   function setIntro() {
     const el = $('intro')
     if (el) el.textContent = ready ? introText(me) : TEXT.notReady
+    if (el && ready && me.voice === true && !$('autoplay')) {
+      const label = doc.createElement('label')
+      label.className = 'aq-auto'
+      const box = doc.createElement('input')
+      box.type = 'checkbox'
+      box.setAttribute('data-ask', 'autoplay')
+      box.checked = auto.get()
+      box.addEventListener('change', () => auto.set(box.checked))
+      label.append(box, ' ' + TEXT.autoplay)
+      el.after(label)
+    }
   }
   setIntro()
 
@@ -940,7 +982,10 @@ export function mount(doc, win, boot) {
     try {
       await s.pending
     } catch {
-      if (send) setBusy(false)
+      if (send) {
+        transcribing = false
+        setBusy(false)
+      }
       return
     }
     const rec = s.recorder
@@ -960,6 +1005,7 @@ export function mount(doc, win, boot) {
     stop: () => {
       const s = session
       session = null
+      transcribing = true
       setBusy(true)
       recFinish(s, true)
     },
@@ -1007,6 +1053,8 @@ export function mount(doc, win, boot) {
 
   mic.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return
+    player.stop()
+    primeIfAuto()
     e.preventDefault()
     try {
       mic.setPointerCapture(e.pointerId)
@@ -1016,7 +1064,10 @@ export function mount(doc, win, boot) {
     mic.focus()
     hold.press()
   })
-  mic.addEventListener('pointerup', () => hold.release())
+  mic.addEventListener('pointerup', () => {
+    primeIfAuto()
+    hold.release()
+  })
   mic.addEventListener('pointercancel', () => hold.cancel())
   mic.addEventListener('lostpointercapture', () => hold.release())
   mic.addEventListener('blur', () => hold.cancel())
@@ -1028,12 +1079,15 @@ export function mount(doc, win, boot) {
   mic.addEventListener('keydown', (e) => {
     if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
       e.preventDefault()
+      player.stop()
+      primeIfAuto()
       hold.press()
     }
   })
   mic.addEventListener('keyup', (e) => {
     if (e.key === ' ' || e.key === 'Enter') {
       e.preventDefault()
+      primeIfAuto()
       hold.release()
     }
   })
@@ -1052,6 +1106,7 @@ export function mount(doc, win, boot) {
     const bubble = addMsg('learner')
     bubble.appendChild(dotsEl())
     let r = await api.transcribe(blob)
+    transcribing = false
     if (r.ok && !(typeof r.data?.text === 'string' && r.data.text)) r = { ok: false, error: 'failed' }
     if (!r.ok) {
       bubble.remove()
@@ -1072,6 +1127,8 @@ export function mount(doc, win, boot) {
   }
 
   async function ask(question, source, tid) {
+    player.stop()
+    primeIfAuto()
     foldGreeting()
     setBusy(true)
     const ai = addMsg('assistant')
@@ -1084,6 +1141,7 @@ export function mount(doc, win, boot) {
       learner: readLearner(),
       history: chat.history(),
       tid,
+      ...(me.voice === true ? { voice: true } : {}),
     })
     if (r.ok && typeof r.data?.answer !== 'string') r = { ok: false, error: 'failed' }
     if (!r.ok) {
@@ -1096,24 +1154,134 @@ export function mount(doc, win, boot) {
     const words = answer.split(' ')
     let n = 0
     ai.textContent = ''
+    const textNode = doc.createTextNode('')
+    ai.appendChild(textNode)
+
+    const sid = typeof r.data.speech_id === 'string' && r.data.speech_id ? r.data.speech_id : null
+    let entry = null
+    let revealDone = false
+    let readyFired = false
+
+    function maybeListen() {
+      if (entry && !entry.dropped && revealDone && entry.status.state === 'ready') ensureVoiceRow(ai, entry)
+    }
+
+    function onReady() {
+      if (entry.dropped) return
+      if (auto.get() && player.running && entry === latest && !entry.playedSent && !micBusy()) {
+        const ui = ensureVoiceRow(ai, entry)
+        player.play(entry, ui, 'auto')
+      } else {
+        maybeListen()
+      }
+    }
+
+    if (sid) {
+      entry = { id: sid, status: { state: 'pending', samples: 0, rate: null, audio_ms: 0, done: false }, rate: null, slices: [], held: 0, playedSent: false }
+      latest = entry
+      const f = streamSpeech({
+        api,
+        entry,
+        intervalMs: LIMITS.speechPollMs,
+        pendingLimitMs: LIMITS.speechPendingLimitMs,
+        limitMs: LIMITS.speechStreamLimitMs,
+        onUpdate: (st) => {
+          player.onData(entry)
+          if (st.state === 'ready' && !readyFired) {
+            readyFired = true
+            onReady()
+          }
+        },
+        onData: () => player.onData(entry),
+        setTimer: win.setTimeout.bind(win),
+        clearTimer: win.clearTimeout.bind(win),
+        now: Date.now,
+      })
+      fetchers.add(f)
+      voiced.push({ entry, fetcher: f, ai })
+      while (voiced.length > LIMITS.voiceKeepAnswers) {
+        const old = voiced.shift()
+        old.fetcher.stop()
+        fetchers.delete(old.fetcher)
+        old.entry.slices = []
+        old.entry.held = 0
+        old.entry.dropped = true
+        for (const name of ['listen', 'voice-label']) {
+          const el = old.ai.querySelector('[data-ask="' + name + '"]')
+          if (el) el.remove()
+        }
+      }
+    }
+
     const reveal = win.setInterval(() => {
       n += 1
-      ai.textContent = words.slice(0, n).join(' ')
+      textNode.data = words.slice(0, n).join(' ')
       scrollDown()
       if (n < words.length) return
       win.clearInterval(reveal)
       const extra = answerExtras(doc, win, r.data, boot.module, me.no_ask)
       if (extra) ai.appendChild(extra)
+      revealDone = true
       addThumbs(ai, r.data.id)
+      maybeListen()
       chat.add({ question, answer })
       scrollDown()
       setBusy(false)
     }, LIMITS.wordDelayMs)
   }
 
+  function thumbsRow(ai) {
+    let box = ai.querySelector('.aq-thumbs')
+    if (!box) {
+      box = doc.createElement('div')
+      box.className = 'aq-thumbs'
+    }
+    return box
+  }
+
+  const voiceUi = new WeakMap()
+
+  function ensureVoiceRow(ai, entry) {
+    if (voiceUi.has(ai)) return voiceUi.get(ai)
+    const box = thumbsRow(ai)
+    const btn = doc.createElement('button')
+    btn.type = 'button'
+    btn.className = 'aq-thumb aq-listen'
+    btn.setAttribute('data-ask', 'listen')
+    btn.setAttribute('aria-label', TEXT.listenAria)
+    const label = doc.createTextNode(TEXT.listen)
+    btn.appendChild(label)
+    let dots = null
+    const ui = {
+      setText(t) {
+        label.data = t
+      },
+      setWaiting(on) {
+        if (on && !dots) {
+          dots = dotsEl()
+          btn.appendChild(dots)
+        } else if (!on && dots) {
+          dots.remove()
+          dots = null
+        }
+      },
+    }
+    btn.addEventListener('click', () => {
+      if (player.playingId === entry.id) player.stop()
+      else player.play(entry, ui, 'click')
+    })
+    const tag = doc.createElement('span')
+    tag.className = 'aq-vlabel'
+    tag.setAttribute('data-ask', 'voice-label')
+    tag.textContent = TEXT.voiceLabel
+    box.prepend(btn, tag)
+    ai.appendChild(box)
+    voiceUi.set(ai, ui)
+    return ui
+  }
+
   function addThumbs(ai, id) {
-    const box = doc.createElement('div')
-    box.className = 'aq-thumbs'
+    const box = thumbsRow(ai)
     const up = doc.createElement('button')
     const down = doc.createElement('button')
     for (const [el, name, label, glyph, rating] of [
@@ -1188,6 +1356,9 @@ export function mount(doc, win, boot) {
   }
 
   function close(focusOpen) {
+    player.stop()
+    for (const f of fetchers) f.stop()
+    fetchers.clear()
     if (!isOpen) return
     hold.cancel()
     foldGreeting()
