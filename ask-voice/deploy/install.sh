@@ -6,7 +6,7 @@ ROOT=${ASK_VOICE_ROOT:-/mnt/qwen/tts}
 UNIT_DIR=${ASK_VOICE_UNIT_DIR:-/etc/systemd/system}
 
 usage() {
-  echo "usage: install.sh --sha <sha> --archive <tar> --gpu <n> --bind <ipv4>:8450 --revision <hex40>" >&2
+  echo "usage: install.sh --sha <sha> --archive <tar> --gpu <n> --bind <ipv4>:8450 --revision <hex40> [--force-busy-gpu]" >&2
   exit 2
 }
 
@@ -15,8 +15,14 @@ if ! [ -t 0 ]; then
   exit 2
 fi
 
-sha="" archive="" gpu="" bind="" revision=""
+if [ "$(id -u)" = "0" ]; then
+  echo "install.sh: run as the service user, not root" >&2
+  exit 2
+fi
+
+sha="" archive="" gpu="" bind="" revision="" force_busy=0
 while [ $# -gt 0 ]; do
+  if [ "$1" = "--force-busy-gpu" ]; then force_busy=1; shift; continue; fi
   [ $# -ge 2 ] || usage
   case "$1" in
     --sha) sha=$2 ;;
@@ -31,7 +37,8 @@ done
 
 [[ "$sha" =~ ^[0-9a-f]{7,40}$ ]] || { echo "install.sh: invalid --sha" >&2; exit 2; }
 [[ "$gpu" =~ ^[0-9]+$ ]] || { echo "install.sh: invalid --gpu" >&2; exit 2; }
-[[ "$bind" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}:8450$ ]] && [ "$bind" != "0.0.0.0:8450" ] || { echo "install.sh: invalid --bind" >&2; exit 2; }
+oct='(0|[1-9][0-9]{0,2})'
+[[ "$bind" =~ ^[1-9][0-9]{0,2}(\.$oct){3}:8450$ ]] || { echo "install.sh: invalid --bind" >&2; exit 2; }
 [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo "install.sh: invalid --revision" >&2; exit 2; }
 [ -n "$archive" ] && [ -f "$archive" ] || { echo "install.sh: archive not found" >&2; exit 2; }
 archive="$(cd "$(dirname "$archive")" && pwd)/$(basename "$archive")"
@@ -40,10 +47,27 @@ archive="$(cd "$(dirname "$archive")" && pwd)/$(basename "$archive")"
 bind_ip=${bind%:*}
 rel="$ROOT/releases/$sha"
 
+if { [ -e "$ROOT/tls/cert.pem" ] && [ ! -e "$ROOT/tls/key.pem" ]; } || { [ ! -e "$ROOT/tls/cert.pem" ] && [ -e "$ROOT/tls/key.pem" ]; }; then
+  echo "install.sh: only one of tls/cert.pem and tls/key.pem exists; resolve by hand, nothing changed" >&2
+  exit 2
+fi
+
+gpu_state=$(nvidia-smi -i "$gpu" --query-gpu=index,name,memory.used,memory.total --format=csv,noheader) || { echo "install.sh: cannot query GPU $gpu with nvidia-smi" >&2; exit 2; }
+gpu_used=$(printf '%s' "$gpu_state" | cut -d, -f3 | tr -dc '0-9')
+if [ -z "$gpu_used" ]; then
+  echo "install.sh: cannot read memory.used for GPU $gpu" >&2
+  exit 2
+fi
+if [ "$gpu_used" -gt 2048 ] && [ "$force_busy" != 1 ]; then
+  echo "install.sh: GPU $gpu is in use ($gpu_state); pass --force-busy-gpu only if you are sure it is yours" >&2
+  exit 2
+fi
+
 echo "Plan:"
 echo "  root:      $ROOT"
 echo "  release:   $sha (from $archive)"
 echo "  gpu:       $gpu"
+echo "  gpu state: $gpu_state"
 echo "  bind:      $bind"
 echo "  revision:  $revision"
 echo "  unit file: $UNIT_DIR/ask-voice.service (second confirmation before it is installed)"
@@ -119,7 +143,7 @@ else
   (
     umask 077
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 825 -subj /CN=ask-voice \
-      -addext "subjectAltName=IP:$bind_ip,IP:127.0.0.1" -keyout tls/key.pem -out tls/cert.pem 2>/dev/null
+      -addext "subjectAltName=IP:$bind_ip,IP:127.0.0.1" -keyout tls/key.pem -out tls/cert.pem
   )
   chmod 600 tls/key.pem
   chmod 644 tls/cert.pem
@@ -141,7 +165,7 @@ else
   printf 'Type yes to continue: '
   read -r answer
   if [ "$answer" != "yes" ]; then
-    echo "unit not installed"
+    echo "unit not installed; current now points to releases/$sha - rerun to finish, or ln -sfn back"
     exit 1
   fi
   [ -d "$UNIT_DIR" ] || sudo install -d "$UNIT_DIR"

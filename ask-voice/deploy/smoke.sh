@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run by a human on the speech host: health check plus one render to a local WAV.
 set -euo pipefail
+umask 077
 
 ROOT=${ASK_VOICE_ROOT:-/mnt/qwen/tts}
 
@@ -19,7 +20,7 @@ printf 'Type yes to continue: '
 read -r answer
 [ "$answer" = "yes" ] || { echo "aborted"; exit 1; }
 
-health=$(curl --fail --cacert "$ROOT/tls/cert.pem" "https://$bind/healthz")
+health=$(curl -sS --max-time 10 --fail --cacert "$ROOT/tls/cert.pem" "https://$bind/healthz")
 [ "$health" = "ok" ] || { echo "smoke.sh: healthz did not return ok" >&2; exit 1; }
 echo "healthz: ok"
 
@@ -33,7 +34,7 @@ unset key
 
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 wav="${TMPDIR:-/tmp}/ask-voice-smoke-$ts.wav"
-curl --fail --cacert "$ROOT/tls/cert.pem" -X POST "https://$bind/v1/render" \
+curl -sS --max-time 60 --fail --cacert "$ROOT/tls/cert.pem" -X POST "https://$bind/v1/render" \
   -H "Content-Type: application/json" -H "@$hdr" -D "$resp" -o "$wav" \
   -d '{"text":"This is a short test of the speech service.","voice":"reuben","style":"teacher_warm"}'
 

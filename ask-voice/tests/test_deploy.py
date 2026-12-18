@@ -14,7 +14,8 @@ FAKES = {
     "systemctl": '#!/bin/sh\necho "systemctl $*" >> "$FAKE_LOG"\n',
     "openssl": '#!/bin/sh\nwhile [ $# -gt 0 ]; do case "$1" in -keyout) echo FAKE-KEY > "$2";; -out) echo FAKE-CERT > "$2";; esac; shift; done\n',
     "sha256sum": '#!/bin/sh\nexec shasum -a 256 "$@"\n',
-    "nvidia-smi": '#!/bin/sh\necho "index, memory.used [MiB]"\necho "2, 100 MiB"\n',
+    "nvidia-smi": '#!/bin/sh\necho "2, Fake GPU, ${FAKE_GPU_USED:-100} MiB, 15360 MiB"\n',
+    "id": '#!/bin/sh\n[ -n "$FAKE_UID" ] && echo "$FAKE_UID" || exec /usr/bin/id "$@"\n',
     "curl": (
         '#!/bin/sh\necho "curl $*" >> "$FAKE_LOG"\n'
         'out=""; hdr=""; url=""\n'
@@ -54,7 +55,10 @@ def run_tty(argv, answers, env):
     def read_some():
         r, _, _ = select.select([fd], [], [], 30)
         if not r:
-            return None
+            os.kill(pid, 9)
+            os.close(fd)
+            os.waitpid(pid, 0)
+            pytest.fail("run_tty: timed out waiting for output; child killed")
         try:
             return os.read(fd, 4096)
         except OSError:
@@ -111,7 +115,7 @@ def test_install_aborts_unless_yes(tmp_path):
     rc, _ = run_tty(["bash", INSTALL, *ARGS(tmp_path)], ["no"], fake_env(tmp_path)); assert rc == 1 and not (tmp_path / "root" / "releases").exists()
 
 
-@pytest.mark.parametrize("flag,value", [("--bind", "0.0.0.0:8450"), ("--bind", "10.0.0.5:8443"), ("--gpu", "2,3"), ("--revision", "abc"), ("--sha", "HEAD")])
+@pytest.mark.parametrize("flag,value", [("--bind", "0.0.0.0:8450"), ("--bind", "10.0.0.5:8443"), ("--gpu", "2,3"), ("--revision", "abc"), ("--sha", "HEAD"), ("--bind", "0.00.0.0:8450"), ("--bind", "000.0.0.0:8450"), ("--bind", "0.1.2.3:8450")])
 def test_install_validates_args(tmp_path, flag, value):
     rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path, overrides={flag: value})], [], fake_env(tmp_path))
     assert rc == 2 and not (tmp_path / "root" / "releases").exists()
@@ -129,6 +133,35 @@ def test_install_creates_layout_and_is_idempotent(tmp_path):
     assert "daemon-reload" in log1 and not re.search(r"\b(enable|start|stop|restart)\b", log1)
     rc, out2 = run_tty(["bash", INSTALL, *ARGS(tmp_path)], ["yes"], env)
     assert rc == 0 and "ok:" not in out2 and out2.count("Type yes to continue:") == 1 and (tmp_path / "fake.log").read_text() == log1
+
+
+def test_install_prints_gpu_state_and_refuses_busy_gpu(tmp_path):
+    env = fake_env(tmp_path)
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], ["no"], env)
+    assert "Fake GPU" in out and "gpu state" in out
+    env["FAKE_GPU_USED"] = "5000"
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], [], env)
+    assert rc == 2 and "in use" in out and not (tmp_path / "root" / "releases").exists()
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path), "--force-busy-gpu"], ["yes", "yes"], env)
+    assert rc == 0, out
+
+
+def test_install_refuses_half_tls_pair(tmp_path):
+    root = tmp_path / "root"; (root / "tls").mkdir(parents=True); (root / "tls" / "cert.pem").write_text("CERT-SENTINEL")
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], [], fake_env(tmp_path))
+    assert rc == 2 and not (root / "releases").exists() and not (root / "tls" / "key.pem").exists() and (root / "tls" / "cert.pem").read_text() == "CERT-SENTINEL"
+
+
+def test_install_decline_unit_leaves_no_unit(tmp_path):
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], ["yes", "no"], fake_env(tmp_path))
+    assert rc == 1 and "unit not installed; current now points to releases/" in out
+    assert not (tmp_path / "units" / "ask-voice.service").exists() and "systemctl" not in (tmp_path / "fake.log").read_text()
+
+
+def test_install_refuses_root(tmp_path):
+    env = fake_env(tmp_path); env["FAKE_UID"] = "0"
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], [], env)
+    assert rc == 2 and "not root" in out and not (tmp_path / "root" / "releases").exists()
 
 
 def test_install_never_overwrites_secrets(tmp_path):
@@ -161,5 +194,7 @@ def test_smoke_keeps_key_out_of_argv(tmp_path):
     env = fake_env(tmp_path); (tmp_path / "root" / "secrets").mkdir(parents=True); (tmp_path / "root" / "secrets" / "voice.key").write_text("VOICEKEY-SENTINEL")
     rc, out = run_tty(["bash", SMOKE, "--bind", "10.0.0.5:8450"], ["yes"], env)
     assert rc == 0, out
+    wavs = list(tmp_path.glob("ask-voice-smoke-*.wav"))
+    assert len(wavs) == 1 and oct(wavs[0].stat().st_mode & 0o777) == "0o600"
     assert "VOICEKEY-SENTINEL" not in (tmp_path / "fake.log").read_text() + out and not list((tmp_path).glob("**/ask-voice-hdr*"))
     assert subprocess.run(["bash", SMOKE, "--bind", "10.0.0.5:8450"], stdin=subprocess.DEVNULL, env=env).returncode == 2

@@ -30,7 +30,7 @@ Run by you on the speech host, on a real terminal, typing `yes` at each prompt:
 bash <extracted>/ask-voice/deploy/install.sh --sha <sha> --archive <path>/ask-voice-<sha>.tar --gpu 2 --bind <private-ip>:8450 --revision <rev>
 ```
 
-It is idempotent, never overwrites an existing key, certificate or voice file, and never enables, starts, stops or restarts the service. Then:
+Before the first prompt it prints the chosen GPU's state and refuses (exit 2) if that GPU already uses more than 2048 MiB, unless you pass `--force-busy-gpu`. If you decline the unit prompt, `current` already points at the new release: rerun to finish, or `ln -sfn` back. It is idempotent, never overwrites an existing key, certificate or voice file, and never enables, starts, stops or restarts the service. Then:
 
 1. Install the voice reference as `voices/reuben/ref.wav` and `ref.txt` (mode 600) and write `SHA256SUMS`.
 2. Create `secrets/voice.key` (`umask 077`).
