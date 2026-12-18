@@ -34,6 +34,7 @@ QUEUE_CAP = 3
 MAX_WAIT = 8.0
 MAX_AGE = 15.0
 JOB_DEADLINE = 45.0
+MAX_PCM_SECONDS = 60
 KEY_MIN = 32
 
 
@@ -271,6 +272,7 @@ class VoiceService:
         self.model = model
         self.judge = judge
         self.clock = clock
+        self._pooled = schedule is None
         self.schedule = schedule or self._schedule_pool
         self._store = JobStore(clock)
         self._queue: deque[Job] = deque()
@@ -306,6 +308,8 @@ class VoiceService:
         return None
 
     def _finalize_locked(self, job: Job, reason: str) -> None:
+        # update_voice (sqlite, 10 s busy timeout) runs under the service lock per the brief, so a slow
+        # write may stall status/slice polls for up to 10 s (accepted).
         if job.final:
             return
         job.reason = reason
@@ -330,6 +334,8 @@ class VoiceService:
             self._finalize_locked(job, reason)
 
     def submit(self, invite, row_id: str, checked) -> str | None:
+        if self._pooled and self._pool is None:
+            raise RuntimeError("voice service not started")
         with self._lock:
             for job in self._store.jobs():
                 if job.invite_name == invite.name and not job.final and not job.rendering:
@@ -347,6 +353,16 @@ class VoiceService:
         return speech_id
 
     def run_rewrite(self, speech_id: str) -> None:
+        try:
+            self._run_rewrite(speech_id)
+        except Exception as exc:
+            log.warning("voice rewrite failed: %s", type(exc).__name__)
+            with self._lock:
+                job = self._store.get(speech_id)
+                if job is not None:
+                    self._finalize_locked(job, "rewrite_failed")
+
+    def _run_rewrite(self, speech_id: str) -> None:
         with self._lock:
             job = self._store.get(speech_id)
             if job is None or job.final:
@@ -362,8 +378,10 @@ class VoiceService:
             return
         prepared = prepare(rw.body, job.written, job.reference, job.basis, speech_id, self.runtime.canaries)
         if prepared.status is not None:
-            job.spoken = prepared.spoken
-            self._finalize(job, prepared.status)
+            with self._lock:
+                job.spoken = prepared.spoken
+                job.shortened = prepared.shortened
+                self._finalize_locked(job, prepared.status)
             return
         if self.judge:
             try:
@@ -372,7 +390,10 @@ class VoiceService:
             except Exception:
                 faithful = False
             if not faithful:
-                self._finalize(job, "check_judge")
+                with self._lock:
+                    job.spoken = prepared.spoken
+                    job.shortened = prepared.shortened
+                    self._finalize_locked(job, "check_judge")
                 return
         with self._lock:
             if job.final:
@@ -388,6 +409,7 @@ class VoiceService:
             self._cond.notify()
 
     def render_next(self, timeout: float | None = 0) -> bool:
+        """Render one queued job. timeout=None (like 0) means do not wait for a job."""
         with self._lock:
             if not self._queue and timeout:
                 self._cond.wait(timeout)
@@ -432,6 +454,10 @@ class VoiceService:
                         frames.close()
                         reason = "timeout"
                         break
+                    if job.samples > MAX_PCM_SECONDS * rate:
+                        frames.close()
+                        reason = "partial"
+                        break
                 else:
                     job.ms_done = self._ms(job.created)
                     reason = "ok"
@@ -463,7 +489,7 @@ class VoiceService:
     def slice(self, speech_id: str, invite_name: str, start: int) -> bytes | None:
         with self._lock:
             job = self._store.get(speech_id)
-            if job is None or job.invite_name != invite_name or start > job.samples:
+            if job is None or job.invite_name != invite_name or not 0 <= start <= job.samples:
                 return None
             return bytes(job.pcm[2 * start:2 * job.samples])
 

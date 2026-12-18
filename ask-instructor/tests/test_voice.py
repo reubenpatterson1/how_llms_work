@@ -154,9 +154,16 @@ SL = Checked("slides", "The Parse step runs first. Then the build runs.", ("part
 GOOD = json.dumps({"spoken": "The Parse step runs first, and the Wrap Prompt step comes after it."})   # "Wrap Prompt" is only in s5's stage-2 text
 SEC = b"\x00\x00" * 24000   # one second of PCM at 24 kHz
 
+class _Gen:
+    def __init__(self, sp, gen): self.sp, self.gen = sp, gen
+    def __iter__(self): return self
+    def __next__(self): return next(self.gen)
+    def close(self): self.sp.closed += 1; self.gen.close()
+
 class FakeSpeech:
     def __init__(self, clk=None):
         self.ok, self.texts, self.frames, self.fail_first, self.fail_at, self.advance, self.clk, self.on_pull = True, [], [SEC] * 3, False, None, 0.0, clk, None
+        self.closed, self.exc = 0, SpeechError
     def healthy(self): return self.ok
     def stream(self, text):
         self.texts.append(text)
@@ -164,10 +171,10 @@ class FakeSpeech:
         def gen():
             for i, f in enumerate(self.frames):
                 if self.on_pull: self.on_pull(i)
-                if self.fail_at == i: raise SpeechError("drop")
+                if self.fail_at == i: raise self.exc("drop")
                 if self.clk: self.clk.t += self.advance
                 yield f
-        return 24000, gen()
+        return 24000, _Gen(self, gen())
 
 def svc(runtime, tmp_path, replies=(GOOD,), mode="1", judge=False, clk=None, pending=None):
     clk = clk or Clock(); db = LogDB(tmp_path / "l.db"); sp = FakeSpeech(clk)
@@ -280,6 +287,7 @@ def test_deadline_45s_closes_stream_and_keeps_audio(runtime, tmp_path):
     v, sp, db, clk = svc(runtime, tmp_path); sp.advance = 30.0   # frame 1 arrives at +30 s, frame 2 at +60 s
     sid = v.submit(ANA, row(db), SL); v.render_next()
     j = v._store.get(sid); assert (j.reason, j.state, j.done, j.samples) == ("timeout", "ready", True, 48000)
+    assert sp.closed == 1
 
 def test_rewrite_failed(runtime, tmp_path):
     v, _, db, _ = svc(runtime, tmp_path, replies=["bad", "bad"]); v.submit(ANA, row(db), SL)
@@ -294,7 +302,8 @@ def test_canary_on_spoken_text_stores_null(runtime, tmp_path):
 @pytest.mark.parametrize("judge_reply,expect", [('{"faithful": true}', "ok"), ('{"faithful": false}', "check_judge"), (TimeoutError("t"), "check_judge")])
 def test_judge_fails_closed(runtime, tmp_path, judge_reply, expect):
     v, _, db, _ = svc(runtime, tmp_path, replies=[GOOD, judge_reply], judge=True); v.submit(ANA, row(db), SL); v.render_next()
-    assert db.recent()[0]["voice_status"] == expect
+    got = db.recent()[0]
+    assert got["voice_status"] == expect and got["spoken"] is not None
 
 def test_judge_off_makes_one_call(runtime, tmp_path):
     v, _, db, _ = svc(runtime, tmp_path); v.submit(ANA, row(db), SL); assert len(v.gemma.bodies) == 1
@@ -320,3 +329,99 @@ def test_unexpected_stream_exception_finalizes_job_and_does_not_escape(runtime, 
     assert "secret detail" not in caplog.text and "RuntimeError" in caplog.text
     sp.stream = FakeSpeech.stream.__get__(sp); sp.frames = [SEC]; b = v.submit(BO, row(db), SL)
     assert v.render_next() is True and v._store.get(b).reason == "ok"
+
+
+SHORT = json.dumps({"spoken": "The Parse step runs first, and the Wrap Prompt step comes after it. " + " ".join(["rebuilding"] * 59) + " Parse."})
+SHORT_NUM = json.dumps({"spoken": "The Parse step runs first and the build runs 42 times. " + " ".join(["rebuilding"] * 59) + " Parse."})
+
+def test_judge_failure_stores_spoken_and_shortened(runtime, tmp_path):
+    v, _, db, _ = svc(runtime, tmp_path, replies=[SHORT, SHORT, '{"faithful": false}'], judge=True); v.submit(ANA, row(db), SL)
+    got = db.recent()[0]
+    assert (got["voice_status"], got["voice_shortened"]) == ("check_judge", True) and "The Parse step" in got["spoken"]
+
+def test_check_failure_logs_spoken_and_shortened(runtime, tmp_path):
+    v, sp, db, _ = svc(runtime, tmp_path, replies=[SHORT_NUM, SHORT_NUM]); v.submit(ANA, row(db), SL)
+    got = db.recent()[0]
+    assert (got["voice_status"], got["voice_shortened"], sp.texts) == ("check_numbers", True, []) and "42" in got["spoken"]
+
+def test_exception_in_rewrite_phase_finalizes_rewrite_failed(runtime, tmp_path, monkeypatch, caplog):
+    from ask_service import voice as voice_mod
+    def boom(*a, **k): raise RuntimeError("secret")
+    monkeypatch.setattr(voice_mod, "prepare", boom)
+    v, _, db, _ = svc(runtime, tmp_path); sid = v.submit(ANA, row(db), SL)
+    j = v._store.get(sid)
+    assert (db.recent()[0]["voice_status"], j.final, j.reason) == ("rewrite_failed", True, "rewrite_failed")
+    assert "secret" not in caplog.text and "RuntimeError" in caplog.text
+
+def test_negative_start_is_rejected(runtime, tmp_path):
+    v, _, db, _ = svc(runtime, tmp_path); sid = v.submit(ANA, row(db), SL); v.render_next()
+    assert v.slice(sid, "Ana", -1) is None
+
+def test_submit_before_start_raises_and_stores_nothing(runtime, tmp_path):
+    v = VoiceService("1", FakeGemma([GOOD]), FakeSpeech(), runtime, LogDB(tmp_path / "l.db"), "gemma4")
+    with pytest.raises(RuntimeError, match="voice service not started"): v.submit(ANA, "r", SL)
+    assert v._store.jobs() == []
+
+def test_pcm_cap_ends_partial_and_closes(runtime, tmp_path):
+    v, sp, db, _ = svc(runtime, tmp_path); sp.frames = [SEC] * 70
+    sid = v.submit(ANA, row(db), SL); v.render_next()
+    j = v._store.get(sid); assert (j.reason, j.samples, sp.closed) == ("partial", 61 * 24000, 1)
+
+def test_queue_cap_busy_in_run_rewrite(runtime, tmp_path):
+    pending = []; v, _, db, _ = svc(runtime, tmp_path, replies=[GOOD] * 4, pending=pending)
+    ids = [v.submit(i, row(db), SL) for i in (ANA, BO, OWN, Invite("C" * 20, "Cy", "tester"))]
+    for f in pending: f()
+    assert [v._store.get(s).reason for s in ids] == [None, None, None, "busy"] and len(v._queue) == 3
+
+def test_decide_ignores_own_queued_job(runtime, tmp_path):
+    v, _, db, _ = svc(runtime, tmp_path, replies=[GOOD] * 3)
+    for inv in (ANA, BO, OWN): v.submit(inv, row(db), SL)
+    assert v.decide(ANA, True, SL) is None
+
+def test_supersede_removes_job_from_queue(runtime, tmp_path):
+    pending = []; v, _, db, _ = svc(runtime, tmp_path, replies=[GOOD] * 2, pending=pending)
+    a1 = v.submit(ANA, row(db), SL); pending.pop(0)(); assert len(v._queue) == 1
+    v.submit(ANA, row(db), SL)
+    assert len(v._queue) == 0 and v._store.get(a1).reason == "superseded"
+
+def test_supersede_during_rewrite_stops_before_recording(runtime, tmp_path):
+    pending = []; v, sp, db, _ = svc(runtime, tmp_path, replies=[GOOD], pending=pending)
+    a1 = v.submit(ANA, row(db), SL); real = v.gemma.chat
+    def chat(body, timeout=None):
+        v.submit(ANA, row(db), SL); return real(body, timeout)
+    v.gemma.chat = chat; pending.pop(0)()
+    j = v._store.get(a1); assert (j.reason, j.ms_rewrite, j.spoken, len(v._queue)) == ("superseded", None, None, 0)
+
+def test_supersede_during_judge_pass_does_not_enqueue(runtime, tmp_path):
+    pending = []; v, sp, db, _ = svc(runtime, tmp_path, replies=[GOOD, '{"faithful": true}'], judge=True, pending=pending)
+    a1 = v.submit(ANA, row(db), SL); real, calls = v.gemma.chat, []
+    def chat(body, timeout=None):
+        calls.append(1)
+        if len(calls) == 2: v.submit(ANA, row(db), SL)
+        return real(body, timeout)
+    v.gemma.chat = chat; pending.pop(0)()
+    j = v._store.get(a1); assert (j.reason, j.spoken, len(v._queue)) == ("superseded", None, 0)
+
+def test_status_with_zero_never_writes_played(runtime, tmp_path):
+    v, _, db, _ = svc(runtime, tmp_path); sid = v.submit(ANA, row(db), SL); v.render_next()
+    v.status(sid, "Ana", 0); assert db.recent()[0]["voice_played"] is None and v._store.get(sid).played is None
+
+def test_unexpected_exception_mid_stream_is_partial_and_closes(runtime, tmp_path):
+    v, sp, db, _ = svc(runtime, tmp_path); sp.fail_at, sp.exc = 1, RuntimeError
+    sid = v.submit(ANA, row(db), SL); v.render_next()
+    j = v._store.get(sid); assert (j.reason, j.samples, sp.closed) == ("partial", 24000, 1)
+
+def test_render_loop_survives_exception(runtime, tmp_path):
+    import threading, time
+    v, _, db, _ = svc(runtime, tmp_path, replies=[GOOD]); real, calls = v.render_next, []
+    def flaky(timeout=0):
+        calls.append(1)
+        if len(calls) == 1: raise RuntimeError("boom")
+        return real(timeout=0)
+    v.render_next = flaky
+    sid = v.submit(ANA, row(db), SL)
+    threading.Thread(target=v._render_loop, daemon=True).start()
+    for _ in range(100):
+        if v._store.get(sid).done: break
+        time.sleep(0.05)
+    assert v._store.get(sid).reason == "ok" and len(calls) >= 2
