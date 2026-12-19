@@ -708,12 +708,12 @@ test('log page: owner sees rows in the order received', async ({ page }) => {
   expect(first[9]).toBe('s13, s2')
   expect(first[13]).toBe('up')
   expect(first[15]).toBe('1.2')
-  expect(first.slice(16)).toEqual(['learner-ana', 'yes', 'yes', '', '', ''])
+  expect(first.slice(16)).toEqual(['learner-ana', 'yes', 'yes', '', '', '', '', ''])
   const second = await rows.nth(1).locator('td').allTextContents()
   expect(second[1]).toBe('Ben')
   expect(second[3]).toBe('—')
   expect(second[14]).toBe('failed')
-  expect(second.slice(16)).toEqual(['', '', '', '', '', ''])
+  expect(second.slice(16)).toEqual(['', '', '', '', '', '', '', ''])
   expect(seen).toEqual(['CODE'])
 })
 
@@ -730,7 +730,7 @@ test('log page: route columns, and rows from an older server show blanks', async
   expect(first.slice(10, 13)).toEqual(['part4, part3', 'ok · no_pick · shrinks 1', '0.3'])
   expect(second[8]).toBe('')
   expect(second.slice(10, 13)).toEqual(['', '', ''])
-  expect(await page.locator('thead th').count()).toBe(22)
+  expect(await page.locator('thead th').count()).toBe(24)
   for (const t of [...first, ...second]) { expect(t).not.toContain('NaN'); expect(t).not.toContain('undefined') }
 })
 
@@ -978,10 +978,34 @@ test('log page: voice columns, played and auto markers, blanks for older rows', 
                 { ...LOG_ROWS[1], voice_status: 'check_names' }, { ...LOG_ROWS[0], voice_status: 'partial', voice_played: 2, ms_first_chunk: 1960 }]
   await page.route('**/api/ask/log**', (route) => route.fulfill(json({ rows })))
   await page.goto(LOG_URL)
-  const cells = async (i) => (await page.locator('#rows tr').nth(i).locator('td').allTextContents()).slice(19)
+  const cells = async (i) => (await page.locator('#rows tr').nth(i).locator('td').allTextContents()).slice(19, 22)
   expect(await cells(0)).toEqual(['Spoken words.', 'ok · played', '2.1']); expect(await cells(1)).toEqual(['', 'check_names', ''])
   expect(await cells(2)).toEqual(['', 'partial · auto', '2.0'])
-  expect(await page.locator('thead th').count()).toBe(22)
+  expect(await page.locator('thead th').count()).toBe(24)
+})
+
+test('log page: video columns, played/auto/fallback markers, zero and blanks', async ({ page }) => {
+  await logInvite(page)
+  const rows = [
+    { ...LOG_ROWS[0], video_status: 'ok', video_played: 1, ms_first_frame: 4310 },
+    { ...LOG_ROWS[1] },
+    { ...LOG_ROWS[0], video_status: 'partial', video_played: 2, video_fallback: 'media_error', ms_first_frame: 3960 },
+    { ...LOG_ROWS[0], video_status: 'slow_start', video_played: null, video_fallback: 'wait', ms_first_frame: null },
+    { ...LOG_ROWS[0], video_status: 'ok', video_played: 3, ms_first_frame: 0 },
+    { ...LOG_ROWS[0], video_status: null, video_played: 1, video_fallback: 'wait', ms_first_frame: null },
+  ]
+  await page.route('**/api/ask/log**', (route) => route.fulfill(json({ rows })))
+  await page.goto(LOG_URL)
+  await expect(page.locator('#rows tr')).toHaveCount(6)
+  const all = []
+  for (let i = 0; i < 6; i++) all.push(await page.locator('#rows tr').nth(i).locator('td').allTextContents())
+  expect(all.map((c) => c.slice(22))).toEqual([
+    ['ok · played', '4.3'], ['', ''], ['partial · auto · fb:media_error', '4.0'],
+    ['slow_start · fb:wait', ''], ['ok', '0.0'], ['', ''],
+  ])
+  expect(await page.locator('thead th').count()).toBe(24)
+  expect((await page.locator('thead th').allTextContents()).slice(22)).toEqual(['video', 'first video s'])
+  for (const t of all.flat()) { expect(t).not.toContain('NaN'); expect(t).not.toContain('undefined'); expect(t).not.toContain('null') }
 })
 
 // ---- voice: fix round 1 ----
