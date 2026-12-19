@@ -9,7 +9,10 @@ import adapters
 from adapters import SkipRun, ditto_windows, make_adapter
 
 STREAM_SDK_SRC = textwrap.dedent('''
+    import threading
+
     CALLS = []
+    ONLINE = __ONLINE__
 
 
     class W:
@@ -45,6 +48,7 @@ STREAM_SDK_SRC = textwrap.dedent('''
             CALLS.append(("init", cfg, data_root))
             self.audio2motion_queue = Q(self)
             self.wav2feat = Wav2Feat()
+            self.stop_event = threading.Event()
 
         def emit(self, n):
             for _ in range(n):
@@ -52,6 +56,7 @@ STREAM_SDK_SRC = textwrap.dedent('''
 
         def setup(self, source, output):
             CALLS.append(("setup", source, output))
+            self.online_mode = ONLINE
             self.writer = W()
             self.tmp_output_path = output + ".tmp.mp4"
             open(self.tmp_output_path, "wb").close()
@@ -68,7 +73,11 @@ STREAM_SDK_SRC = textwrap.dedent('''
 ''')
 
 FLASH_SRC = textwrap.dedent('''
+    import os
     import numpy as np
+
+    with open(os.environ["CWD_LOG"], "w") as _f:
+        _f.write(os.getcwd())
 
     CALLS = []
 
@@ -145,8 +154,10 @@ def env(tmp_path, monkeypatch):
     saved_mods = {m: sys.modules.get(m) for m in MODS}
     repo = tmp_path / "repo"
     (repo / "flash_head").mkdir(parents=True)
-    (repo / "stream_pipeline_online.py").write_text(STREAM_SDK_SRC)
-    (repo / "stream_pipeline_offline.py").write_text(STREAM_SDK_SRC)
+    (repo / "stream_pipeline_online.py").write_text(
+        STREAM_SDK_SRC.replace("__ONLINE__", "True"))
+    (repo / "stream_pipeline_offline.py").write_text(
+        STREAM_SDK_SRC.replace("__ONLINE__", "False"))
     (repo / "flash_head" / "__init__.py").write_text("")
     (repo / "flash_head" / "inference.py").write_text(FLASH_SRC)
     for name in ("cfg_trt_off", "cfg_trt_on", "cfg_pt_off"):
@@ -168,6 +179,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("DITTO_DATA_ROOT_PT", str(repo / "data"))
     monkeypatch.setenv("DITTO_CFG_PT", str(repo / "cfg_pt_off"))
     monkeypatch.delenv("DITTO_CFG_PT_ONLINE", raising=False)
+    monkeypatch.setenv("CWD_LOG", str(tmp_path / "cwd.log"))
     monkeypatch.setenv("FLASHHEAD_REPO", str(repo))
     monkeypatch.delenv("FLASHHEAD_CKPT", raising=False)
     monkeypatch.delenv("FLASHHEAD_WAV2VEC", raising=False)
@@ -310,3 +322,83 @@ def test_make_adapter_pairs():
     for bad in (("ditto", "lite"), ("flashhead", "trt"), ("nope", "x")):
         with pytest.raises(ValueError):
             make_adapter(*bad, "online", 0)
+
+
+def test_ditto_online_warm_both_variants(env, monkeypatch):
+    tmp_path, repo, log = env
+    (repo / "cfg_pt_on").write_text("x")
+    monkeypatch.setenv("DITTO_CFG_PT_ONLINE", str(repo / "cfg_pt_on"))
+    for variant in ("trt", "pytorch"):
+        a = make_adapter("ditto", variant, "online", 0)
+        a.load()
+        a.warm("src.png")
+        gates = []
+        n = a.render(make_wav(tmp_path), "src.png", gates.append,
+                     lambda: None, None)
+        assert n == 25 and len(gates) == len(ditto_windows(16000))
+
+
+def test_ditto_cleans_up_when_feed_raises(env):
+    tmp_path, repo, log = env
+    a = make_adapter("ditto", "trt", "online", 0)
+    a.load()
+    mod = sys.modules["stream_pipeline_online"]
+
+    def boom(self, chunk, chunksize):
+        raise ValueError("boom")
+
+    mod.StreamSDK.run_chunk = boom
+    with pytest.raises(ValueError, match="boom"):
+        a.render(make_wav(tmp_path), "src.png", lambda s: None,
+                 lambda: None, str(tmp_path / "o.mp4"))
+    assert a.sdk.stop_event.is_set()
+    assert not os.path.exists(str(tmp_path / "o.mp4") + ".tmp.mp4")
+
+
+def test_ditto_removes_tmp_when_close_raises(env):
+    tmp_path, repo, log = env
+    a = make_adapter("ditto", "trt", "offline", 0)
+    a.load()
+
+    def bad_close(self):
+        raise OSError("close failed")
+
+    sys.modules["stream_pipeline_offline"].StreamSDK.close = bad_close
+    with pytest.raises(OSError, match="close failed"):
+        a.render(make_wav(tmp_path), "src.png", None, lambda: None,
+                 str(tmp_path / "o.mp4"))
+    assert not os.path.exists(str(tmp_path / "o.mp4") + ".tmp.mp4")
+
+
+def test_ditto_mode_mismatch_raises(env):
+    tmp_path, repo, log = env
+    a = make_adapter("ditto", "trt", "online", 0)
+    a.load()
+    sys.modules["stream_pipeline_online"].ONLINE = False
+    with pytest.raises(RuntimeError, match="online_mode"):
+        a.render(make_wav(tmp_path), "src.png", lambda s: None,
+                 lambda: None, None)
+    assert a.sdk.stop_event.is_set()
+
+
+def test_flashhead_import_runs_in_repo_cwd(env):
+    tmp_path, repo, log = env
+    before = os.getcwd()
+    a = make_adapter("flashhead", "lite", "online", 0)
+    a.load()
+    assert os.path.realpath((tmp_path / "cwd.log").read_text()) == \
+        os.path.realpath(str(repo))
+    assert os.getcwd() == before
+
+
+def test_flashhead_cwd_restored_when_import_raises(env):
+    tmp_path, repo, log = env
+    (repo / "flash_head" / "inference.py").write_text(
+        FLASH_SRC + "\nraise ImportError('nope')\n")
+    before = os.getcwd()
+    a = make_adapter("flashhead", "lite", "online", 0)
+    with pytest.raises(ImportError):
+        a.load()
+    assert os.path.realpath((tmp_path / "cwd.log").read_text()) == \
+        os.path.realpath(str(repo))
+    assert os.getcwd() == before

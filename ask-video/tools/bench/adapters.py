@@ -1,3 +1,5 @@
+# Note: first_frame_ms includes the per-render setup()/get_base_data work
+# (production would cache it).
 import math
 import os
 import shutil
@@ -129,23 +131,34 @@ class DittoAdapter:
         audio, _ = self.librosa.core.load(wav_path, sr=16000)
         discard = os.path.join(self.scratch, "discard.mp4")
         sdk.setup(source_path, out_path or discard)
-        limit = math.ceil(round(len(audio) / 16000 * 25, 9))
-        tap = _FrameTap(sdk.writer, on_frame, limit)
-        sdk.writer = tap
-        sdk.setup_Nd(N_d=limit, fade_in=-1, fade_out=-1, ctrl_info={})
-        if self.online:
-            pre = 3 * 640
-            padded = np.concatenate([np.zeros(pre, np.float32), audio])
-            for i, end, media_end_s in ditto_windows(len(audio)):
-                gate(media_end_s)
-                chunk = padded[i:end]
-                if len(chunk) < end - i:
-                    chunk = np.pad(chunk, (0, end - i - len(chunk)))
-                sdk.run_chunk(chunk, (3, 5, 2))
-        else:
-            sdk.audio2motion_queue.put(sdk.wav2feat.wav2feat(audio))
-        sdk.close()
         try:
+            if sdk.online_mode != self.online:
+                raise RuntimeError(
+                    f"ditto cfg online_mode={sdk.online_mode} but adapter "
+                    f"online={self.online}; wrong cfg pkl")
+            limit = math.ceil(round(len(audio) / 16000 * 25, 9))
+            tap = _FrameTap(sdk.writer, on_frame, limit)
+            sdk.writer = tap
+            sdk.setup_Nd(N_d=limit, fade_in=-1, fade_out=-1, ctrl_info={})
+            if self.online:
+                pre = 3 * 640
+                padded = np.concatenate([np.zeros(pre, np.float32), audio])
+                for i, end, media_end_s in ditto_windows(len(audio)):
+                    if gate is not None:
+                        gate(media_end_s)
+                    chunk = padded[i:end]
+                    if len(chunk) < end - i:
+                        chunk = np.pad(chunk, (0, end - i - len(chunk)))
+                    sdk.run_chunk(chunk, (3, 5, 2))
+            else:
+                sdk.audio2motion_queue.put(sdk.wav2feat.wav2feat(audio))
+        except BaseException:
+            sdk.stop_event.set()
+            _remove(sdk.tmp_output_path)
+            _remove(discard)
+            raise
+        try:
+            sdk.close()
             if out_path:
                 _mux(sdk.tmp_output_path, wav_path, out_path)
         finally:
@@ -177,7 +190,13 @@ class FlashHeadAdapter:
         sys.path.insert(0, self.repo)
         import numpy as np
         import librosa
-        from flash_head import inference
+        # upstream opens flash_head/configs/infer_params.yaml relative to cwd at import
+        prev = os.getcwd()
+        os.chdir(self.repo)
+        try:
+            from flash_head import inference
+        finally:
+            os.chdir(prev)
         self.np = np
         self.librosa = librosa
         self.inf = inference
