@@ -112,7 +112,7 @@ PHASE1 = COLUMNS[:28]
 VOICE = ("spoken", "voice_status", "voice_retried", "voice_shortened", "ms_rewrite", "ms_first_chunk", "voice_played")
 
 def test_voice_columns_appended():
-    assert COLUMNS[28:] == VOICE and PHASE1[-1] == "ms_route" and len(COLUMNS) == 35
+    assert COLUMNS[28:35] == VOICE and PHASE1[-1] == "ms_route"
 
 def test_voice_migration_idempotent(tmp_path):
     p = tmp_path / "l.db"
@@ -137,5 +137,58 @@ def test_update_voice(tmp_path):
 
 @pytest.mark.parametrize("bad", [{"answer": "x"}, {"rating": "up"}, {"id": "x"}, {}])
 def test_update_voice_rejects_other_columns(tmp_path, bad):
+    db = LogDB(tmp_path / "l.db"); a = db.add(invite_name="Ana", module="part4")
+    with pytest.raises(TypeError): db.update_voice(a, **bad)
+
+
+VIDEO = ("video_status", "ms_first_frame", "video_chunks", "video_fallback", "video_played")
+VIDEO_TYPES = {"video_status": "TEXT", "ms_first_frame": "INTEGER", "video_chunks": "INTEGER",
+               "video_fallback": "TEXT", "video_played": "INTEGER"}
+
+def _types(p):
+    with closing(sqlite3.connect(p)) as c:
+        return {r[1]: r[2] for r in c.execute("PRAGMA table_info(questions)")}
+
+def test_video_columns_appended():
+    from ask_service.logdb import VIDEO_COLUMNS
+    assert VIDEO_COLUMNS == VIDEO and COLUMNS[35:] == VIDEO and COLUMNS[28:35] == VOICE and len(COLUMNS) == 40
+
+def test_video_column_types_fresh_file(tmp_path):
+    p = tmp_path / "l.db"; LogDB(p)
+    assert {k: v for k, v in _types(p).items() if k in VIDEO} == VIDEO_TYPES
+
+def test_video_migration_idempotent(tmp_path):
+    p = tmp_path / "l.db"
+    with closing(sqlite3.connect(p)) as c:
+        c.execute("CREATE TABLE questions (id TEXT PRIMARY KEY, %s)" % ", ".join(f"{n} TEXT" for n in COLUMNS[1:35]))
+        c.execute("INSERT INTO questions (id, invite_name, voice_status) VALUES ('x', 'Ana', 'ok')"); c.commit()
+    LogDB(p); db = LogDB(p)
+    with closing(sqlite3.connect(p)) as c:
+        assert [r[1] for r in c.execute("PRAGMA table_info(questions)")] == list(COLUMNS)
+    assert {k: v for k, v in _types(p).items() if k in VIDEO} == VIDEO_TYPES
+    r = db.recent()[0]
+    assert (r["invite_name"], r["voice_status"]) == ("Ana", "ok") and all(r[c] is None for c in VIDEO)
+
+def test_update_video(tmp_path):
+    db = LogDB(tmp_path / "l.db"); a = db.add(invite_name="Ana", module="part4")
+    assert db.update_video(a, video_status="ok", ms_first_frame=4310, video_chunks=12) is True
+    assert db.update_video(a, video_played=2) is True
+    assert db.update_video(a, video_fallback="media_error") is True
+    r = db.recent()[0]
+    assert tuple(r[c] for c in VIDEO) == ("ok", 4310, 12, "media_error", 2) and type(r["video_played"]) is int
+    assert db.update_video(a, ms_first_frame=0) is True and db.recent()[0]["ms_first_frame"] == 0
+    assert db.update_video("nope", video_status="ok") is False
+    db.add(invite_name="Bo", module="part4", video_status="off_setting")
+    assert db.recent()[0]["video_status"] == "off_setting"
+
+@pytest.mark.parametrize("bad", [{"voice_status": "ok"}, {"answer": "x"}, {"rating": "up"}, {"id": "x"}, {"ts": "x"}, {},
+                                 {"video_status": "ok", "spoken": "x"}])
+def test_update_video_rejects_other_columns(tmp_path, bad):
+    db = LogDB(tmp_path / "l.db"); a = db.add(invite_name="Ana", module="part4")
+    with pytest.raises(TypeError): db.update_video(a, **bad)
+    assert db.recent()[0]["video_status"] is None
+
+@pytest.mark.parametrize("bad", [{"video_status": "ok"}, {"video_played": 1}])
+def test_update_voice_rejects_video_columns(tmp_path, bad):
     db = LogDB(tmp_path / "l.db"); a = db.add(invite_name="Ana", module="part4")
     with pytest.raises(TypeError): db.update_voice(a, **bad)

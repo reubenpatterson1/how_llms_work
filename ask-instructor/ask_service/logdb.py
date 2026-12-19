@@ -12,10 +12,12 @@ COLUMNS = ("id", "ts", "invite_name", "learner", "module", "source", "slide_id",
            "retried", "leaked", "basis", "route_status", "route_parts", "parts_used", "budget", "shrinks", "ms_route")
 VOICE_COLUMNS = ("spoken", "voice_status", "voice_retried", "voice_shortened", "ms_rewrite", "ms_first_chunk",
                  "voice_played")
-COLUMNS = COLUMNS + VOICE_COLUMNS
+VIDEO_COLUMNS = ("video_status", "ms_first_frame", "video_chunks", "video_fallback", "video_played")
+COLUMNS = COLUMNS + VOICE_COLUMNS + VIDEO_COLUMNS
 
 _INTEGER = {"stage", "in_scope", "ms_stt", "ms_pick", "ms_answer", "ms_total", "retried", "leaked", "shrinks", "ms_route",
-            "voice_retried", "voice_shortened", "ms_rewrite", "ms_first_chunk", "voice_played"}
+            "voice_retried", "voice_shortened", "ms_rewrite", "ms_first_chunk", "voice_played",
+            "ms_first_frame", "video_chunks", "video_played"}
 _BOOLEAN = ("in_scope", "retried", "leaked", "voice_retried", "voice_shortened")
 _JSON = ("citations", "route_parts", "parts_used")
 
@@ -75,6 +77,16 @@ class LogDB:
     def update_voice(self, row_id: str, **fields) -> bool:
         if not fields or any(key not in VOICE_COLUMNS for key in fields):
             raise TypeError("update_voice needs one or more voice columns")
+        values = [int(v) if isinstance(v, bool) else v for v in fields.values()]
+        sql = "UPDATE questions SET %s WHERE id = ?" % ", ".join(f"{key} = ?" for key in fields)
+        with self._lock, closing(self._connect()) as conn:
+            cur = conn.execute(sql, [*values, row_id])
+            conn.commit()
+            return cur.rowcount == 1
+
+    def update_video(self, row_id: str, **fields) -> bool:
+        if not fields or any(key not in VIDEO_COLUMNS for key in fields):
+            raise TypeError("update_video needs one or more video columns")
         values = [int(v) if isinstance(v, bool) else v for v in fields.values()]
         sql = "UPDATE questions SET %s WHERE id = ?" % ", ".join(f"{key} = ?" for key in fields)
         with self._lock, closing(self._connect()) as conn:
