@@ -204,7 +204,7 @@ def test_evaluate_all_pass_pending_then_pass():
     r = res["ditto/trt"]
     assert r["verdict"] == "PENDING"
     assert r["slots"] == 3
-    assert "c3 speed>=1.0 PASS min=1.50 n=9" in evaluate.format_report(res).splitlines()
+    assert "c3 speed>=1.0 PASS min=1.500 n=9" in evaluate.format_report(res).splitlines()
     res = evaluate.evaluate(recs, {"ditto/trt"})
     assert res["ditto/trt"]["verdict"] == "PASS"
     assert res["ditto/trt"]["look"].status == "PASS"
@@ -322,3 +322,108 @@ def test_bench_sources_are_python_310_and_stdlib_at_import():
     r = subprocess.run([sys.executable, "-c", PROG], cwd=BENCH,
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+# ---- fix round 1 ----
+
+def _set_last(recs, **over):
+    recs[-1].update(over)
+    return recs
+
+
+def _all_fail(res, key, c):
+    assert statuses(res, key, c) == ["FAIL"] * 3 or "FAIL" in statuses(res, key, c)
+
+
+@pytest.mark.parametrize("field,idx", [("speed", 0), ("first_frame_ms", 1)])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), "x", True])
+@pytest.mark.parametrize("pos", ["first", "last"])
+def test_non_finite_metrics_never_pass(field, idx, bad, pos):
+    key = "ditto/trt"
+    c3 = run_set(key, 3, "r3")
+    c3[0 if pos == "first" else -1][field] = bad
+    recs = run_set(key, 1, "r1") + run_set(key, 2, "r2") + c3
+    res = evaluate.evaluate(recs, {key})
+    assert res[key]["checks"][3][idx].status == "FAIL"
+    assert res[key]["checks"][3][idx].detail == "no measure"
+    assert res[key]["slots"] == 2
+
+
+def test_non_finite_start_buffer_fails():
+    key = "ditto/trt"
+    recs = run_set(key, 1, "r1")
+    for r in recs:
+        if r["clip"] == "in_45":
+            r["start_buffer_ms"] = float("nan")
+    res = evaluate.evaluate(recs, set())
+    assert res[key]["checks"][1][2].status == "FAIL"
+
+
+def test_read_jsonl_rejects_nan_constants(tmp_path):
+    f = tmp_path / "n.jsonl"
+    f.write_text('{"speed": NaN}\n')
+    with pytest.raises(ValueError) as e:
+        common.read_jsonl([f])
+    assert ":1:" in str(e.value)
+    f.write_text('{"speed": Infinity}\n')
+    with pytest.raises(ValueError):
+        common.read_jsonl([f])
+    assert evaluate.main([str(f)]) == 2
+
+
+@pytest.mark.parametrize("status", ["timeout", "failed", None])
+def test_only_ok_status_counts(status):
+    key = "ditto/trt"
+    recs = run_set(key, 1, "r1")
+    if status is None:
+        del recs[0]["status"]
+    else:
+        recs[0]["status"] = status
+    res = evaluate.evaluate(recs, set())
+    assert [c.status for c in res[key]["checks"][1]] == ["FAIL"] * 3
+    assert [c.detail for c in res[key]["checks"][1]] == ["error"] * 3
+    assert res[key]["slots"] == 0
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["slot", "run_id", "clip", "concurrency", "model", "status", "variant", "mode"],
+)
+def test_cli_missing_required_key_exits_2(tmp_path, capsys, missing):
+    f = tmp_path / "m.jsonl"
+    recs = full()
+    for r in recs:
+        common.append_jsonl(f, r)
+    lines = f.read_text().splitlines()
+    d = json.loads(lines[1])
+    del d[missing]
+    lines[1] = json.dumps(d)
+    f.write_text("\n".join(lines) + "\n")
+    assert evaluate.main([str(f)]) == 2
+    err = capsys.readouterr().err
+    assert ":2:" in err and missing in err
+    assert "Traceback" not in err
+
+
+def test_boundaries_exact():
+    key = "ditto/trt"
+
+    def st(**over):
+        return statuses(evaluate.evaluate(run_set(key, 1, "r1", **over), set()), key, 1)
+
+    assert st(speed=1.0)[0] == "PASS"
+    assert st(speed=0.999)[0] == "FAIL"
+    assert st(first_frame_ms=1000)[1] == "PASS"
+    assert st(first_frame_ms=1001)[1] == "FAIL"
+    assert st(start_buffer_ms=2000)[2] == "PASS"
+    assert st(start_buffer_ms=2001)[2] == "FAIL"
+    res = evaluate.evaluate(run_set(key, 1, "r1", speed=0.995), set())
+    assert res[key]["checks"][1][0].detail == "min=0.995 n=3"
+
+
+@pytest.mark.parametrize("out", ["[N/A], [N/A], [N/A], [N/A]\n", "NVIDIA L40S, 550\n", "NVIDIA L40S, 550.54, 8.9, [N/A]\n"])
+def test_host_record_tolerates_bad_smi(out):
+    rec = common.host_record(run=lambda cmd, **kw: FakeRun(out), env={})
+    assert set(rec) == HOST_KEYS
+    assert rec["gpu_mem_mib"] is None
+    assert rec["gpu_count"] == 1

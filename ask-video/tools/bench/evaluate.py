@@ -1,4 +1,5 @@
 import argparse
+import math
 import sys
 from dataclasses import dataclass
 
@@ -21,12 +22,17 @@ class Check:
     detail: str
 
 
+def _num(v):
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(v))
+
+
 def _complete(recs, c):
     if not recs:
         return False
     groups = {}
     for r in recs:
-        groups.setdefault((r["run_id"], r["clip"]), []).append(r["slot"])
+        groups.setdefault((r.get("run_id"), r.get("clip")), []).append(r.get("slot"))
     for slots in groups.values():
         if len(slots) != c or set(slots) != set(range(c)):
             return False
@@ -37,7 +43,7 @@ def _complete(recs, c):
 
 
 def _max_check(name, values, limit):
-    if any(v is None for v in values):
+    if not values or not all(_num(v) for v in values):
         return Check(name, "FAIL", "no measure")
     m = max(values)
     return Check(name, "PASS" if m <= limit else "FAIL", f"max={m}ms")
@@ -46,22 +52,22 @@ def _max_check(name, values, limit):
 def _checks(recs, c):
     if not _complete(recs, c):
         return [Check(n, "FAIL", "missing") for n in NAMES]
-    statuses = {r["status"] for r in recs}
+    statuses = {r.get("status") for r in recs}
     if "skipped" in statuses:
         return [Check(n, "FAIL", "skipped") for n in NAMES]
-    if "error" in statuses:
+    if statuses != {"ok"}:
         return [Check(n, "FAIL", "error") for n in NAMES]
-    speeds = [r["speed"] for r in recs]
-    if any(s is None for s in speeds):
+    speeds = [r.get("speed") for r in recs]
+    if not all(_num(s) for s in speeds):
         c0 = Check(NAMES[0], "FAIL", "no measure")
     else:
         lo = min(speeds)
         c0 = Check(NAMES[0], "PASS" if lo >= SPEED_MIN else "FAIL",
-                   f"min={lo:.2f} n={len(speeds)}")
-    c1 = _max_check(NAMES[1], [r["first_frame_ms"] for r in recs],
+                   f"min={lo:.3f} n={len(speeds)}")
+    c1 = _max_check(NAMES[1], [r.get("first_frame_ms") for r in recs],
                     FIRST_FRAME_MAX_MS)
     c2 = _max_check(NAMES[2],
-                    [r["start_buffer_ms"] for r in recs
+                    [r.get("start_buffer_ms") for r in recs
                      if r["clip"] == START_BUFFER_CLIP],
                     START_BUFFER_MAX_MS)
     return [c0, c1, c2]

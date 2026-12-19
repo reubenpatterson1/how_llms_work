@@ -29,6 +29,14 @@ def append_jsonl(path, record):
         f.write(line)
 
 
+STREAM_REQUIRED = ("model", "variant", "mode", "concurrency", "run_id",
+                   "clip", "slot", "status")
+
+
+def _bad_constant(name):
+    raise ValueError(f"non-finite constant {name}")
+
+
 def read_jsonl(paths):
     out = []
     for path in paths:
@@ -37,9 +45,16 @@ def read_jsonl(paths):
                 if not line.strip():
                     continue
                 try:
-                    out.append(json.loads(line))
+                    rec = json.loads(line, parse_constant=_bad_constant)
                 except ValueError:
                     raise ValueError(f"{path}:{lineno}: bad JSON") from None
+                if not isinstance(rec, dict):
+                    raise ValueError(f"{path}:{lineno}: bad JSON")
+                if rec.get("kind") == "stream":
+                    for k in STREAM_REQUIRED:
+                        if k not in rec:
+                            raise ValueError(f"{path}:{lineno}: missing key {k}")
+                out.append(rec)
     return out
 
 
@@ -90,9 +105,17 @@ def host_record(run=subprocess.run, env=os.environ):
     gpu = driver = cap = mem = None
     count = None
     if rows:
-        gpu, driver, cap, mem = rows[0][:4]
-        mem = int(mem)
         count = len(rows)
+
+        def col(i):
+            v = rows[0][i] if len(rows[0]) > i else None
+            return None if v is None or v.startswith("[") else v
+
+        gpu, driver, cap = col(0), col(1), col(2)
+        try:
+            mem = int(col(3))
+        except (TypeError, ValueError):
+            mem = None
     return {
         "kind": "host",
         "python": platform.python_version(),
