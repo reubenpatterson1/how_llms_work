@@ -540,12 +540,12 @@ Reason: Phase 2's local commits are not on `main` yet, and stacking keeps every 
 
 Anything that changes behaviour comes back to this design.
 
-## 17. Open questions for the owner
+## 17. Owner decisions (answered 2026-12-19)
 
-1. **Account, VPC, and who creates the instance.** Same VPC and AZ as the ask host (recommended)? Claude cannot create it.
-2. **Schedule and budget.** Class hours only (about $490 a month) or always on (about $1,640)? Manual start, or a scheduler you set up? Both figures are to verify.
-3. **Idle-loop source.** Default: rendered by the winning model from `me.jpg` with 8 s of silence, then forward plus reverse. Alternative: a 10 s clip of you sitting still on a webcam.
-4. **After B0.** Do you accept the look (teeth, expression, head motion)? If only 2 streams reach real time, do you accept that a third simultaneous learner gets audio-only?
+1. **Account, VPC, and who creates the instance.** Region **us-west-2**, where multi-GPU capacity was available on the last attempt. Same VPC and AZ as the ask host remains the recommendation, to be confirmed when the instance is created. The owner creates it; Claude cannot, and never changes security groups.
+2. **Schedule and budget.** **Always on, manual turn-down** when testing is completed (about $1,640 a month while it runs; to verify). No scheduler for now.
+3. **Idle-loop source.** **Rendered by the winning model from `me.jpg` with silent audio**, then forward plus reverse (the default).
+4. **After B0.** Still open: whether the owner accepts the look (teeth, expression, head motion). **Decided:** if only 2 streams reach real time, a third simultaneous learner getting **audio-only is acceptable**.
 
 ## 18. Review log
 
