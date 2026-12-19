@@ -219,8 +219,9 @@ def test_timeouts_by_route(client, env, calls):
     assert calls.last.timeout == (3, 60)
     client.post("/api/ask/transcribe?module=part4", data=b"abc")
     assert calls.last.timeout == (3, 60)
-    for name, method in [("healthz", "get"), ("log", "get"), ("feedback", "post"), ("speech", "get")]:
+    for name, method in [("healthz", "get"), ("log", "get"), ("feedback", "post"), ("speech", "get"), ("video", "get")]:
         getattr(client, method)(f"/api/ask/{name}")
+        assert calls.last.url.endswith("/" + name)
         assert calls.last.timeout == (3, 5)
 
 
@@ -275,3 +276,44 @@ def test_speech_slice_from_param_passes(client, env, calls):
     r = client.get("/api/ask/speech?id=abc&from=48000", headers={"X-Ask-Invite": "CODE"})
     assert (r.status_code, r.data, r.headers["Content-Type"], r.headers["Cache-Control"]) == (200, b"\x01\x00\x02\x00", "application/octet-stream", "no-store")
     assert calls.last.params == [("id", "abc"), ("from", "48000")]
+
+
+def test_allowed_is_exact():
+    from architect.ask_relay import ALLOWED
+    assert ALLOWED == {"me": "GET", "log": "GET", "healthz": "GET", "transcribe": "POST", "answer": "POST",
+                       "feedback": "POST", "speech": "GET", "video": "GET"}
+
+
+def test_video_relayed_binary_byte_for_byte(client, env, calls):
+    body = bytes(range(256)) * 400
+    calls.reply(200, body, "video/mp4")
+    r = client.get("/api/ask/video?id=abc&from=1&to=3",
+                   headers={"X-Ask-Invite": "CODE", "X-Video-Key": "SENTINEL_NOT_A_REAL_KEY_000"})
+    assert (r.status_code, r.data, r.headers["Content-Type"], r.headers["Cache-Control"]) == (200, body, "video/mp4", "no-store")
+    c = calls.last
+    assert (c.method, c.url, c.timeout, c.params) == ("GET", "https://box.test:8443/video", (3, 5), [("id", "abc"), ("from", "1"), ("to", "3")])
+    assert c.headers == {"X-Ask-Key": "SERVICE-KEY-123", "X-Ask-Invite": "CODE"}
+
+
+def test_video_status_markers_idle_and_gone_pass_through(client, env, calls):
+    calls.reply(200, b'{"state": "pending", "chunks": 0, "chunk_ms": 1000, "mime": null, "done": false}', "application/json")
+    r = client.get("/api/ask/video?id=abc&p=1&fb=wait")
+    assert r.get_json() == {"state": "pending", "chunks": 0, "chunk_ms": 1000, "mime": None, "done": False}
+    assert calls.last.params == [("id", "abc"), ("p", "1"), ("fb", "wait")]
+    client.get("/api/ask/video?idle=1"); assert calls.last.params == [("idle", "1")]
+    calls.reply(404, b'{"error": "gone"}', "application/json")
+    r = client.get("/api/ask/video?id=abc&from=0&to=1"); assert (r.status_code, r.get_json()) == (404, {"error": "gone"})
+
+
+def test_video_worst_case_body_passes(client, env, calls):
+    body = b"\x00\x01" * (4 * 1024 * 1024)
+    calls.reply(200, body, "video/mp4")
+    r = client.get("/api/ask/video?id=abc&from=0&to=9")
+    assert r.status_code == 200 and len(r.data) == 8 * 1024 * 1024 and r.data == body
+
+
+def test_video_post_and_video_pcm_not_relayed(client, env, calls):
+    for method, path in [("post", "/api/ask/video"), ("get", "/api/ask/video-pcm?id=abc&from=0"),
+                         ("post", "/api/ask/video-pcm"), ("get", "/api/ask/video_pcm")]:
+        assert getattr(client, method)(path, headers={"X-Video-Key": "SENTINEL_NOT_A_REAL_KEY_000"}).status_code == 404
+    assert calls.count == 0
