@@ -84,6 +84,10 @@ export function pickMime(isSupported) {
   return ''
 }
 
+export function setCaptureSession(nav) {
+  try { if (nav && nav.audioSession) nav.audioSession.type = 'play-and-record' } catch { /* not supported */ }
+}
+
 export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeoutMs, answerTimeoutMs = LIMITS.answerTimeoutMs }) {
   async function call(url, init, ms = timeoutMs, as = 'json') {
     const ctl = new AbortController()
@@ -944,6 +948,7 @@ export function mount(doc, win, boot) {
   function probeMic() {
     let p
     try {
+      setCaptureSession(win.navigator)
       p = win.navigator.mediaDevices.getUserMedia({ audio: true })
     } catch {
       applyMicRefused()
@@ -956,6 +961,7 @@ export function mount(doc, win, boot) {
     const s = { stream: null, recorder: null, chunks: [], failed: false }
     session = s
     s.pending = (async () => {
+      setCaptureSession(win.navigator)
       const stream = await win.navigator.mediaDevices.getUserMedia({ audio: true })
       s.stream = stream
       try {

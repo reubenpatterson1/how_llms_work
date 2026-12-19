@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import {
+  setCaptureSession,
   LIMITS, TEXT, errorMessage, readStage, panelWidth, pickMime, createApi, createHold, createChat,
   subText, introText, answerExtras, mount,
   pcmToInt16, autoplaySetting, streamSpeech, createPlayer,
@@ -442,6 +443,14 @@ describe('createPlayer', () => {
     createPlayer({ api: {}, makeContext: () => fakeCtx('running'), setTimer: setTimeout, clearTimer: clearTimeout, nav }).prime(); expect(nav.audioSession.type).toBe('playback')
     const bad = { get audioSession() { throw new Error('x') } }
     expect(() => createPlayer({ api: {}, makeContext: () => fakeCtx('running'), setTimer: setTimeout, clearTimer: clearTimeout, nav: bad }).prime()).not.toThrow()
+  })
+  it('setCaptureSession sets play-and-record and never throws', () => {
+    const nav = { audioSession: { type: 'playback' } }
+    setCaptureSession(nav); expect(nav.audioSession.type).toBe('play-and-record')
+    expect(() => setCaptureSession(null)).not.toThrow()
+    expect(() => setCaptureSession({})).not.toThrow()
+    const bad = { get audioSession() { throw new Error('x') } }
+    expect(() => setCaptureSession(bad)).not.toThrow()
   })
   it('a buffer failure resets the button', async () => {
     const ctx = fakeCtx('running'); ctx.createBuffer = () => { throw new Error('bad') }
