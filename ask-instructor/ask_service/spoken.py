@@ -30,6 +30,7 @@ STARTERS = frozenset(
     "Before, First, Next, Finally, Just, Over, One".split(", ")
 )
 ALWAYS_OK = frozenset({"I", "I'm", "I'd", "I'll", "OK", "Okay"})
+PLAIN_OPENER_RE = re.compile(r"[A-Z][a-z]+(?:-[a-z]+)*")
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _NEWLINE_RE = re.compile(r"\s*[\r\n]+\s*")
@@ -112,11 +113,12 @@ def _names_ok(body: str, reference: str) -> bool:
             tok = m.group(0).rstrip(".")
             initial = i == 0
             upper = tok[0].isupper()
+            plain_opener = initial and PLAIN_OPENER_RE.fullmatch(tok) is not None and sent[m.end():m.end() + 1] not in ("'", "’")
             flagged = (
                 any(c.isupper() for c in tok[1:])
                 or any(c.isdigit() for c in tok)
                 or (upper and not initial)
-                or (initial and upper and tok not in STARTERS)
+                or (initial and upper and tok not in STARTERS and not plain_opener)
             )
             known = tok.lower() in ref or (len(tok) > 2 and tok.endswith("s") and tok[:-1].lower() in ref)
             if flagged and tok not in ALWAYS_OK and not known:
