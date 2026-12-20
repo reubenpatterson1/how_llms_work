@@ -13,7 +13,8 @@ Placeholders: `<sha>` is the packed commit, `<date>` is today's date, `<ditto-py
 - Preflight on the instance:
   - `nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader` shows the L40S and `8.9`.
   - `ffmpeg -hide_banner -encoders | grep libx264` finds the encoder (imageio and the benchmark need it).
-  - `echo "FLASHHEAD_LOSSY_ACCEL=${FLASHHEAD_LOSSY_ACCEL:-unset}"`. FlashHead Pro's speed depends on this variable (upstream README: 30.6 vs 20.2 FPS). It is recorded in `host-facts.txt` and printed at the top of every matrix run; keep it identical across runs.
+  - The ffmpeg that imageio uses also has it: `$BENCH_PYTHON -c "import imageio_ffmpeg;print(imageio_ffmpeg.get_ffmpeg_exe())"` (run it with the FlashHead and the Ditto interpreters), then `<that path> -hide_banner -encoders | grep libx264`.
+  - `echo "FLASHHEAD_LOSSY_ACCEL=${FLASHHEAD_LOSSY_ACCEL:-unset}"`. FlashHead Pro's speed depends on this variable (upstream README: 30.6 vs 20.2 FPS); the baseline run leaves it unset (see step 7). It is recorded in `host-facts.txt` and printed at the top of every matrix run; keep it identical across runs.
   - `nvidia-smi` lists no stray python processes. Kill leftovers before every run: benchmark child processes can outlive a dropped SSH session and keep holding GPU memory.
 
 ## 1. Pack (Claude locally, after your go; then you copy)
@@ -21,6 +22,7 @@ Placeholders: `<sha>` is the packed commit, `<date>` is today's date, `<ditto-py
 Claude, in the repository:
 
 ```
+mkdir -p .claude/ask-video-work
 git archive --format=tar -o .claude/ask-video-work/bench-<sha>.tar <sha> ask-video
 cd .claude/ask-video-work && shasum -a 256 bench-<sha>.tar > bench-<sha>.tar.sha256
 ```
@@ -35,15 +37,58 @@ cd /mnt/video/bench/<sha>/ask-video/tools/bench
 
 ## 2. Environments
 
-- Ditto: a conda env with Python 3.10 per the upstream README (`tensorrt==8.6.1`). Clone `antgroup/ditto-talkinghead` and download the HF checkpoints into `/mnt/video/models/`.
-- FlashHead: Python 3.10 with `torch==2.7.1` and `torchvision==0.22.1` from the cu128 index, `flash_attn==2.8.0.post2`, and the `SoulX-FlashHead-1_3B` and `wav2vec2-base-960h` weights. Put the weights under `<repo>/models/`, or export `FLASHHEAD_CKPT` and `FLASHHEAD_WAV2VEC` as absolute paths.
-- Any HF login is interactive and is never written to a file.
-- `FLASHHEAD_REPO`, `FLASHHEAD_CKPT`, `FLASHHEAD_WAV2VEC` and every `DITTO_*` path must be ABSOLUTE paths.
-- Afterwards: `export HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES=0`.
+All locations are absolute and match step 3. Set them first (they are repeated in step 3):
+
+```
+export DITTO_REPO=/mnt/video/models/ditto-talkinghead
+export FLASHHEAD_REPO=/mnt/video/models/SoulX-FlashHead
+mkdir -p /mnt/video/models
+```
+
+Tools: `sudo apt-get update && sudo apt-get install -y git git-lfs ffmpeg tmux`. Check that conda exists with `conda --version`; if not (the Deep Learning AMI may not ship it), install Miniconda from the official installer into `/mnt/video/miniconda3` and run `/mnt/video/miniconda3/bin/conda init bash`, then open a new shell.
+
+Ditto (Python 3.10, `tensorrt==8.6.1` per the upstream README):
+
+```
+git lfs install
+git clone https://github.com/antgroup/ditto-talkinghead "$DITTO_REPO"
+git clone https://huggingface.co/digital-avatar/ditto-talkinghead "$DITTO_REPO/checkpoints"
+cd "$DITTO_REPO" && conda env create -f environment.yaml
+conda activate ditto
+```
+
+(`ditto` is the env name in the upstream `environment.yaml`; use the name it declares if that differs. Note the interpreter with `which python` and use it as `<ditto-python>`.)
+
+Check that the checkpoints are real files and not LFS pointer stubs BEFORE the TensorRT rebuild in step 5:
+
+```
+cd "$DITTO_REPO/checkpoints" && git lfs ls-files | head
+find ditto_onnx ditto_pytorch -type f -size -1M | head   # expect no model file listed
+head -c 200 ditto_cfg/v0.4_hubert_cfg_pytorch.pkl | head -c 80   # a stub would start with "version https://git-lfs"
+```
+
+If a stub shows up, run `git lfs pull` inside `$DITTO_REPO/checkpoints`.
+
+FlashHead (Python 3.10, torch 2.7.1 on cu128, `flash_attn==2.8.0.post2`):
+
+```
+git clone https://github.com/Soul-AILab/SoulX-FlashHead "$FLASHHEAD_REPO"
+conda create -y -n flashhead python=3.10 && conda activate flashhead
+pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
+pip install -r "$FLASHHEAD_REPO/requirements.txt"
+pip install flash_attn==2.8.0.post2 --no-build-isolation
+pip install -U "huggingface_hub[cli]"
+huggingface-cli download Soul-AILab/SoulX-FlashHead-1_3B --local-dir "$FLASHHEAD_REPO/models/SoulX-FlashHead-1_3B"
+huggingface-cli download facebook/wav2vec2-base-960h --local-dir "$FLASHHEAD_REPO/models/wav2vec2-base-960h"
+```
+
+Note `which python` inside that env as `<flashhead-python>`. Any HF login is interactive and is never written to a file. To keep the weights elsewhere, export `FLASHHEAD_CKPT` and `FLASHHEAD_WAV2VEC` as absolute paths instead. If a download command differs from the upstream README (lines for the two weights), follow the README.
+
+Afterwards: `export HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES=0`.
 
 ## 3. Environment block
 
-Run the matrix inside `tmux` (or under `nohup`) so a dropped SSH session does not orphan GPU processes.
+Run everything below inside `tmux` (or under `nohup`) so a dropped SSH session does not orphan GPU processes.
 
 ```
 export BENCH_OUT=/mnt/video/bench-out/<date>
@@ -56,13 +101,14 @@ export DITTO_CFG_TRT=$DITTO_REPO/checkpoints/ditto_cfg/v0.4_hubert_cfg_trt.pkl
 export DITTO_CFG_TRT_ONLINE=$DITTO_REPO/checkpoints/ditto_cfg/v0.4_hubert_cfg_trt_online.pkl
 export DITTO_CFG_PT=$DITTO_REPO/checkpoints/ditto_cfg/v0.4_hubert_cfg_pytorch.pkl
 # DITTO_CFG_PT_ONLINE: leave unset unless an online PyTorch config exists
-export FLASHHEAD_REPO=<absolute path of the FlashHead checkout>
+export FLASHHEAD_REPO=/mnt/video/models/SoulX-FlashHead
 export DITTO_PYTHON=<ditto-python>
 export FLASHHEAD_PYTHON=<flashhead-python>
 export BENCH_PYTHON=python3
+mkdir -p "$BENCH_OUT"
 ```
 
-Check the config file names against the upstream layout of the checkpoints you downloaded. A missing path makes that variant record `skipped`, which the evaluator reports as a failure.
+A missing path makes that variant record `skipped`, which the evaluator reports as a failure.
 
 ## 4. Inputs
 
@@ -85,7 +131,7 @@ $BENCH_PYTHON prep_inputs.py --wav <w1> --wav <w2> --out "$BENCH_CLIPS"
 bash trt_rebuild.sh
 ```
 
-It refuses to run unless the GPU is sm_89 and never overwrites existing engines.
+It refuses to run unless the GPU is sm_89 and never overwrites existing engines. After a failed build, run `rm -rf "$DITTO_DATA_ROOT_TRT"` before retrying.
 
 ## 6. Dry run
 
@@ -97,13 +143,26 @@ Expect `verdict PENDING` for `fake/fake`, and `"gpu": "NVIDIA L40S"` and `"compu
 
 ## 7. Matrix (runs 1-2)
 
-Check `nvidia-smi` for stray python processes first, then, inside `tmux`:
+Check `nvidia-smi` for stray python processes first (kill leftovers), then, inside `tmux`. FlashHead Pro runs FIRST with `FLASHHEAD_LOSSY_ACCEL` unset (quality baseline):
 
 ```
-bash run_matrix.sh 2>&1 | tee "$BENCH_OUT/matrix.log"
+unset FLASHHEAD_LOSSY_ACCEL
+mkdir -p "$BENCH_OUT"
+BENCH_MODELS="flashhead/pro ditto/trt ditto/pytorch flashhead/lite" bash run_matrix.sh 2>&1 | tee "$BENCH_OUT/matrix.log"
 ```
 
 A failed run prints `run failed: ... (continuing)` and the loop goes on. The encoder probe and the evaluation run at the end.
+
+Only if Pro misses the real-time bar, re-run Pro with the accelerator into a separate folder and judge its quality by eye (step 11):
+
+```
+# TODO owner: use the FLASHHEAD_LOSSY_ACCEL value documented in the upstream README (see the upstream README)
+export FLASHHEAD_LOSSY_ACCEL=<value from the upstream README>
+BENCH_OUT=$BENCH_OUT/accel BENCH_MODELS=flashhead/pro BENCH_ENCODER=0 bash run_matrix.sh 2>&1 | tee -a "$BENCH_OUT/matrix.log"
+unset FLASHHEAD_LOSSY_ACCEL
+```
+
+**Re-runs.** `evaluate.py` reports FAIL for any failed run record forever, so after killing strays or fixing something, never re-run into the same folder: use a NEW folder (for example `BENCH_OUT=/mnt/video/bench-out/<date>-r2`, and `mkdir -p` it). `evaluate.py` accepts several results files, so a re-run folder is judged on its own with `$BENCH_PYTHON evaluate.py "$BENCH_OUT-r2/results.jsonl"`, or together with other folders by listing the files.
 
 ## 8. Optional crop check
 
@@ -115,13 +174,16 @@ BENCH_OUT=$BENCH_OUT/crop640 BENCH_SOURCE=/mnt/video/bench-in/still_640.png BENC
 
 ## 9. Cold start
 
-Stop and start the instance. Note the console start time separately (the record counts from kernel boot). Right after connecting, the shell is fresh: remount `/mnt/video` if the fstab entry did not, re-export the variables of steps 2 and 3, then for each passing variant:
+Stop and start the instance. Note the console start time separately (the record counts from kernel boot). Right after connecting, the shell is fresh: the data volume must be mounted again (fstab entry, check with `mountpoint /mnt/video`), and every exported variable is gone. Open `tmux`, re-export the variables of step 3 (including `DITTO_*`, `FLASHHEAD_*`, `BENCH_*`, `<ditto-python>` and `<flashhead-python>`) and `export HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES=0`, then go back to the scripts and run each passing variant with that model's own interpreter, and the source image:
 
 ```
-$BENCH_PYTHON run.py --model <m> --variant <v> --mode online --concurrency 3 --cold-start --out "$BENCH_OUT"
+cd /mnt/video/bench/<sha>/ask-video/tools/bench
+"$DITTO_PYTHON" run.py --model ditto --variant trt --mode online --concurrency 3 --cold-start --source "$BENCH_SOURCE" --out "$BENCH_OUT"
+"$FLASHHEAD_PYTHON" run.py --model flashhead --variant lite --mode online --concurrency 3 --cold-start --source "$BENCH_SOURCE" --out "$BENCH_OUT"
+"$FLASHHEAD_PYTHON" run.py --model flashhead --variant pro --mode online --concurrency 3 --cold-start --source "$BENCH_SOURCE" --out "$BENCH_OUT"
 ```
 
-(Use `$DITTO_PYTHON` or `$FLASHHEAD_PYTHON` for that model.)
+Run only the lines of the variants that passed (use `ditto --variant pytorch` with `$DITTO_PYTHON` if that one passed). `--source` is required; without it the run exits with code 2.
 
 ## 10. Optional runs 3-4
 
@@ -171,7 +233,8 @@ Copy only `results.jsonl`, the evaluate output, `host-facts.txt` and the two loc
 
 ```
 find /mnt/video/bench-in -type f -exec shred -u {} + && rm -rf /mnt/video/bench-in
-rm -rf "$BENCH_OUT/review" "$BENCH_OUT/blind" /tmp/bench-ditto-*
+rm -rf "$BENCH_OUT/review" "$BENCH_OUT/blind" /tmp/bench-ditto-* /tmp/bench-flashhead-*
+rm -f <the MuseTalk and LTX output media (they show your face)>
 ```
 
 Delete the laptop copy of the pairs after the verdict. Snapshot the data volume.

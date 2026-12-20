@@ -192,7 +192,8 @@ def test_offline_and_wav_and_cold_start(tmp_path):
     assert len(s) == 1 and s[0]["clip"] == "pilot" and s[0]["status"] == "ok"
     assert s[0]["mode"] == "offline"
     r = run_bench(tmp_path, ["--model", "fake", "--variant", "fake",
-                             "--cold-start", "--out", str(tmp_path / "out")])
+                             "--cold-start", "--source", str(src),
+                             "--out", str(tmp_path / "out")])
     assert r.returncode == 0, r.stderr
     cs = [x for x in records(tmp_path) if x["kind"] == "cold_start"]
     assert len(cs) == 1 and cs[0]["status"] == "ok"
@@ -212,6 +213,14 @@ def test_run_refusals(tmp_path):
     (tmp_path / "clips" / "in_45.wav").unlink()
     r = run_bench(tmp_path, a)
     assert r.returncode == 2 and "missing clip in_45.wav" in r.stderr
+
+
+def test_cold_start_requires_source(tmp_path):
+    r = run_bench(tmp_path, ["--model", "fake", "--variant", "fake",
+                             "--cold-start", "--out", str(tmp_path / "out")])
+    assert r.returncode == 2
+    assert "--source is required" in r.stderr
+    assert len(r.stderr.strip().splitlines()) == 1
 
 
 def test_prep_inputs(tmp_path):

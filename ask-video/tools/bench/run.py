@@ -117,8 +117,9 @@ def parse_args(argv):
     g.add_argument("--cold-start", action="store_true")
     ap.add_argument("--render-out")
     a = ap.parse_args(argv)
-    if not a.cold_start and not a.source:
-        ap.error("--source is required")
+    if not a.source:
+        print("--source is required", file=sys.stderr)
+        raise SystemExit(2)
     if a.render_out and a.concurrency != 1:
         print("--render-out needs --concurrency 1", file=sys.stderr)
         raise SystemExit(2)
