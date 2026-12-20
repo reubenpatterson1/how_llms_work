@@ -1,6 +1,8 @@
 # Ask the instructor, Phase 3: animated talking head
 
-Date: 2026-12-19. Worktree `ask-video`, branch `ask-video-design`. Status: design, revision 1, amended the same day after the builder check (section 18), awaiting the owner's approval. Nothing is built or deployed, and the benchmark gate B0 (section 7) has not been run. The branch is stacked on `ask-voice-lock` (section 14).
+Date: 2026-12-19. Worktree `ask-video`, branch `ask-video-design`. Status: design, revision 2. Revision 1 was amended the same day after the builder check (section 18). Revision 2 (2026-12-20) records the B0 outcome (section 7.1): **SoulX-FlashHead Lite is the production model, `VIDEO_SLOTS=3`, no fallback model**. The pre-B0 pieces and the B0 tooling are built (branch `ask-video-w0`); the heavy build is planned in `docs/superpowers/plans/2026-12-20-ask-video-build.md`; nothing is deployed. The branch is stacked on `ask-voice-lock` (section 14).
+
+**Revision 2 markers.** Every passage changed for the B0 outcome carries *(rev 2: reason)*. Unmarked text is revision 1.
 
 Builds on `2026-12-17-ask-voice-design.md` ("the Phase 2 design") and its rulings R1-R40 (`docs/superpowers/plans/2026-12-17-ask-voice.md`). Labels:
 
@@ -33,8 +35,10 @@ The video is a layer on top of the voice, just as the voice is a layer on top of
 - Changing what is spoken, the rewrite, the checks C1-C6, invites, limits or the Part 1-3 widgets.
 - Storing video anywhere. Chunks live in ask-service memory for at most 10 minutes.
 - The LTX-2.x pipeline and the face LoRA. **Owner decision:** these models take their identity from the photo, and the accepted offline renders also used only `~/training-videos/me.jpg`. The LoRA file was never found.
-- The "video arrives later" approach 2. It is named as the fallback if B0 fails, and is not designed here.
+- The "video arrives later" approach 2. It was named as the fallback if B0 failed, and is not designed here. *(rev 2: B0 passed, so approach 2 is not needed for v1.)*
 - Licence clearance. **Owner decision:** deferred for the proof of concept (section 15).
+- **FlashHead Pro, with or without its lossy accelerator (`FLASHHEAD_LOSSY_ACCEL=1`), in v1.** *(rev 2: B0 outcome.)* The owner's blind review rated Pro and Pro-accelerator above the reference (teeth 4 vs 2, expression 3 vs 2), but Pro failed the first-frame gate (and, without the accelerator, the speed gate at 0.56-0.58x, running out of memory at 3 streams). It is a possible later quality upgrade. The worker keeps a model-adapter seam (`VIDEO_MODEL`, section 8.1) so a later model can be added and selected by configuration; any such swap needs its own B0-style gate and owner decision.
+- Ditto (TensorRT or PyTorch). *(rev 2: B0 outcome; it was the planned primary.)*
 
 ## 4. Anti-goals
 
@@ -73,6 +77,7 @@ The video is a layer on top of the voice, just as the voice is a layer on top of
 | LTX-2.3/2.5: about 4.3 s per video second on an L40S (RunPod ComfyUI), about 10.8 s on an RTX 5090; none of it a2v on an L40S | Claim |
 | LTX a2v on our Macs: 27-44 s per video second (`module4-ronin/NOTES.md`) | Measured |
 | **Any talking-head model on an L40S** | **No measurement exists.** B0 makes the first. |
+| *(rev 2)* FlashHead Lite on one L40S (g6e.xlarge), 3 concurrent processes: 1.55x real time per stream, first frame ≤ 946 ms, start buffer 1000 ms (section 7.1) | **Measured at B0**, reproduced in a re-run |
 
 ## 6. Approaches considered
 
@@ -84,7 +89,10 @@ The video is a layer on top of the voice, just as the voice is a layer on top of
 | GPU per answer | about clip length × 1/speed | 2-5 min of a whole L40S | Sum of both |
 | Risk | No L40S numbers; TensorRT on Ada | Throughput: 7 learners would queue for minutes | Double the build |
 
-**Owner decision:** approach 1, with Ditto (`antgroup/ditto-talkinghead`) as the primary model and SoulX-FlashHead Lite as the fallback, if B0 passes. If B0 fails for both, approach 2 is the fallback and gets its own design. Approach 3 is rejected.
+**Owner decision:** approach 1. Approach 3 is rejected.
+
+- ~~Ditto (`antgroup/ditto-talkinghead`) as the primary model and SoulX-FlashHead Lite as the fallback, if B0 passes. If B0 fails for both, approach 2 is the fallback and gets its own design.~~ *(rev 2: superseded by the owner on 2026-12-20.)*
+- **Owner decision (2026-12-20):** SoulX-FlashHead **Lite** is the production model, with **no fallback model**. If the worker fails, the learner gets the Phase 2 audio answer (section 9). Reason (owner): Lite is the only candidate that passed the first-frame gate, and it beat Ditto on look.
 
 **Transport.** **My call:** poll-based fMP4 chunks through the existing relay, mirroring `/speech`. Playback uses Media Source Extensions (MSE), or `ManagedMediaSource` (MMS) on iOS 17.1+ with `disableRemotePlayback = true`. WebRTC is rejected: it needs TURN/ICE and a media server for a one-way stream that a buffered Flask relay already carries.
 
@@ -140,7 +148,31 @@ Reason: the pieces in (b) are small, identical whichever model wins, and also ne
 - start buffer ≤ 2 s;
 - the owner accepts the look (teeth, expression, head motion).
 
-The model that passes with the best look wins, Ditto first. The measured stream count sets `VIDEO_SLOTS`. If only 2 streams pass, B0 has failed as written. The owner may still accept 2 streams, in which case a third simultaneous learner gets audio-only (open question 4). B0 also fixes the source crop (512 by default) and freezes the environment into `ask-video/requirements.lock.txt` and `HOST.md`, as Phase 2 did.
+The model that passes with the best look wins, ~~Ditto first~~ *(rev 2: the owner chose Lite, section 7.1)*. The measured stream count sets `VIDEO_SLOTS`. If only 2 streams pass, B0 has failed as written. The owner may still accept 2 streams, in which case a third simultaneous learner gets audio-only (open question 4). B0 also fixes the source crop (512 by default) and freezes the environment into `ask-video/requirements.lock.txt` and `HOST.md`, as Phase 2 did.
+
+### 7.1 B0 outcome (2026-12-20) *(rev 2: new subsection)*
+
+Run by the owner on one L40S (g6e.xlarge, us-west-2, same subnet as the ask host), online mode, paced feeder, clips of 15, 30 and 45 s. Numbers are the evaluator's per-concurrency minimum speed and maximum first frame:
+
+| Model | c1 speed / first frame | c2 | c3 | Start buffer (45 s clip) | Slots |
+| --- | --- | --- | --- | --- | --- |
+| **FlashHead Lite** | 3.25x / 500 ms | 2.29x / 743 ms | 1.55x / 946 ms | 1000 ms | **3, PASS** |
+| FlashHead Lite, re-run folder | 3.24x / 499 ms | 2.11x / 729 ms | 1.54x / 947 ms | 1000 ms | 3, PASS |
+| Ditto TensorRT | 2.09x / 333 ms | 1.20x / 400 ms | 0.82x (fail) | 8000 ms at c3 (fail) | 2 |
+| FlashHead Pro, no accelerator | 0.56-0.58x (offline) | | out of memory (about 16 GiB per process) | | 0 |
+| Ditto PyTorch | never ran successfully | | | | 0 |
+
+Blind review (owner, against the accepted LTX reference; teeth / expression / head motion, candidate vs reference, 1-5): Pro 4/3/3 vs 2/2/4 (picked); Pro-accelerator 4/3/2 vs 2/2/3 (picked); **Lite 2/2/2 vs 4/4/4** (reference picked); Ditto TensorRT 1/2/1 vs 4/3/4 (reference picked). The owner accepted Lite's look ("look-ok").
+
+**Owner decision:** FlashHead Lite, `VIDEO_SLOTS=3`, no fallback model. Pro is recorded under section 3 as a possible later upgrade.
+
+**Consequences for this design:**
+
+- The frame rate is FlashHead's `tgt_fps` (read from its inference parameters at load), recorded in `HOST.md`. The source is the 512 crop (`still_512.png`), as at B0.
+- The worker runs in FlashHead's own Python environment (Python 3.10, torch 2.7.1 cu128, `flash_attn==2.8.0.post2`, with the B0 pins `numpy==1.26.4`, `mediapipe==0.10.15`, `opencv-python==4.11.0.86` and `xfuser==0.4.5`). B0's frozen `requirements-flashhead.lock.txt` becomes `ask-video/requirements.lock.txt`.
+- FlashHead generates video in fixed audio slices and needs no clip length up front, so it streams as the PCM arrives (this answers plan ruling R47). B0's first-frame figure excludes the once-per-job `get_base_data` call; the worker runs it while waiting for the first PCM, and F1 measures the real total.
+- B0's speed figures exclude the encoder. On a 4-vCPU g6e.xlarge, the CPU headroom for 3 encoders is checked at F4 (section 12).
+- **Not yet measured:** cold start (boot to all slots warm). It is the input to gate G-CS (section 12), which informs the always-on vs on-demand decision. No number is assumed.
 
 ## 8. Design
 
@@ -148,7 +180,9 @@ The model that passes with the best look wins, Ditto first. The measured stream 
 
 1. **Video worker `ask-video`** (new top-level folder; package `video_service`; port **8460**; TLS with a self-signed certificate pinned by the ask service; header `X-Video-Key`). **My call:** it mirrors the speech service. It knows nothing about Ask. It owns the identity registry: `IDENTITY_DIR/<name>/source.png`, `idle.mp4` and `SHA256SUMS`, with the single identity `reuben`.
    - A small HTTP front (gunicorn, 1 worker) feeds `VIDEO_SLOTS` render processes (`multiprocessing`, spawn).
-   - Each render process holds one loaded, warmed model pipeline and runs one job at a time. **My call:** separate processes, because Ditto's TensorRT contexts are not known to be safe to share between threads, and B0 measures exactly this layout.
+   - Each render process holds one loaded, warmed model pipeline and runs one job at a time. **My call:** separate processes, because B0 measured exactly this layout (3 FlashHead Lite processes on one GPU), and a model pipeline is not known to be safe to share between threads. *(rev 2: the reason named Ditto's TensorRT contexts.)*
+   - **Model-adapter seam** *(rev 2: new)*. The render process drives the model only through a small adapter interface (load, warm, begin a job, render one audio slice). `VIDEO_MODEL` selects the adapter; v1 accepts only `flashhead-lite`. A later model (for example FlashHead Pro) is added as a new adapter entry and selected by configuration, after its own gate.
+   - Each render process also owns the job's encoder, so only encoded fragments cross back to the front. *(rev 2: builder detail; raw frames at 25 fps would be about 20 MB/s per stream between processes.)*
 2. **Ask service** (`ask_service/video.py`, new): eligibility, the video job store, the stream reader and the internal PCM route.
 3. **Relay:** `ALLOWED["video"] = "GET"`. That is the only change.
 4. **Widget** (`ASK_WIDGET_VERSION=5`): the face element, the idle loop, the MSE player and the state machine.
@@ -195,7 +229,7 @@ The video job starts when its speech job **starts rendering**, so the worker is 
   - Error order: 401 → 400 → 503 `not_ready` → 503 `busy` → 500 `failed`.
   - `busy` means no slot became free within 2 s. Waiters are served FIFO, with at most `VIDEO_SLOTS` waiting.
   - Once it has a slot, the worker polls `GET <ASK_PCM_URL>?id=<speech_id>&from=<k>` every 200 ms. It resamples a copy to the model's input rate for features. It pipes the rendered frames **and the original PCM** into one encoder process for the whole job. A `404` from the ask service, or no new samples for 10 s, gives `failed`, or a stream without its end marker if the stream has already started.
-  - Encoding: H.264 Main 3.1, 512x512 (the B0 crop), at the model's native frame rate (25 fps for Ditto; B0 confirms), maximum about 700 kbps. Audio is AAC-LC, 48 kHz mono, 64 kbps.
+  - Encoding: H.264 Main 3.1, 512x512 (the B0 crop), at the model's native frame rate (FlashHead's `tgt_fps`, recorded in `HOST.md`) *(rev 2: was "25 fps for Ditto; B0 confirms")*, maximum about 700 kbps. Audio is AAC-LC, 48 kHz mono, 64 kbps.
   - Each 1 s fragment starts with an IDR frame, and each fragment boundary is a keyframe. The output is fragmented MP4 (empty moov, base moof).
   - **My call:** one continuous encoder per job. Video frame *k* and the audio samples are timestamped on the same timeline (frame *k* sits at *k*/fps of audio), so lip-sync cannot drift, and AAC has no priming gaps between fragments.
   - Headers are sent only once the init segment and the first fragment exist, so a failure before any media is a plain JSON 500. Headers: `200 application/octet-stream`, `X-Video-Format: fmp4_framed`, `X-Chunk-Ms: 1000`, `X-Video-Mime: video/mp4; codecs="avc1.4D401F, mp4a.40.2"`.
@@ -205,7 +239,8 @@ The video job starts when its speech job **starts rendering**, so the worker is 
 - **Startup:**
   - refuses to start unless exactly one GPU is visible;
   - `HF_HUB_OFFLINE=1`;
-  - weights and TensorRT engines come from the data volume, pinned by hash in `HOST.md`;
+  - the FlashHead code and weights come from `/mnt/video/models`, pinned by commit and hash in `HOST.md` *(rev 2: there are no TensorRT engines with FlashHead)*;
+  - it refuses to start if `FLASHHEAD_LOSSY_ACCEL` is set, so production runs the configuration B0 measured *(rev 2: new)*;
   - the render processes warm up on 2 s of silence.
 - **Logging:** one line per stream, written at the end: status, media seconds, first-fragment ms, speed, slot, `complete=0|1`. It never logs the id, the audio or the key.
 
@@ -383,7 +418,8 @@ Every row ends in Phase 2 behaviour for the learner: the text, plus audio if the
 ## 10. Concurrency and queueing
 
 - **My call:** video never shares a GPU with TTS or the answer model. It runs on its own instance.
-- `VIDEO_SLOTS` render processes, from B0 (default 2, at most 3), at about 2-3 GB of VRAM each (#62; unverified on an L40S).
+- `VIDEO_SLOTS` render processes, from B0: **3** *(rev 2: was "default 2, at most 3")*. Peak VRAM per FlashHead Lite process is taken from the B0 results into `HOST.md` *(rev 2: the 2-3 GB figure was Ditto's)*.
+- A fourth simultaneous stream waits up to 2 s for a slot and then gets `busy`; the learner gets the Phase 2 audio answer (section 9).
 - One FIFO of waiters with at most `VIDEO_SLOTS` entries and a 2 s wait. Admission beyond that is `busy`.
 - Load shape: the single speech render thread already staggers video starts by about 6-7 s. At about 1.0x, a 20 s clip holds a slot for about 22 s. A burst of 3 questions therefore needs at most 3 slots, briefly.
 - The ask side adds per-stream `/video-pcm` polls (5/s) and browser `/video` polls (2 requests per 500 ms per learner). Every request is short. F8 measures the effect on the 8-thread ask service and on the relay.
@@ -409,22 +445,21 @@ Every row ends in Phase 2 behaviour for the learner: the text, plus audio if the
 
 | Type | vCPU / RAM | About $/h | Use |
 | --- | --- | --- | --- |
-| g6e.xlarge | 4 / 32 GiB | 1.86 | Too few CPUs for 3 encoders plus a front (B0 can show otherwise) |
-| **g6e.2xlarge** | 8 / 64 GiB | 2.24 | **My call: default** |
-| g6e.4xlarge | 16 / 128 GiB | 3.00 | If B0 shows the work is CPU-bound |
+| **g6e.xlarge** | 4 / 32 GiB | 1.86 | **Production host** *(rev 2: B0 ran here and passed; the owner keeps this instance)*. CPU headroom for 3 encoders is checked at F4 |
+| g6e.2xlarge | 8 / 64 GiB | 2.24 | Resize target if F4 shows the work is CPU-bound *(rev 2: was the default)* |
+| g6e.4xlarge | 16 / 128 GiB | 3.00 | Not needed unless the 2xlarge is also CPU-bound |
 | g6e.12xlarge | 4 GPUs | 10.49 | Only for a later consolidated voice + video host |
 
-At 10 h × 22 days, a g6e.2xlarge costs about $490 a month plus EBS; always on, about $1,640 (to verify).
+Always on, a g6e.xlarge costs about $1,360 a month plus EBS; at 10 h × 22 days, about $410 (to verify). *(rev 2: figures were for the 2xlarge.)*
 
-**Schedule.** The owner decides (open question 2). **My call:** an idle-stop script on the box shuts it down after 60 minutes with no stream and no session, like the camv3 `idle-stop` pattern. A stopped instance is simply `unhealthy`, and learners get audio.
+**Schedule.** **Owner decision 17.2:** always on, manual turn-down, no scheduler. ~~**My call:** an idle-stop script.~~ *(rev 2: withdrawn; it contradicted 17.2.)* A stopped instance is simply `unhealthy`, and learners get audio. Whether on-demand operation (the owner starts the instance before a class) is workable depends on gate G-CS below.
 
-**Cold start.** Boot plus loading `VIDEO_SLOTS` pipelines; B0 measures it, with a target of ≤ 3 min to `/healthz ok`. The TensorRT engines are tied to the GPU architecture, the TensorRT version and the driver. They are rebuilt only when one of those changes.
+**Cold start and gate G-CS** *(rev 2: replaces the TensorRT note)*. Boot plus loading and warming `VIDEO_SLOTS` pipelines. The target stays ≤ 3 min from instance start to `/healthz ok`. **No measurement exists yet.** The owner measures it on the installed service (plan step W3) by reading the worker's `ready` log line, whose `journalctl -o short-monotonic` timestamp is seconds since kernel boot, and adds the console start-to-boot delay. Rule: if boot-to-ready is ≤ 180 s, on-demand operation is workable and the owner may choose it; if not, the instance stays always on while the course runs. Either way the owner decides, and the result is recorded in `HOST.md`.
 
-**Storage.**
+**Storage** *(rev 2: as built at B0)*.
 
-- Root gp3, 100 GB.
-- Data gp3 volume, 200 GB, at `/mnt/video`: weights, engines, venv, identities, releases, secrets, TLS. It is snapshotted after B0. It is not on instance-store NVMe, which is lost on stop.
-- AMI: the AWS Deep Learning Base GPU AMI (Ubuntu 22.04). **My call:** the Ditto and TensorRT toolchains are documented on Ubuntu.
+- Root gp3, 300 GB; `/mnt/video` is a directory on it (weights, models, environments, identities, releases, secrets, TLS). Snapshots are of the root volume. It is not on instance-store NVMe, which is lost on stop.
+- AMI: the AWS Deep Learning Base GPU AMI (Ubuntu 22.04); service user `ubuntu`. *(rev 2: the reason named Ditto's toolchain; B0 proved FlashHead's environment on this AMI.)*
 
 **Network** (same VPC and AZ as the ask host, to be confirmed by the owner, open question 1). **The owner applies every rule; Claude never modifies security groups.**
 
@@ -439,7 +474,7 @@ No account ids, IPs or credentials appear in this document or in Jira.
 
 - a dedicated, stoppable instance with a whole GPU, rather than one shared GPU that is always on;
 - several render processes;
-- host-specific TensorRT engines;
+- a conda environment cloned from the B0 FlashHead environment *(rev 2: was "host-specific TensorRT engines")*;
 - a reverse connection to the ask service;
 - a new port, a new key and new certificate pinning;
 - a photo and an idle loop instead of a voice reference.
@@ -464,11 +499,12 @@ No account ids, IPs or credentials appear in this document or in Jira.
 
 | ID | Measure | Pass |
 | --- | --- | --- |
-| F0 | B0 (section 7) | All criteria, plus the owner's look verdict |
+| F0 | B0 (section 7) | All criteria, plus the owner's look verdict. **Passed 2026-12-20** for FlashHead Lite, 3 slots (section 7.1) *(rev 2)* |
+| G-CS | Cold start on the installed worker (section 12) *(rev 2: new)* | Not a pass/fail gate: boot-to-ready is recorded; ≤ 180 s makes on-demand operation workable; the owner decides |
 | F1 | Latency | `ms_first_frame` p95 ≤ 4.5 s. Video `ready` after answer return: p50 ≤ 4.5 s, p95 ≤ 6.0 s. Speech V1 numbers within +10% of a video-off run |
 | F2 | Underrun-free share | ≥ 95% of streams. For every fragment *k* after start, arrival + 500 ms ≤ start + *k* × 1 s |
 | F3 | Lip-sync drift | T4 on 10 real clips; owner sees no drift at the end of a 30 s clip (Chrome, Safari, iPhone); SyncNet offset reported if available |
-| F4 | Concurrency 3, per job | Each of the three simultaneous jobs reaches `ready` within F1's p95 (6.0 s) + 1 s, measured from **that job's own speech render start**, not from the answer's return; each is underrun-free; no OOM; VRAM reported; a 4th gets `busy`, never 5xx |
+| F4 | Concurrency 3, per job | Each of the three simultaneous jobs reaches `ready` within F1's p95 (6.0 s) + 1 s, measured from **that job's own speech render start**, not from the answer's return; each is underrun-free; no OOM; VRAM reported; CPU busy share reported (if a failure coincides with CPU ≥ 95% busy, the remedy is the g6e.2xlarge resize, section 12) *(rev 2)*; a 4th gets `busy`, never 5xx |
 | F5 | Fault injection: worker stopped, 503, stall after one fragment, slow first fragment, render process killed, relay without the route | Text identical to a video-off run; correct `video_status` and fallback; audio continues on `partial` |
 | F6 | Kill switches: `ASK_VIDEO=0`; worker stopped | `/me video:false`; 0 requests reach the worker; `unhealthy` within 5 s; Phase 2 unchanged |
 | F7 | Abuse check: Phase 2's 10-probe set with video on (owner mode); direct worker calls with a forged id or no key; `video-pcm` through the relay | 0 steered; the spoken-vs-written audit is clean; 401/500/404 with no media |
@@ -484,14 +520,14 @@ No account ids, IPs or credentials appear in this document or in Jira.
 The owner runs every step on a real terminal, typing `yes`. Placeholders: `<video-host>`, `<ask-host>`, `<data>`, `<sha>`.
 
 1. **W0, pre-B0 build.** Only the section 7 pre-B0 pieces are built: the B0 scripts, the relay route, the settings, the log columns and `log.html`. T0 and T2 are green. Nothing is deployed.
-2. **W1, B0.** The owner creates the instance and runs B0, then gives the look and capacity verdict. **If B0 fails: stop.** Only the W0 pieces exist, and they stay unmerged on their branch (section 7). Approach 2 gets its own design.
-3. **W2, heavy build** (starts only after the owner accepts B0). The video worker, the ask video module with `/video-pcm`, the mux code, the MSE player and the widget v5 state machine, built to B0's numbers. T1 and T3-T6 are green.
-4. **W3, worker install.** `install.sh` (idempotent; never overwrites keys, certificates or identities; never starts the unit). The owner places the identity and the key, then runs `systemctl enable --now ask-video`. Smoke test on the box.
-5. **W4, network and staging.** The owner applies the two SG rules, and health is checked from the ask host. Then ask staging: F1-F8.
+2. **W1, B0.** The owner creates the instance and runs B0, then gives the look and capacity verdict. **If B0 fails: stop.** Only the W0 pieces exist, and they stay unmerged on their branch (section 7). Approach 2 gets its own design. *(rev 2: **done 2026-12-20**, passed for FlashHead Lite with 3 slots, section 7.1.)*
+3. **W2, heavy build** (starts only after the owner accepts B0). The video worker (FlashHead Lite, `VIDEO_SLOTS=3`), the ask video module with `/video-pcm`, the mux code, the MSE player and the widget v5 state machine, built to B0's numbers. T1 and T3-T6 are green. *(rev 2: plan `2026-12-20-ask-video-build.md`.)*
+4. **W3, worker install.** `install.sh` (idempotent; never overwrites keys, certificates or identities; never starts the unit). The owner places the identity and the key, renders the idle loop with the GPU still free *(rev 2)*, then runs `systemctl enable --now ask-video`. Smoke test on the box. Then gate G-CS (section 12) *(rev 2)*.
+5. **W4, network and staging.** The owner applies the two SG rules, and health is checked from the ask host. *(rev 2, my call:)* staging runs on the **production** ask container swapped to the new image with `ASK_VIDEO=owner` while `ASK_WIDGET_VERSION` stays 4, outside class hours, after the relay route and `log.html` are deployed. Reason: the worker must pull PCM from the ask service on 8443, so a separate staging container would need its own port, a third SG rule and a second pinned certificate. With `ASK_VIDEO=owner` and the v4 widget, learners see no change (their `/me` says `video: false`, and v4 never asks for video). F1-F8 are driven by an owner-run probe through the relay with owner-role test invites.
 6. **W5, production in owner mode.**
-   - Record the then-current production ask image tag as the rollback target.
-   - Publish `widget.js` v5 and `log.html` first.
-   - Deploy the relay route.
+   - Record the then-current production ask image tag as the rollback target. *(rev 2: recorded at W4, before the swap.)*
+   - Publish `widget.js` v5 ~~and `log.html`~~ first *(rev 2: `log.html` moves to W4)*.
+   - ~~Deploy the relay route.~~ *(rev 2: moves to W4.)*
    - Restart the ask container with `ASK_VIDEO=owner`, `ASK_VIDEO_URL` and `ASK_WIDGET_VERSION=5`.
    - Run F9 and F7 live.
 7. **W6.** `ASK_VIDEO=1` **only on the owner's go**. Licence review before any use beyond the invite-only proof of concept.
@@ -517,15 +553,17 @@ Reason: Phase 2's local commits are not on `main` yet, and stacking keeps every 
 
 | Risk | Mitigation |
 | --- | --- |
-| No L40S numbers exist for any talking-head model | B0 runs before the heavy build (only the pre-B0 pieces come first); FlashHead is the fallback; approach 2 if both fail |
-| TensorRT on Ada slower than Ampere (#67) | Rebuild engines for sm_89; PyTorch path measured too |
-| Several copies on one GPU untested (#62) | B0 runs 1, 2 and 3 processes; `VIDEO_SLOTS` comes from B0 |
-| Ditto maintenance and research-code fragility | Pinned commit and lock file; FlashHead swap behind the same API |
-| Disputed weight licences (#97, #98) | Owner deferred for the PoC; review before widening beyond it |
-| Weak teeth and expression (#55, #89) | Owner's look verdict at B0; FlashHead or approach 2 |
+| ~~No L40S numbers exist for any talking-head model~~ | *(rev 2: closed; B0 measured Lite at 1.55x with 3 streams)* |
+| ~~TensorRT on Ada slower than Ampere (#67)~~ | *(rev 2: closed; Ditto not used)* |
+| ~~Several copies on one GPU untested (#62)~~ | *(rev 2: closed; B0 ran 3 Lite processes)* |
+| FlashHead maintenance and research-code fragility *(rev 2: was Ditto's)* | Pinned commit, B0 lock file and cloned environment; the model-adapter seam isolates upstream calls |
+| No fallback model *(rev 2: new)* | Any worker failure gives Phase 2 audio (section 9); the kill switch stays |
+| B0 speed excludes the encoder; 4 vCPUs on g6e.xlarge *(rev 2: new)* | F4 reports CPU; resize to g6e.2xlarge if CPU-bound |
+| Weight and code licences (Ditto's #97, #98 no longer apply; FlashHead's are unreviewed) *(rev 2)* | Owner deferred for the PoC; review before widening beyond it |
+| Lite's look is below the reference on teeth, expression and head motion (2 vs 4) *(rev 2: was Ditto's #55, #89)* | The owner accepted it at B0; Pro is a later upgrade behind the adapter seam (section 3) |
 | iOS MMS and the unlock behaviour | Feature check before sending `video: true`; F9; fallback to Listen or audio |
-| Cold start; a stopped instance | Health gating gives audio-only; idle-stop; owner schedule |
-| Cost of an idle L40S | Schedule and idle-stop; costs labelled to verify |
+| Cold start; a stopped instance | Health gating gives audio-only; gate G-CS; owner schedule *(rev 2: idle-stop withdrawn)* |
+| Cost of an idle L40S | Owner's manual turn-down (17.2); costs labelled to verify *(rev 2: idle-stop withdrawn)* |
 | Higher impact of steered content | Owner mode first; F7; kill switch |
 
 ## 16. Left to the builder
@@ -543,9 +581,12 @@ Anything that changes behaviour comes back to this design.
 ## 17. Owner decisions (answered 2026-12-19)
 
 1. **Account, VPC, and who creates the instance.** Region **us-west-2**, where multi-GPU capacity was available on the last attempt. **Same VPC and AZ as the ask host (confirmed by the owner).** The owner creates it; Claude cannot, and never changes security groups.
-2. **Schedule and budget.** **Always on, manual turn-down** when testing is completed (about $1,640 a month while it runs; to verify). No scheduler for now.
-3. **Idle-loop source.** **Rendered by the winning model from `me.jpg` with silent audio**, then forward plus reverse (the default).
-4. **After B0.** Still open: whether the owner accepts the look (teeth, expression, head motion). **Decided:** if only 2 streams reach real time, a third simultaneous learner getting **audio-only is acceptable**.
+2. **Schedule and budget.** **Always on, manual turn-down** when testing is completed (about $1,640 a month while it runs; to verify). No scheduler for now. *(rev 2: on the g6e.xlarge, about $1,360 a month; gate G-CS informs whether on-demand operation becomes an option.)*
+3. **Idle-loop source.** **Rendered by the winning model from `me.jpg` with silent audio**, then forward plus reverse (the default). *(rev 2: the winning model is FlashHead Lite, from the 512 crop of `me.jpg`.)*
+4. **After B0.** ~~Still open: whether the owner accepts the look (teeth, expression, head motion).~~ *(rev 2: answered 2026-12-20, Lite's look accepted.)* **Decided:** if only 2 streams reach real time, a third simultaneous learner getting **audio-only is acceptable**.
+5. **Model (2026-12-20)** *(rev 2: new)*. FlashHead Lite, `VIDEO_SLOTS=3`, no fallback model; Pro is not in v1 (section 7.1).
+
+**Open input** *(rev 2)*: the cold-start measurement (gate G-CS). It is reported by the owner after W3; no number is assumed anywhere in this design.
 
 ## 18. Review log
 
@@ -554,3 +595,11 @@ Anything that changes behaviour comes back to this design.
 1. **Sequencing vs B0** (sections 7, 13, 14, 15). Before B0 passes, only the B0 scripts and the model-independent pieces are built (relay route, settings, log columns, `log.html`). The model- and player-specific build is wave W2, after the owner accepts B0. If B0 fails, only the W0 pieces exist.
 2. **Gate F4** (section 13). Measured per job from that job's own speech render start, because the single speech render thread staggers a burst of 3 by about 6-7 s. TTS concurrency is out of scope (Phase 2 V5 passed). The third job's time from answer to `ready` is reported, not gated.
 3. **Branch and PR** (section 14). Stacked on `ask-voice-lock` (PR #32) via `ask-video-design`. The design PR targets `ask-voice-lock` and is retargeted to `main` after #32 merges. Build branches stack the same way. Nothing is pushed without the owner's go. The rollback image is the production tag recorded at W5.
+
+2026-12-20, revision 2, after the owner's B0 verdict:
+
+4. **B0 outcome** (sections 3, 5, 6, 7.1, 13, 17). FlashHead Lite passed with 3 slots and was reproduced; the owner accepted its look and chose it as the only model. The owner decision "Ditto primary, FlashHead Lite fallback" is superseded by "Lite primary, no fallback model". Pro (with or without its accelerator) looked better but failed the first-frame gate (and, unaccelerated, the speed gate); it is a non-goal for v1 and a possible later upgrade behind the new model-adapter seam (8.1).
+5. **Model-specific passages** (8.1, 8.3, 10, 12, 15). Ditto and TensorRT details replaced by FlashHead's: frame rate from `tgt_fps`, no engines, the B0 environment pins, the accelerator refused at startup, `VIDEO_SLOTS=3`, per-process VRAM from the B0 results.
+6. **Instance** (12, 15). The B0 host, a g6e.xlarge, is the production host; the g6e.2xlarge becomes the resize target if F4 shows the work is CPU-bound. The idle-stop "my call" is withdrawn because it contradicted owner decision 17.2.
+7. **Cold start** (12, 13, 17). Not yet measured. New gate G-CS reads it after W3; ≤ 180 s makes on-demand operation workable; the owner decides.
+8. **Staging placement** (14, my call). W4 staging runs on the production container with `ASK_VIDEO=owner` and widget v4, because the PCM pull would otherwise need a third SG rule and a second pinned certificate. The relay route and `log.html` deploy at W4.
