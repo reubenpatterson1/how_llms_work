@@ -273,18 +273,160 @@ def test_acquire_drains_stale_and_bumps_jid():
         pool.stop()
 
 
-def test_stop_terminates_process_that_ignores_stop():
+def test_stop_terminates_process_that_ignores_stop(monkeypatch):
     pool, f = make_pool(1)
     proc = f.latest(0)
     # a busy render process drops "stop"; emulate by blocking its loop
     proc.jobs_r.poll = lambda t=0: (time.sleep(0.02), False)[1]
-    monkey_join = slots.STOP_JOIN_S
-    slots.STOP_JOIN_S = 0.1
-    try:
-        pool.stop()
-    finally:
-        slots.STOP_JOIN_S = monkey_join
+    monkeypatch.setattr(slots, "STOP_JOIN_S", 0.1)
+    pool.stop()
     assert proc.gone.wait(5)
+
+
+class StubbornProc(FakeProc):
+    """Ignores terminate(); only dies on kill(). join blocks on an optional gate."""
+
+    def __init__(self, index):
+        super().__init__(index)
+        self.kill_called = threading.Event()
+        self.join_gate = None
+
+    def terminate(self):
+        pass
+
+    def kill(self):
+        self.kill_called.set()
+        self.killed.set()
+
+    def join(self, timeout=None):
+        if self.join_gate is not None and not self.kill_called.is_set():
+            self.join_gate.wait(timeout)
+        else:
+            self.gone.wait(timeout)
+
+
+def test_release_kill_escalates_and_no_respawn_while_alive(monkeypatch):
+    monkeypatch.setattr(slots, "STOP_JOIN_S", 0.1)
+    clock = Clock()
+    made = []
+
+    def factory(index):
+        p = StubbornProc(index) if not made else FakeProc(index)
+        made.append(p)
+        p.start()
+        return p, p.jobs_s, p.out_r
+
+    pool = SlotPool(1, factory, clock=clock)
+    pool.start()
+    try:
+        assert wait_for(lambda: pool.slots[0].warm)
+        slot = pool.acquire(0.5)
+        old = made[0]
+        pool.release(slot, kill=True)
+        assert old.kill_called.is_set() and not old.is_alive()
+        clock.t += slots.RESTART_BACKOFF_S
+        pool.supervise_once()
+        assert len(made) == 2
+        assert wait_for(lambda: pool.slots[0].warm)
+    finally:
+        pool.stop()
+
+
+def test_no_respawn_over_alive_old_process():
+    clock = Clock()
+    made = []
+
+    def factory(index):
+        p = StubbornProc(index)
+        made.append(p)
+        p.start()
+        return p, p.jobs_s, p.out_r
+
+    pool = SlotPool(1, factory, clock=clock)
+    pool.start()
+    try:
+        assert wait_for(lambda: pool.slots[0].warm)
+        slot = pool.acquire(0.5)
+        slot.dead = True  # as release(kill=True) marks it before reaping
+        slot.died_at = clock.t
+        pool.release(slot)
+        clock.t += 60
+        pool.supervise_once()
+        assert len(made) == 1  # old process still alive: no respawn
+        made[0].kill()
+        assert made[0].gone.wait(5)
+        pool.supervise_once()
+        assert len(made) == 2
+    finally:
+        pool.stop()
+
+
+def test_pool_usable_while_release_kill_is_joining():
+    gate = threading.Event()
+    made = []
+
+    def factory(index):
+        p = StubbornProc(index)
+        p.join_gate = gate
+        made.append(p)
+        p.start()
+        return p, p.jobs_s, p.out_r
+
+    pool = SlotPool(2, factory)
+    pool.start()
+    try:
+        assert wait_for(lambda: all(s.warm for s in pool.slots))
+        slot = pool.acquire(0.5)
+        t = threading.Thread(target=pool.release, args=(slot, True))
+        t.start()
+        assert wait_for(lambda: slot.dead)
+        assert pool.state() == "ok"
+        other = pool.acquire(0.5)
+        assert other is not None and other is not slot
+        pool.release(other)
+        gate.set()
+        t.join(10)
+        assert not t.is_alive()
+    finally:
+        gate.set()
+        for p in made:
+            p.kill()
+        pool.stop()
+
+
+def test_failed_restart_is_retried_and_other_slots_supervised():
+    clock = Clock()
+    f = Factory()
+    fail = {"on": False}
+
+    def factory(index):
+        if fail["on"]:
+            fail["on"] = False
+            raise OSError("EMFILE")
+        return f(index)
+
+    pool = SlotPool(2, factory, clock=clock)
+    pool.start()
+    try:
+        assert wait_for(lambda: all(s.warm for s in pool.slots))
+        f.latest(0).kill_now()
+        fail["on"] = True
+        pool.supervise_once()
+        clock.t += slots.RESTART_BACKOFF_S
+        pool.supervise_once()  # start_process raises; must not propagate
+        assert pool.slots[0].dead
+        f.latest(1).kill_now()  # other slot is still supervised afterwards
+        clock.t += slots.RESTART_BACKOFF_S - 1
+        pool.supervise_once()
+        assert pool.slots[0].dead
+        clock.t += 1
+        pool.supervise_once()
+        assert not pool.slots[0].dead and pool.slots[1].dead
+        clock.t += slots.RESTART_BACKOFF_S
+        pool.supervise_once()
+        assert wait_for(lambda: all(s.warm and not s.dead for s in pool.slots))
+    finally:
+        pool.stop()
 
 
 def test_spawn_start_passes_plain_dict():
@@ -306,9 +448,12 @@ def test_spawn_start_passes_plain_dict():
             return multiprocessing.Pipe(duplex=False)
 
     env = {"A": "b"}
+    start = spawn_start("flashhead-lite", "warm.png", env, ctx=Ctx())
+    env["A"] = "c"
+    start(2)
+    assert type(seen["args"][3]) is dict and seen["args"][3] == {"A": "b"}
     start = spawn_start("flashhead-lite", "warm.png", os.environ, ctx=Ctx())
     start(2)
     assert type(seen["args"][3]) is dict and seen["args"][3] == dict(os.environ)
     assert seen["args"][:3] == (2, "flashhead-lite", "warm.png")
     assert seen["daemon"] is True and seen["started"]
-    env["A"] = "c"

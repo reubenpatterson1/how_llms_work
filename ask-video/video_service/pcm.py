@@ -12,6 +12,7 @@ urllib3.disable_warnings(InsecureRequestWarning)
 POLL_S = 0.2
 STALL_S = 10.0
 TIMEOUT = (2, 5)
+MAX_BODY = 1 << 20
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
@@ -29,6 +30,8 @@ def read_fingerprint(path):
 
 class PinnedAdapter(HTTPAdapter):
     def __init__(self, fingerprint):
+        if not isinstance(fingerprint, str) or not _HEX64.fullmatch(fingerprint):
+            raise ValueError("bad fingerprint")
         self._fingerprint = fingerprint
         super().__init__()
 
@@ -50,8 +53,23 @@ class PcmSource:
         self.sleep = sleep
         if session is None:
             session = requests.Session()
+            session.trust_env = False  # a proxy would bypass the adapter's pin
             session.mount("https://", PinnedAdapter(fingerprint))
         self.session = session
+
+    @staticmethod
+    def _read_body(r):
+        raw = getattr(r, "raw", None)
+        try:
+            if raw is None:
+                body = r.content
+            else:
+                body = raw.read(MAX_BODY + 1, decode_content=True)
+        finally:
+            r.close()
+        if len(body) > MAX_BODY:
+            raise PcmError("too_big")
+        return body
 
     def pull(self, speech_id, stop=lambda: False):
         k = 0
@@ -62,14 +80,14 @@ class PcmSource:
             try:
                 r = self.session.get(self.url, params=[("id", speech_id), ("from", str(k))],
                                      headers={"X-Video-Key": self.key}, timeout=TIMEOUT,
-                                     verify=False)
+                                     verify=False, allow_redirects=False, stream=True)
+                if r.status_code == 404:
+                    raise PcmError("gone")
+                if r.status_code != 200:
+                    raise PcmError("request")
+                body = self._read_body(r)
             except requests.RequestException:
-                raise PcmError("request")
-            if r.status_code == 404:
-                raise PcmError("gone")
-            if r.status_code != 200:
-                raise PcmError("request")
-            body = r.content
+                raise PcmError("request") from None
             done = r.headers.get("X-Done") == "1"
             if not body:
                 if done:
@@ -79,7 +97,7 @@ class PcmSource:
                 try:
                     rate = int(r.headers.get("X-Sample-Rate"))
                 except (TypeError, ValueError):
-                    raise PcmError("bad_rate")
+                    raise PcmError("bad_rate") from None
                 if not 8000 <= rate <= 48000:
                     raise PcmError("bad_rate")
                 if len(body) % 2:

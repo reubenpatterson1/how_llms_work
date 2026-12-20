@@ -64,11 +64,15 @@ class SlotPool:
         self._supervisor = None
 
     def _spawn(self, slot):
-        slot.process, slot.jobs, slot.out = self._start_process(slot.index)
-        slot.warm = False
-        slot.dead = False
-        slot.died_at = None
-        out = slot.out
+        self._install(slot, self._start_process(slot.index))
+
+    def _install(self, slot, started):
+        with self._cond:
+            slot.process, slot.jobs, slot.out = started
+            slot.warm = False
+            slot.dead = False
+            slot.died_at = None
+            out = slot.out
         threading.Thread(target=self._listen, args=(slot, out), daemon=True).start()
 
     def _listen(self, slot, out):
@@ -103,22 +107,32 @@ class SlotPool:
             self.supervise_once()
 
     def supervise_once(self):
+        # Only the supervisor thread (or a test calling this directly, never both) restarts
+        # slots, so starting the process outside the lock cannot race another restart.
         with self._cond:
             now = self._clock()
+            todo = []
             for slot in self.slots:
                 if not slot.dead and not slot.process.is_alive():
                     slot.warm = False
                     slot.dead = True
                     slot.died_at = now
-                if (slot.dead and slot.held_since is None
+                if (slot.dead and slot.held_since is None and not slot.process.is_alive()
                         and now - slot.died_at >= RESTART_BACKOFF_S):
-                    for end in (slot.jobs, slot.out):
-                        try:
-                            end.close()
-                        except OSError:
-                            pass
-                    self._spawn(slot)
+                    todo.append(slot)
             self._cond.notify_all()
+        for slot in todo:
+            for end in (slot.jobs, slot.out):
+                try:
+                    end.close()
+                except OSError:
+                    pass
+            try:
+                self._spawn(slot)
+            except Exception:
+                log.exception("slot restart failed")
+                with self._cond:
+                    slot.died_at = self._clock()
 
     def state(self):
         with self._cond:
@@ -169,16 +183,27 @@ class SlotPool:
                 pass
             return slot
 
+    @staticmethod
+    def _reap(process):
+        process.terminate()
+        process.join(STOP_JOIN_S)
+        if process.is_alive():
+            process.kill()
+            process.join(STOP_JOIN_S)
+
     def release(self, slot, kill=False):
+        process = None
         with self._cond:
             if kill:
-                slot.process.terminate()
-                slot.process.join(STOP_JOIN_S)
+                process = slot.process
                 slot.warm = False
                 slot.dead = True
                 slot.died_at = self._clock()
             slot.held_since = None
             self._cond.notify_all()
+        if process is not None:
+            # outside the lock; supervise_once will not respawn while it is still alive
+            self._reap(process)
 
     def stop(self):
         self._stop_event.set()
@@ -190,12 +215,13 @@ class SlotPool:
         for slot in self.slots:
             if slot.process is None:
                 continue
-            try:
-                with slot.send_lock:
+            if slot.send_lock.acquire(timeout=STOP_JOIN_S):
+                try:
                     slot.jobs.send(("stop",))
-            except (OSError, ValueError):
-                pass
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    slot.send_lock.release()
             slot.process.join(STOP_JOIN_S)
             if slot.process.is_alive():
-                slot.process.terminate()
-                slot.process.join(STOP_JOIN_S)
+                self._reap(slot.process)

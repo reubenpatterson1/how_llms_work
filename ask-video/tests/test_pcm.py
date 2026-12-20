@@ -4,7 +4,7 @@ import tempfile
 import pytest
 import requests
 
-from video_service.pcm import (PcmError, PcmSource, PinnedAdapter, POLL_S, STALL_S,
+from video_service.pcm import (MAX_BODY, PcmError, PcmSource, PinnedAdapter, POLL_S, STALL_S,
                                read_fingerprint)
 
 URL = "https://ask.test:8443/video-pcm"
@@ -17,6 +17,9 @@ class Resp:
         self.status_code = status
         self.content = body
         self.headers = headers or {}
+
+    def close(self):
+        pass
 
 
 class FakeSession:
@@ -100,6 +103,45 @@ def test_bad_rate():
     src, _, _ = source([Resp(200, b"\x00\x00", {})])
     with pytest.raises(PcmError, match="bad_rate"):
         list(src.pull("x"))
+
+
+def test_odd_length_body_is_bad_length():
+    src, _, _ = source([Resp(200, b"\x00\x00\x00", {"X-Sample-Rate": "24000"})])
+    with pytest.raises(PcmError, match="bad_length"):
+        list(src.pull("x"))
+
+
+def test_body_over_cap_is_too_big():
+    class Raw:
+        def read(self, n, decode_content=True):
+            assert n == MAX_BODY + 1
+            return b"\x00" * n
+
+    r = Resp(200, b"", {"X-Sample-Rate": "24000"})
+    r.raw = Raw()
+    src, _, _ = source([r])
+    with pytest.raises(PcmError, match="too_big"):
+        list(src.pull("x"))
+
+
+def test_get_disallows_redirects_and_redirect_is_request_error():
+    src, sess, _ = source([Resp(302, b"", {"Location": "http://elsewhere.test/"})])
+    with pytest.raises(PcmError, match="request"):
+        list(src.pull("x"))
+    assert sess.calls[0][1]["allow_redirects"] is False
+
+
+def test_default_session_ignores_proxy_env(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "https://proxy.test:3128")
+    src = PcmSource(URL, KEY, FP, session=None)
+    assert src.session.trust_env is False
+    assert src.session.rebuild_proxies(requests.Request("GET", URL).prepare(), {}) == {}
+
+
+@pytest.mark.parametrize("bad", ["", None, "ab" * 31, "zz" * 32])
+def test_pinned_adapter_requires_64_hex(bad):
+    with pytest.raises(ValueError, match="bad fingerprint"):
+        PinnedAdapter(bad)
 
 
 def test_read_fingerprint_formats():
