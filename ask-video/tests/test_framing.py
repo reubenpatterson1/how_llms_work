@@ -2,7 +2,7 @@ import struct
 
 import pytest
 
-from video_service.framing import END, MAX_FRAME, Fmp4Splitter, frame
+from video_service.framing import END, MAX_BOX, MAX_FRAME, Fmp4Splitter, frame
 
 
 def box(typ, payload=b""):
@@ -68,3 +68,22 @@ def test_splitter_rejects_bad_order():
         s.feed(box(b"ftyp") + box(b"moov") + box(b"mdat", b"x"))
     with pytest.raises(ValueError, match="open-ended box"):
         Fmp4Splitter().feed(struct.pack(">I", 0) + b"mdat")
+
+
+def test_splitter_rejects_oversize_boxes_before_buffering():
+    with pytest.raises(ValueError, match="box too large"):
+        Fmp4Splitter().feed(struct.pack(">I", 0xFFFFFFFF) + b"mdat")
+    with pytest.raises(ValueError, match="box too large"):
+        Fmp4Splitter().feed(struct.pack(">I", 1) + b"mdat" + struct.pack(">Q", 2**62))
+
+
+def test_splitter_accepts_box_of_exactly_max_box():
+    ftyp, moov, moof = box(b"ftyp"), box(b"moov"), box(b"moof")
+    mdat = box(b"mdat", b"z" * (MAX_BOX - 8))
+    assert len(mdat) == MAX_BOX
+    assert Fmp4Splitter().feed(ftyp + moov + moof + mdat) == [ftyp + moov, moof + mdat]
+
+
+def test_splitter_rejects_second_moof():
+    with pytest.raises(ValueError, match="bad fmp4 order"):
+        Fmp4Splitter().feed(box(b"ftyp") + box(b"moov") + box(b"moof") + box(b"moof"))

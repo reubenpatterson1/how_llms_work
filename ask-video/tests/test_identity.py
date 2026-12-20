@@ -59,3 +59,12 @@ def test_bad_names_ignored(tmp_path):
     _make(tmp_path, "a" * 33)
     _make(tmp_path, "ok_name-1")
     assert set(load_identities(tmp_path)) == {"ok_name-1"}
+
+
+def test_non_utf8_sha256sums_skipped_name_only(tmp_path, caplog):
+    d = _make(tmp_path, "reuben")
+    (d / "SHA256SUMS").write_bytes(b"\xff\xfe\x80 not utf8")
+    with caplog.at_level(logging.WARNING):
+        assert load_identities(tmp_path) == {}
+    assert "reuben" in caplog.text
+    assert str(tmp_path) not in caplog.text

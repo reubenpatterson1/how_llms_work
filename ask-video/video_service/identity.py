@@ -52,16 +52,22 @@ def load_identities(root: Path) -> dict:
         source, sums_file = d / "source.png", d / "SHA256SUMS"
         if not source.is_file() or not sums_file.is_file():
             continue
-        sums = _parse_sums(sums_file)
+        try:
+            sums = _parse_sums(sums_file)
+        except (UnicodeDecodeError, OSError):
+            sums = None
         if sums is None or "source.png" not in sums:
             log.warning("identity %s: checksum mismatch", name)
             continue
         ok = True
-        for fname, digest in sums.items():
-            f = d / fname
-            if "/" in fname or not f.is_file() or _sha256(f) != digest:
-                ok = False
-                break
+        try:
+            for fname, digest in sums.items():
+                f = d / fname
+                if "/" in fname or not f.is_file() or _sha256(f) != digest:
+                    ok = False
+                    break
+        except OSError:
+            ok = False
         if not ok:
             log.warning("identity %s: checksum mismatch", name)
             continue

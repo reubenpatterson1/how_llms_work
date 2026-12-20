@@ -8,12 +8,23 @@ ROOT = Path(__file__).resolve().parent.parent
 BANNED = ("datetime.UTC", "import tomllib", "typing import Self", "except*")
 
 
+_BAD = re.compile(r"\.(png|jpe?g|mp4|wav|key|pem|engine)$")
+
+
+def flag_bad_paths(paths):
+    return [p for p in paths if _BAD.search(p) or "identities/" in p or "secrets/" in p]
+
+
 def test_no_media_or_secrets_tracked():
-    out = subprocess.run(["git", "ls-files", "ask-video"], cwd=ROOT, capture_output=True,
+    out = subprocess.run(["git", "ls-files", "."], cwd=ROOT, capture_output=True,
                          text=True, check=True).stdout.splitlines()
-    pat = re.compile(r"\.(png|jpe?g|mp4|wav|key|pem|engine)$")
-    bad = [p for p in out if pat.search(p) or "identities/" in p or "secrets/" in p]
-    assert bad == []
+    assert out
+    assert flag_bad_paths(out) == []
+
+
+def test_flag_bad_paths_detects_planted_names():
+    planted = ["x.png", "identities/a", "secrets/k", "ok.py"]
+    assert flag_bad_paths(planted) == ["x.png", "identities/a", "secrets/k"]
 
 
 def test_service_sources_are_python_310():

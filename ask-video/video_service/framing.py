@@ -3,6 +3,7 @@ import struct
 
 MAX_FRAME = 2 * 1024 * 1024
 END = b"\x00\x00\x00\x00"
+MAX_BOX = 16 * 1024 * 1024
 
 _DROP = {b"styp", b"sidx", b"free", b"skip", b"mfra"}
 
@@ -44,6 +45,8 @@ class Fmp4Splitter:
                     raise ValueError("bad box size")
             elif size < 8:
                 raise ValueError("bad box size")
+            if size > MAX_BOX:
+                raise ValueError("box too large")
             if len(self._buf) < size:
                 break
             box = bytes(self._buf[:size])
@@ -61,7 +64,7 @@ class Fmp4Splitter:
                 out.append(bytes(self._init))
             return
         if typ == b"moof":
-            if not self._has_init:
+            if not self._has_init or self._moof is not None:
                 raise ValueError("bad fmp4 order")
             self._moof = box
             return
