@@ -1,2 +1,5 @@
 pytest>=7.0
 numpy
+flask>=3.0,<4
+requests>=2.31
+soxr>=0.3
