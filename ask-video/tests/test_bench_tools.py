@@ -21,10 +21,13 @@ def fake_bin(tmp_path):
     ff = b / "ffmpeg"
     ff.write_text(
         "#!/bin/sh\n"
-        'echo "$*" >> "$FAKE_LOG"\n'
+        'printf \'%s\\n\' "$@" >> "$FAKE_LOG"\n'
+        'echo "---" >> "$FAKE_LOG"\n'
         "sleep 0.05\n"
         'for last; do :; done\n'
         'printf x > "$last"\n'
+        '[ -n "$FAKE_FAIL" ] && exit 1\n'
+        "exit 0\n"
     )
     ff.chmod(0o755)
     fp = b / "ffprobe"
@@ -33,9 +36,10 @@ def fake_bin(tmp_path):
     return b
 
 
-def run_tool(tmp_path, script, args):
+def run_tool(tmp_path, script, args, extra_env=None):
     env = {
         **os.environ,
+        **(extra_env or {}),
         "FAKE_LOG": str(tmp_path / "ffmpeg.log"),
         "PATH": f"{fake_bin(tmp_path)}:{os.environ['PATH']}",
     }
@@ -47,7 +51,20 @@ def run_tool(tmp_path, script, args):
 
 def ffmpeg_lines(tmp_path):
     p = tmp_path / "ffmpeg.log"
-    return p.read_text().splitlines() if p.exists() else []
+    if not p.exists():
+        return []
+    calls, cur = [], []
+    for line in p.read_text().splitlines():
+        if line == "---":
+            calls.append(cur)
+            cur = []
+        else:
+            cur.append(line)
+    return calls
+
+
+def opt(argv, flag):
+    return argv[argv.index(flag) + 1]
 
 
 def test_encode_probe_argv_and_record(tmp_path):
@@ -58,11 +75,22 @@ def test_encode_probe_argv_and_record(tmp_path):
     assert r.returncode == 0, r.stderr
     lines = ffmpeg_lines(tmp_path)
     assert len(lines) == 3
-    for line in lines:
-        for frag in ("-profile:v main", "-level:v 3.1", "-g 25",
-                     "-movflags empty_moov+default_base_moof+frag_keyframe",
-                     "-ar 48000"):
-            assert frag in line
+    for argv in lines:
+        assert argv.count("-re") == 2
+        assert opt(argv, "-t") == "1"
+        assert opt(argv, "-f") == "lavfi" and argv[-3:-1] == ["-f", "mp4"]
+        assert opt(argv, "-profile:v") == "main"
+        assert opt(argv, "-level:v") == "3.1"
+        assert opt(argv, "-g") == "25"
+        assert opt(argv, "-keyint_min") == "25"
+        assert opt(argv, "-b:v") == "700k"
+        assert opt(argv, "-maxrate") == "700k"
+        assert opt(argv, "-bufsize") == "700k"
+        assert opt(argv, "-force_key_frames") == "expr:gte(t,n_forced*1)"
+        assert opt(argv, "-movflags") == (
+            "empty_moov+default_base_moof+frag_keyframe")
+        assert opt(argv, "-ar") == "48000"
+        assert opt(argv, "-frag_duration") == "1000000"
     recs = common.read_jsonl([out / "results.jsonl"])
     assert len(recs) == 1
     rec = recs[0]
@@ -72,6 +100,17 @@ def test_encode_probe_argv_and_record(tmp_path):
     assert rec["realtime"] is True
     assert rec["exit_codes"] == [0, 0, 0]
     assert not list(out.glob("enc_*.mp4"))
+
+
+def test_encode_probe_failure_status(tmp_path):
+    out = tmp_path / "out"
+    r = run_tool(tmp_path, "encode_probe.py",
+                 ["--concurrency", "1", "--seconds", "1", "--out", str(out)],
+                 {"FAKE_FAIL": "1"})
+    assert r.returncode == 1
+    rec = common.read_jsonl([out / "results.jsonl"])[-1]
+    assert rec["status"] == "error"
+    assert rec["exit_codes"] == [1]
 
 
 def test_timed_cmd_record_and_exit_code(tmp_path):
@@ -134,14 +173,25 @@ def test_blind_prep_pairs_key_and_ratings(tmp_path):
                        "expression_right(1-5),head_motion_left(1-5),"
                        "head_motion_right(1-5),notes")
     assert rows[1] == "pair_01"
-    lines = ffmpeg_lines(tmp_path)
-    assert len(lines) == 3
-    for line in lines:
-        toks = line.split()
-        assert "hstack=inputs=2" in line
-        inputs = [toks[i + 1] for i, t in enumerate(toks) if t == "-i"]
-        ref_i = [i for i, p in enumerate(inputs) if p.endswith("ref.mp4")][0]
-        assert f"-map {ref_i}:a?" in line
+    calls = ffmpeg_lines(tmp_path)
+    assert len(calls) == 3
+    chain = "crop='min(iw,ih)':'min(iw,ih)',scale=512:512,setsar=1,fps=25"
+    for argv in calls:
+        assert "hstack=inputs=2" in opt(argv, "-filter_complex")
+        fc = opt(argv, "-filter_complex")
+        assert f"[0:v]{chain}[l]" in fc and f"[1:v]{chain}[r]" in fc
+        inputs = [argv[k + 1] for k, t in enumerate(argv) if t == "-i"]
+        ref_i = [k for k, pth in enumerate(inputs)
+                 if pth.endswith("ref.mp4")][0]
+        assert f"{ref_i}:a?" in argv
+        assert opt(argv, "-map_metadata") == "-1"
+        assert opt(argv, "-map_metadata:s:v") == "-1"
+        assert opt(argv, "-map_metadata:s:a") == "-1"
+        assert opt(argv, "-fflags") == "+bitexact"
+        assert opt(argv, "-flags:v") == "+bitexact"
+        assert opt(argv, "-flags:a") == "+bitexact"
+        assert "-shortest" in argv
+    assert "truncated" in r.stderr
     first_key = key
     r = run_tool(tmp_path, "blind_prep.py", blind_args(tmp_path))
     assert r.returncode == 0, r.stderr
@@ -157,3 +207,35 @@ def test_blind_key_inside_out_is_refused(tmp_path):
     args[args.index("--out") + 1] = str(common.REPO_ROOT / "ask-video" / "x")
     r = run_tool(tmp_path, "blind_prep.py", args)
     assert r.returncode == 2
+
+
+def test_blind_malformed_candidate_refused(tmp_path):
+    args = blind_args(tmp_path)
+    args[args.index("--candidate") + 1] = "nolabelpath"
+    r = run_tool(tmp_path, "blind_prep.py", args)
+    assert r.returncode == 2
+    assert not (tmp_path / "blind").exists()
+
+
+def test_blind_duplicate_or_reference_label_refused(tmp_path):
+    args = blind_args(tmp_path)
+    args[args.index("--candidate") + 1] = f"beta={tmp_path / 'a.mp4'}"
+    r = run_tool(tmp_path, "blind_prep.py", args)
+    assert r.returncode == 2
+    args = blind_args(tmp_path)
+    args[args.index("--candidate") + 1] = f"reference={tmp_path / 'a.mp4'}"
+    r = run_tool(tmp_path, "blind_prep.py", args)
+    assert r.returncode == 2
+    assert not list((tmp_path / "blind").glob("*")) if (
+        tmp_path / "blind").exists() else True
+    assert not (tmp_path / "ffmpeg.log").exists()
+
+
+def test_blind_missing_input_refused_before_output(tmp_path):
+    args = blind_args(tmp_path)
+    (tmp_path / "b.mp4").unlink()
+    r = run_tool(tmp_path, "blind_prep.py", args)
+    assert r.returncode == 2
+    assert not (tmp_path / "blind").exists()
+    assert not (tmp_path / "key.json").exists()
+    assert not (tmp_path / "ffmpeg.log").exists()
