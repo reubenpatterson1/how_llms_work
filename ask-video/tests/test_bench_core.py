@@ -161,6 +161,10 @@ def test_metrics_worked_examples():
     assert metrics.speed([0.5], 2) is None
     assert metrics.first_frame_ms([]) is None
     assert metrics.speed([], 2) is None
+    # batches of identical timestamps: only frames after the first timestamp count
+    b = [1.0] * 28 + [2.0] * 28
+    assert metrics.speed(b, 25) == 1.12
+    assert metrics.speed(b, 25) < round((55 / 25) / 1.0, 3)
     assert metrics.start_buffer_ms([], 2) is None
 
 
@@ -427,3 +431,24 @@ def test_host_record_tolerates_bad_smi(out):
     assert set(rec) == HOST_KEYS
     assert rec["gpu_mem_mib"] is None
     assert rec["gpu_count"] == 1
+
+
+def test_short_ok_record_fails_and_full_passes():
+    key = "ditto/trt"
+    res = evaluate.evaluate(run_set(key, 1, "r1", frames=373), set())
+    assert [ch.detail for ch in res[key]["checks"][1]] == ["short"] * 3
+    assert statuses(res, key, 1) == ["FAIL"] * 3
+    res = evaluate.evaluate(run_set(key, 1, "r1", frames=374), set())
+    assert statuses(res, key, 1) == ["PASS"] * 3
+    res = evaluate.evaluate(run_set(key, 1, "r1"), set())
+    assert statuses(res, key, 1) == ["PASS"] * 3
+
+
+def test_report_prints_setup_ms_next_to_first_frame():
+    key = "ditto/trt"
+    recs = run_set(key, 1, "r1")
+    for r, v in zip(recs, (100, 300, 200)):
+        r["setup_ms"] = v
+    lines = evaluate.format_report(evaluate.evaluate(recs, set())).splitlines()
+    i = [n for n, ln in enumerate(lines) if ln.startswith("c1 first_frame")][0]
+    assert lines[i + 1] == "c1 setup_ms median=200 max=300 (informational)"

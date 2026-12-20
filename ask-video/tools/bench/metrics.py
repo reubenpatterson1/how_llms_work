@@ -16,7 +16,8 @@ def speed(times, fps):
     den = times[-1] - times[0]
     if not den > 0:
         return None
-    return round(((n - 1) / fps) / den, 3)
+    count = sum(1 for t in times if t > times[0])
+    return round((count / fps) / den, 3)
 
 
 def start_buffer_ms(times, fps, fragment_s=FRAGMENT_S):

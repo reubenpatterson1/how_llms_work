@@ -8,7 +8,7 @@ Placeholders: `<sha>` is the packed commit, `<date>` is today's date, `<ditto-py
 
 - g6e.2xlarge in us-west-2, Deep Learning Base GPU AMI (Ubuntu 22.04), root gp3 of 100 GB, data gp3 of 200 GB mounted at `/mnt/video`.
 - Access by SSM only; egress open for setup. B0 needs no inbound rule. Claude never touches security groups.
-- Add the data volume to `/etc/fstab` (by UUID, with `nofail`) so `/mnt/video` is mounted again after a stop and start. A reboot clears every exported variable, so you re-export them for step 9.
+- Add the data volume to `/etc/fstab` (by UUID, with `nofail`) so `/mnt/video` is mounted again after a stop and start. A reboot clears every exported variable, so you re-export them for step 10.
 - File transfer is SSH over an SSM port-forward (or `scp` through it). No S3: the likeness is never stored in S3.
 - Preflight on the instance:
   - `nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader` shows the L40S and `8.9`.
@@ -36,7 +36,7 @@ cd /mnt/video/bench/<sha>/ask-video/tools/bench
 
 ## 2. Environments
 
-All locations are absolute and match step 3. Write the exports to a file on the data volume and `source` it now, in every new shell (including the fresh shell opened below), and after the step-9 reboot:
+All locations are absolute and match step 3. Write the exports to a file on the data volume and `source` it now, in every new shell (including the fresh shell opened below), and after the step-10 reboot:
 
 ```
 mkdir -p /mnt/video/models
@@ -128,13 +128,17 @@ A missing path makes that variant record `skipped`, which the evaluator reports 
 install -d -m 700 /mnt/video/bench-in
 ```
 
-Copy over the SSM-forwarded SSH (mode 600): `<ab-kit>/characters/reuben/still_512.png`, `still_640.png`, `~/training-videos/me.jpg`, and from `<ab-kit>/results/reuben_photo/` the files `pilot_clip3_8steps.mp4` and `pilot_audio.wav`, plus the cached Phase 2 TTS WAVs. Then:
+Copy over the SSM-forwarded SSH (mode 600): `<ab-kit>/characters/reuben/still_512.png`, `still_640.png`, `~/training-videos/me.jpg`, and from `<ab-kit>/results/reuben_photo/` the files `pilot_clip3_8steps.mp4` and `pilot_audio.wav`, plus the cached Phase 2 TTS WAVs (`<w1>.wav`, `<w2>.wav` below). Then:
 
 ```
 chmod 600 /mnt/video/bench-in/*
 ffmpeg -i /mnt/video/bench-in/pilot_audio.wav -ac 1 -c:a pcm_s16le /mnt/video/bench-in/pilot_audio_mono.wav
 mv /mnt/video/bench-in/pilot_audio_mono.wav /mnt/video/bench-in/pilot_audio.wav
-$BENCH_PYTHON prep_inputs.py --wav <w1> --wav <w2> --out "$BENCH_CLIPS"
+for w in <w1> <w2>; do
+  ffmpeg -i /mnt/video/bench-in/$w.wav -ac 1 -c:a pcm_s16le /mnt/video/bench-in/${w}_mono.wav
+  mv /mnt/video/bench-in/${w}_mono.wav /mnt/video/bench-in/$w.wav
+done
+$BENCH_PYTHON prep_inputs.py --wav /mnt/video/bench-in/<w1>.wav --wav /mnt/video/bench-in/<w2>.wav --out "$BENCH_CLIPS"
 ```
 
 ## 5. TensorRT rebuild
@@ -144,6 +148,8 @@ bash trt_rebuild.sh
 ```
 
 It refuses to run unless the GPU is sm_89 and never overwrites existing engines. After a failed build, run `rm -rf "$DITTO_DATA_ROOT_TRT"` before retrying.
+
+Contingency: the upstream `cvt_onnx_to_trt.py` builds with the Ampere_Plus hardware-compatibility level on any sm>=80 GPU, so the engines may be slower than a native sm_89 build. If Ditto TRT misses the speed gate by 10% or less, rebuild into a second folder using a copy of the script with the compatibility flag forced off, then re-run `ditto/trt` into its OWN results folder (new `BENCH_OUT`, never the same folder), and record in `host-facts.txt` which build (default or native) was used.
 
 ## 6. Dry run
 
@@ -165,7 +171,7 @@ BENCH_MODELS="flashhead/pro ditto/trt ditto/pytorch flashhead/lite" bash run_mat
 
 A failed run prints `run failed: ... (continuing)` and the loop goes on. The encoder probe and the evaluation run at the end.
 
-Only if Pro misses the real-time bar, re-run Pro with the accelerator into a separate folder and judge its quality by eye (step 11):
+Only if Pro misses the real-time bar, re-run Pro with the accelerator into a separate folder and judge its quality by eye (step 9):
 
 ```
 # FLASHHEAD_LOSSY_ACCEL=1 enables it (any other value is off): FP8 GEMM, fp16 VAE accumulation,
@@ -197,28 +203,9 @@ One Ditto TensorRT online c1 run with the 640 crop:
 BENCH_OUT=$BENCH_OUT/crop640 BENCH_SOURCE=/mnt/video/bench-in/still_640.png BENCH_MODELS=ditto/trt BENCH_MODES=online BENCH_CONCURRENCY=1 BENCH_ENCODER=0 bash run_matrix.sh
 ```
 
-## 9. Cold start
+This runs concurrency 1 only, so its `verdict FAIL` (fewer than 2 slots) is expected. Read the `c1` lines only.
 
-Stop and start the instance. Note the console start time separately (the record counts from kernel boot). Right after connecting, the shell is fresh: the data volume must be mounted again (fstab entry, check with `mountpoint /mnt/video`), and every exported variable is gone. Open `tmux`, `source /mnt/video/bench.env` (it holds every variable of steps 2 and 3, including the interpreters and `HF_HUB_OFFLINE`), then go back to the scripts and run each passing variant with that model's own interpreter, and the source image:
-
-```
-cd /mnt/video/bench/<sha>/ask-video/tools/bench
-"$DITTO_PYTHON" run.py --model ditto --variant trt --mode online --concurrency 3 --cold-start --source "$BENCH_SOURCE" --out "$BENCH_OUT"
-"$FLASHHEAD_PYTHON" run.py --model flashhead --variant lite --mode online --concurrency 3 --cold-start --source "$BENCH_SOURCE" --out "$BENCH_OUT"
-"$FLASHHEAD_PYTHON" run.py --model flashhead --variant pro --mode online --concurrency 3 --cold-start --source "$BENCH_SOURCE" --out "$BENCH_OUT"
-```
-
-Run only the lines of the variants that passed (use `ditto --variant pytorch` with `$DITTO_PYTHON` if that one passed). `--source` is required; without it the run exits with code 2.
-
-## 10. Optional runs 3-4
-
-```
-$BENCH_PYTHON timed_cmd.py --name musetalk-1.5 --media <result.mp4> --out "$BENCH_OUT" -- <MuseTalk 1.5 inference command per its README, 20 s neutral clip>
-$BENCH_PYTHON timed_cmd.py --name ltx-2.5-a2v-25s --media <result.mp4> --out "$BENCH_OUT" -- <owner's LTX-2.5 a2v command: distilled, fp8-cast, 768x448>
-$BENCH_PYTHON timed_cmd.py --name ltx-2.5-a2v-2s --media <result.mp4> --out "$BENCH_OUT" -- <owner's LTX-2.5 a2v command: distilled, fp8-cast, 768x448>
-```
-
-## 11. Blind review (run 5)
+## 9. Blind review (run 5)
 
 Offline c1 renders from the reference's own audio, so the speech is identical on both sides. Use each model's own interpreter. The render runs write their records into `$BENCH_OUT/review` (not the main `results.jsonl`, so they cannot affect the verdict), and `--render-out` keeps the mp4:
 
@@ -238,6 +225,29 @@ $BENCH_PYTHON blind_prep.py --reference /mnt/video/bench-in/pilot_clip3_8steps.m
 ```
 
 `blind_prep.py` crops every input to a centred square, scales it to 512x512 at 25 fps, strips metadata, and keeps only the reference's audio on every pair. Pairs are cut to the shorter clip. Copy `blind/` to your laptop outside any git folder, fill in `ratings.csv`, and only then open the key.
+
+## 10. Cold start
+
+Do this after the blind renders of step 9 (they must run before the stop and start). Stop and start the instance. Note the console start time separately (the record counts from kernel boot). Right after connecting, the shell is fresh: the data volume must be mounted again (fstab entry, check with `mountpoint /mnt/video`), and every exported variable is gone. Open `tmux`, `source /mnt/video/bench.env` (it holds every variable of steps 2 and 3, including the interpreters and `HF_HUB_OFFLINE`), then go back to the scripts and run each passing variant with that model's own interpreter, and the source image:
+
+```
+cd /mnt/video/bench/<sha>/ask-video/tools/bench
+"$DITTO_PYTHON" run.py --model ditto --variant trt --mode online --concurrency <slots> --cold-start --source "$BENCH_SOURCE" --out "$BENCH_OUT"
+"$FLASHHEAD_PYTHON" run.py --model flashhead --variant lite --mode online --concurrency <slots> --cold-start --source "$BENCH_SOURCE" --out "$BENCH_OUT"
+"$FLASHHEAD_PYTHON" run.py --model flashhead --variant pro --mode online --concurrency <slots> --cold-start --source "$BENCH_SOURCE" --out "$BENCH_OUT"
+```
+
+`<slots>` is the slot count printed by `evaluate.py` (the `slots 3` or `slots 2` line; run the step-12 command first, it prints the slot count even while the look verdict is still pending), not a fixed 3. Run only the lines of the variants that passed (use `ditto --variant pytorch` with `$DITTO_PYTHON` if that one passed). `--source` is required; without it the run exits with code 2.
+
+`total_s` includes your own login delay (the record counts from kernel boot until the run ends). The production estimate is boot-to-service-ready plus `load_warm_s`, not `total_s`.
+
+## 11. Optional runs 3-4
+
+```
+$BENCH_PYTHON timed_cmd.py --name musetalk-1.5 --media <result.mp4> --out "$BENCH_OUT" -- <MuseTalk 1.5 inference command per its README, 20 s neutral clip>
+$BENCH_PYTHON timed_cmd.py --name ltx-2.5-a2v-25s --media <result.mp4> --out "$BENCH_OUT" -- <owner's LTX-2.5 a2v command: distilled, fp8-cast, 768x448>
+$BENCH_PYTHON timed_cmd.py --name ltx-2.5-a2v-2s --media <result.mp4> --out "$BENCH_OUT" -- <owner's LTX-2.5 a2v command: distilled, fp8-cast, 768x448>
+```
 
 ## 12. Verdict
 

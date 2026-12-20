@@ -30,9 +30,16 @@ for mv in $MODELS; do
   for mode in $MODES; do
     for c in $CONC; do
       busy="$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null || true)"
+      waited=0
+      while [ -n "$busy" ] && [ "$waited" -lt 30 ]; do
+        sleep 1
+        waited=$((waited + 1))
+        busy="$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null || true)"
+      done
       if [ -n "$busy" ]; then
-        echo "warning: GPU already in use before $mv $mode c$c (kill stray python processes):" >&2
+        echo "error: GPU still in use after 30 s before $mv $mode c$c (kill stray python processes):" >&2
         echo "$busy" >&2
+        exit 3
       fi
       echo "run: $mv $mode c$c"
       if ! "$py" "$HERE/run.py" --model "$m" --variant "$v" --mode "$mode" \

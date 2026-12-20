@@ -232,8 +232,9 @@ def test_ditto_online_calls_upstream_api_in_order(env):
     calls = sys.modules["stream_pipeline_online"].CALLS
     gates, frames = [], []
     out = str(tmp_path / "o.mp4")
-    n = a.render(make_wav(tmp_path), "src.png", gates.append,
-                 lambda: frames.append(1), out)
+    wav = make_wav(tmp_path)
+    a.prepare(wav, "src.png", out)
+    n = a.render(wav, "src.png", gates.append, lambda: frames.append(1), out)
     wins = ditto_windows(16000)
     kinds = [c[0] for c in calls]
     assert kinds == (["init", "setup", "setup_Nd"] + ["run_chunk"] * len(wins)
@@ -255,8 +256,9 @@ def test_ditto_offline_uses_wav2feat_and_no_gate(env):
     a.load()
     mod = sys.modules["stream_pipeline_offline"]
     frames = []
-    n = a.render(make_wav(tmp_path), "src.png", None,
-                 lambda: frames.append(1), None)
+    wav = make_wav(tmp_path)
+    a.prepare(wav, "src.png", None)
+    n = a.render(wav, "src.png", None, lambda: frames.append(1), None)
     puts = [c for c in mod.CALLS if c[0] == "put"]
     assert len(puts) == 1 and puts[0][1] is mod.Wav2Feat.OUT
     assert [c for c in mod.CALLS if c[0] == "run_chunk"] == []
@@ -270,8 +272,10 @@ def test_ditto_zero_frames_raises(env):
     a = make_adapter("ditto", "trt", "offline", 0)
     a.load()
     sys.modules["stream_pipeline_offline"].Q.put = lambda self, x: None
+    wav = make_wav(tmp_path)
+    a.prepare(wav, "src.png", None)
     with pytest.raises(RuntimeError):
-        a.render(make_wav(tmp_path), "src.png", None, lambda: None, None)
+        a.render(wav, "src.png", None, lambda: None, None)
 
 
 def test_ditto_warm_runs_silence_render(env):
@@ -298,8 +302,11 @@ def test_flashhead_feeds_slices_and_trims_frames(env):
     mod = sys.modules["flash_head.inference"]
     gates, frames = [], []
     out = str(tmp_path / "f.mp4")
-    n = a.render(make_wav(tmp_path), "src.png", gates.append,
-                 lambda: frames.append(1), out)
+    wav = make_wav(tmp_path)
+    a.prepare(wav, "src.png", out)
+    assert [c[0] for c in mod.CALLS].count("get_base_data") == 1
+    assert "emb" not in [c[0] for c in mod.CALLS]
+    n = a.render(wav, "src.png", gates.append, lambda: frames.append(1), out)
     gp = [c for c in mod.CALLS if c[0] == "get_pipeline"][0][1]
     assert gp["world_size"] == 1 and gp["model_type"] == "lite"
     gb = [c for c in mod.CALLS if c[0] == "get_base_data"][0][1]
@@ -333,8 +340,9 @@ def test_ditto_online_warm_both_variants(env, monkeypatch):
         a.load()
         a.warm("src.png")
         gates = []
-        n = a.render(make_wav(tmp_path), "src.png", gates.append,
-                     lambda: None, None)
+        wav = make_wav(tmp_path)
+        a.prepare(wav, "src.png", None)
+        n = a.render(wav, "src.png", gates.append, lambda: None, None)
         assert n == 25 and len(gates) == len(ditto_windows(16000))
 
 
@@ -348,8 +356,10 @@ def test_ditto_cleans_up_when_feed_raises(env):
         raise ValueError("boom")
 
     mod.StreamSDK.run_chunk = boom
+    wav = make_wav(tmp_path)
+    a.prepare(wav, "src.png", str(tmp_path / "o.mp4"))
     with pytest.raises(ValueError, match="boom"):
-        a.render(make_wav(tmp_path), "src.png", lambda s: None,
+        a.render(wav, "src.png", lambda s: None,
                  lambda: None, str(tmp_path / "o.mp4"))
     assert a.sdk.stop_event.is_set()
     assert not os.path.exists(str(tmp_path / "o.mp4") + ".tmp.mp4")
@@ -364,9 +374,10 @@ def test_ditto_removes_tmp_when_close_raises(env):
         raise OSError("close failed")
 
     sys.modules["stream_pipeline_offline"].StreamSDK.close = bad_close
+    wav = make_wav(tmp_path)
+    a.prepare(wav, "src.png", str(tmp_path / "o.mp4"))
     with pytest.raises(OSError, match="close failed"):
-        a.render(make_wav(tmp_path), "src.png", None, lambda: None,
-                 str(tmp_path / "o.mp4"))
+        a.render(wav, "src.png", None, lambda: None, str(tmp_path / "o.mp4"))
     assert not os.path.exists(str(tmp_path / "o.mp4") + ".tmp.mp4")
 
 
@@ -375,9 +386,10 @@ def test_ditto_mode_mismatch_raises(env):
     a = make_adapter("ditto", "trt", "online", 0)
     a.load()
     sys.modules["stream_pipeline_online"].ONLINE = False
+    wav = make_wav(tmp_path)
+    a.prepare(wav, "src.png", None)
     with pytest.raises(RuntimeError, match="online_mode"):
-        a.render(make_wav(tmp_path), "src.png", lambda s: None,
-                 lambda: None, None)
+        a.render(wav, "src.png", lambda s: None, lambda: None, None)
     assert a.sdk.stop_event.is_set()
 
 
@@ -402,3 +414,26 @@ def test_flashhead_cwd_restored_when_import_raises(env):
     assert os.path.realpath((tmp_path / "cwd.log").read_text()) == \
         os.path.realpath(str(repo))
     assert os.getcwd() == before
+
+
+def test_ditto_worker_failure_raises_and_never_closes(env):
+    tmp_path, repo, log = env
+    a = make_adapter("ditto", "trt", "online", 0)
+    a.load()
+    mod = sys.modules["stream_pipeline_online"]
+
+    def dying(self, chunk, chunksize):
+        mod.CALLS.append(("run_chunk",))
+        self.worker_exception = ValueError("dead worker")
+        self.stop_event.set()
+
+    mod.StreamSDK.run_chunk = dying
+    wav = make_wav(tmp_path)
+    out = str(tmp_path / "o.mp4")
+    a.prepare(wav, "src.png", out)
+    with pytest.raises(RuntimeError, match="ditto worker failed.*dead worker"):
+        a.render(wav, "src.png", lambda s: None, lambda: None, out)
+    kinds = [c[0] for c in mod.CALLS]
+    assert kinds.count("run_chunk") == 1
+    assert "close" not in kinds
+    assert not os.path.exists(out + ".tmp.mp4")

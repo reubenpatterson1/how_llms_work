@@ -1,5 +1,5 @@
-# Note: first_frame_ms includes the per-render setup()/get_base_data work
-# (production would cache it).
+# Note: prepare() holds the once-per-identity setup()/get_base_data work and runs
+# before the barrier; first_frame_ms is measured from after prepare().
 import math
 import os
 import shutil
@@ -34,7 +34,12 @@ class FakeAdapter:
     def warm(self, source_path):
         pass
 
+    def prepare(self, wav_path, source_path, out_path):
+        pass
+
     def render(self, wav_path, source_path, gate, on_frame, out_path):
+        if self.fail == "hang":
+            self.sleep(3600)
         if self.fail in ("render", f"render:{self.slot}"):
             raise RuntimeError("fake failure")
         clip_s = wav_info(wav_path)[2]
@@ -123,15 +128,19 @@ class DittoAdapter:
     def warm(self, source_path):
         silence = os.path.join(self.scratch, "silence.wav")
         _silence_wav(silence, 16000)
+        self.prepare(silence, source_path, None)
         self.render(silence, source_path, None, lambda: None, None)
+
+    def prepare(self, wav_path, source_path, out_path):
+        self.discard = os.path.join(self.scratch, "discard.mp4")
+        self.sdk.setup(source_path, out_path or self.discard)
 
     def render(self, wav_path, source_path, gate, on_frame, out_path):
         import numpy as np
         sdk = self.sdk
-        audio, _ = self.librosa.core.load(wav_path, sr=16000)
-        discard = os.path.join(self.scratch, "discard.mp4")
-        sdk.setup(source_path, out_path or discard)
+        discard = self.discard
         try:
+            audio, _ = self.librosa.core.load(wav_path, sr=16000)
             if sdk.online_mode != self.online:
                 raise RuntimeError(
                     f"ditto cfg online_mode={sdk.online_mode} but adapter "
@@ -144,6 +153,8 @@ class DittoAdapter:
                 pre = 3 * 640
                 padded = np.concatenate([np.zeros(pre, np.float32), audio])
                 for i, end, media_end_s in ditto_windows(len(audio)):
+                    if sdk.stop_event.is_set():
+                        break
                     if gate is not None:
                         gate(media_end_s)
                     chunk = padded[i:end]
@@ -158,6 +169,9 @@ class DittoAdapter:
             _remove(discard)
             raise
         try:
+            if sdk.stop_event.is_set():
+                raise RuntimeError(
+                    f"ditto worker failed: {getattr(sdk, 'worker_exception', None)!r}")
             sdk.close()
             if out_path:
                 _mux(sdk.tmp_output_path, wav_path, out_path)
@@ -214,12 +228,15 @@ class FlashHeadAdapter:
     def warm(self, source_path):
         silence = os.path.join(self.scratch, "silence.wav")
         _silence_wav(silence, self.sample_rate)
+        self.prepare(silence, source_path, None)
         self.render(silence, source_path, None, lambda: None, None)
+
+    def prepare(self, wav_path, source_path, out_path):
+        self.inf.get_base_data(self.pipeline, cond_image_path_or_dir=source_path,
+                               base_seed=42, use_face_crop=False)
 
     def render(self, wav_path, source_path, gate, on_frame, out_path):
         np, inf, fps, sr = self.np, self.inf, self.fps, self.sample_rate
-        inf.get_base_data(self.pipeline, cond_image_path_or_dir=source_path,
-                          base_seed=42, use_face_crop=False)
         audio, _ = self.librosa.load(wav_path, sr=sr, mono=True)
         clip_s = len(audio) / sr
         slice_samples = (self.frame_num - self.motion_frames_num) * sr // fps

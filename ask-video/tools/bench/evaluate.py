@@ -49,6 +49,22 @@ def _max_check(name, values, limit):
     return Check(name, "PASS" if m <= limit else "FAIL", f"max={m}ms")
 
 
+def _short(r):
+    clip_s, fps, frames = r.get("clip_s"), r.get("fps"), r.get("frames")
+    if not (_num(clip_s) and _num(fps) and _num(frames)):
+        return True
+    return frames < math.ceil(clip_s * fps) - 1
+
+
+def _setup_line(recs):
+    vals = sorted(r["setup_ms"] for r in recs if _num(r.get("setup_ms")))
+    if not vals:
+        return None
+    mid = len(vals) // 2
+    med = vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
+    return f"setup_ms median={med:g} max={vals[-1]:g} (informational)"
+
+
 def _checks(recs, c):
     if not _complete(recs, c):
         return [Check(n, "FAIL", "missing") for n in NAMES]
@@ -57,6 +73,8 @@ def _checks(recs, c):
         return [Check(n, "FAIL", "skipped") for n in NAMES]
     if statuses != {"ok"}:
         return [Check(n, "FAIL", "error") for n in NAMES]
+    if any(_short(r) for r in recs):
+        return [Check(n, "FAIL", "short") for n in NAMES]
     speeds = [r.get("speed") for r in recs]
     if not all(_num(s) for s in speeds):
         c0 = Check(NAMES[0], "FAIL", "no measure")
@@ -100,8 +118,10 @@ def evaluate(records, look_ok):
             verdict = "PENDING"
         else:
             verdict = "PASS"
+        setup = {c: _setup_line([r for r in recs if r["concurrency"] == c])
+                 for c in (1, 2, 3)}
         result[key] = {"checks": checks, "slots": slots, "look": look,
-                       "verdict": verdict}
+                       "verdict": verdict, "setup": setup}
     return result
 
 
@@ -113,6 +133,8 @@ def format_report(result):
         for c in (1, 2, 3):
             for ch in r["checks"][c]:
                 lines.append(f"c{c} {ch.name} {ch.status} {ch.detail}")
+                if ch.name == NAMES[1] and r["setup"][c]:
+                    lines.append(f"c{c} {r['setup'][c]}")
         lines.append(f"look {r['look'].status} {r['look'].detail}")
         extra = (" (third simultaneous learner gets audio-only)"
                  if r["slots"] == 2 else "")

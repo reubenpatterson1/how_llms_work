@@ -20,7 +20,8 @@ STREAM_KEYS = {
     "kind", "run_id", "model", "variant", "mode", "concurrency", "clip",
     "clip_s", "slot", "fps", "frames", "status", "error", "first_frame_ms",
     "speed", "start_buffer_ms", "wall_s", "cpu_pct", "peak_vram_mib",
-    "gpu_util_mean", "gpu_util_peak", "load_s", "warm_s", "schema", "ts",
+    "gpu_util_mean", "gpu_util_peak", "load_s", "warm_s", "setup_ms",
+    "schema", "ts",
 }
 
 
@@ -149,6 +150,7 @@ def test_run_online_c2_writes_complete_records(tmp_path):
     for x in c2:
         assert set(x) == STREAM_KEYS
         assert x["status"] == "ok"
+        assert x["setup_ms"] is not None and x["setup_ms"] >= 0
         assert 0 < x["first_frame_ms"] < 1000
         assert x["speed"] > 1
         assert x["start_buffer_ms"] == 1000
@@ -251,3 +253,58 @@ def test_prep_inputs(tmp_path):
     assert prep(["--wav", str(tmp_path / "t.wav"), "--out", o2]).returncode == 2
     assert prep(["--wav", str(tmp_path / "a.wav"), "--out",
                  str(common.REPO_ROOT / "ask-video" / "zz-out")]).returncode == 2
+
+
+def test_cold_start_total_uses_uptime_read_before_start(tmp_path, monkeypatch):
+    import run
+    monkeypatch.setattr(run, "read_uptime", lambda: 100.0)
+    monkeypatch.setenv("BENCH_FAKE_SPEED", "50")
+    src = tmp_path / "src.png"
+    src.write_bytes(b"x")
+    rc = run.main(["--model", "fake", "--variant", "fake", "--cold-start",
+                   "--source", str(src), "--out", str(tmp_path / "out")])
+    assert rc == 0
+    cs = [x for x in records(tmp_path) if x["kind"] == "cold_start"][0]
+    assert cs["uptime_at_start_s"] == 100.0
+    assert cs["total_s"] == round(100.0 + cs["load_warm_s"], 1)
+
+
+def test_hanging_slot_is_killed_and_recorded_timeout(tmp_path, monkeypatch):
+    import run
+    monkeypatch.setattr(run, "WATCHDOG_MIN_S", 1)
+    monkeypatch.setattr(run, "WATCHDOG_CLIP_MULT", 1)
+    monkeypatch.setenv("BENCH_FAKE_FAIL", "hang")
+    write_wav(tmp_path / "x" / "pilot.wav", 0.5)
+    src = tmp_path / "src.png"
+    src.write_bytes(b"x")
+    rc = run.main(["--model", "fake", "--variant", "fake", "--mode", "offline",
+                   "--source", str(src), "--out", str(tmp_path / "out"),
+                   "--wav", str(tmp_path / "x" / "pilot.wav")])
+    assert rc == 1
+    s = [x for x in records(tmp_path) if x["kind"] == "stream"]
+    assert len(s) == 1 and s[0]["status"] == "timeout"
+
+
+def test_stop_procs_kills_survivors():
+    class P:
+        def __init__(self):
+            self.log = []
+            self.alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def terminate(self):
+            self.log.append("terminate")
+
+        def join(self, timeout=None):
+            self.log.append("join")
+
+        def kill(self):
+            self.log.append("kill")
+            self.alive = False
+
+    import run
+    p = P()
+    run.stop_procs([p])
+    assert p.log == ["terminate", "join", "kill"]

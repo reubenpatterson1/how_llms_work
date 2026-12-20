@@ -69,6 +69,27 @@ def test_run_matrix_fake_end_to_end(tmp_path):
     assert "BENCH_OUT" in r.stderr
 
 
+def test_run_matrix_exits_3_when_gpu_stays_busy(tmp_path):
+    clips = tmp_path / "clips"
+    make_clips(clips)
+    src = tmp_path / "src.png"
+    src.write_bytes(b"x")
+    fb = tmp_path / "fakebin"
+    fb.mkdir()
+    write_exe(fb / "nvidia-smi", 'echo "123, python"\n')
+    write_exe(fb / "sleep", "exit 0\n")
+    env = {
+        "PATH": f"{fb}:{os.environ['PATH']}",
+        "BENCH_OUT": str(tmp_path / "out"), "BENCH_SOURCE": str(src),
+        "BENCH_CLIPS": str(clips), "BENCH_MODELS": "fake/fake",
+        "BENCH_ENCODER": "0", "BENCH_CONCURRENCY": "1",
+        "BENCH_MODES": "online", "BENCH_PYTHON": sys.executable,
+    }
+    r = sh("run_matrix.sh", tmp_path, env=env)
+    assert r.returncode == 3
+    assert "GPU still in use after 30 s" in r.stderr
+
+
 def test_run_matrix_encoder_probe_gets_out(tmp_path):
     clips = tmp_path / "clips"
     make_clips(clips)
@@ -150,7 +171,8 @@ def test_host_facts_never_reads_host_identity(tmp_path):
     text = (out / "host-facts.txt").read_text()
     for label in ("python-ditto", "python-flashhead", "driver", "gpu", "cuda",
                   "tensorrt", "ditto-commit", "flashhead-commit",
-                  "engines-sha256", "recorded", "flashhead-lossy-accel"):
+                  "engines-sha256", "recorded", "flashhead-lossy-accel",
+                  "bench-commit"):
         assert re.search(rf"^{label}\b", text, re.M), label
     assert "pkg==1.0" in (out / "requirements-ditto.lock.txt").read_text()
     assert (out / "requirements-flashhead.lock.txt").exists()
