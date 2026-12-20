@@ -127,7 +127,7 @@ def test_trt_rebuild_guards(tmp_path):
                   'shift; done; mkdir -p "$d"; echo e > "$d/a.engine"\n')
     env = {"PATH": f"{smi}:{tb}:{os.environ['PATH']}",
            "DITTO_REPO": str(repo), "DITTO_DATA_ROOT_TRT": str(target),
-           "DITTO_PYTHON": str(py)}
+           "DITTO_PYTHON": str(py), "DITTO_TRT_ENGINE_COUNT": "1"}
     r = sh("trt_rebuild.sh", tmp_path, env=env)
     assert r.returncode == 3
     assert "expected an sm_89 GPU" in r.stderr
@@ -143,6 +143,38 @@ def test_trt_rebuild_guards(tmp_path):
     assert "rebuilt in" in r.stdout
     r = sh("trt_rebuild.sh", tmp_path, env={**env, "DITTO_REPO": ""})
     assert r.returncode == 2
+
+
+def test_trt_rebuild_engine_count(tmp_path):
+    tb = tool_bin(tmp_path)
+    smi = tmp_path / "smi"
+    smi.mkdir()
+    write_exe(smi / "nvidia-smi", "echo 8.9\n")
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "scripts" / "cvt_onnx_to_trt.py").write_text("")
+    py = tmp_path / "fakepy"
+
+    def run(n, extra=None):
+        target = tmp_path / f"trt{n}{len(extra or {})}"
+        write_exe(py, 'while [ $# -gt 0 ]; do [ "$1" = --trt_dir ] && d="$2"; '
+                      'shift; done; mkdir -p "$d"; i=1; '
+                      f'while [ $i -le {n} ]; do : > "$d/e$i.engine"; '
+                      'i=$((i+1)); done\n')
+        env = {"PATH": f"{smi}:{tb}:{os.environ['PATH']}",
+               "DITTO_REPO": str(repo), "DITTO_DATA_ROOT_TRT": str(target),
+               "DITTO_PYTHON": str(py), **(extra or {})}
+        return sh("trt_rebuild.sh", tmp_path, env=env), target
+
+    r, target = run(12)
+    assert r.returncode == 0, r.stderr
+    assert (target / "SHA256SUMS").exists()
+    r, target = run(11)
+    assert r.returncode == 5
+    assert "expected 12" in r.stderr and "found 11" in r.stderr
+    assert not (target / "SHA256SUMS").exists()
+    r, target = run(3, {"DITTO_TRT_ENGINE_COUNT": "3"})
+    assert r.returncode == 0, r.stderr
 
 
 def test_host_facts_never_reads_host_identity(tmp_path):

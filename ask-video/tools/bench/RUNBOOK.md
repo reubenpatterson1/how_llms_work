@@ -61,6 +61,8 @@ cd "$DITTO_REPO" && conda env create -f environment.yaml
 conda activate ditto
 ```
 
+Ditto TensorRT needs cuDNN 8 (the DLAMI ships cuDNN 9). Install the cuDNN 8.9.x wheel into a directory on the data volume, put its lib dir first on `LD_LIBRARY_PATH` in `bench.env`, and make `polygraphy` (installed in the ditto env) available on `PATH`. Without cuDNN 8 the upstream converter fails on `libcudnn.so.8` but still prints success.
+
 (`ditto` is the env name in the upstream `environment.yaml`; use the name it declares if that differs. Note the interpreter with `which python` and use it as `<ditto-python>`.)
 
 Check that the checkpoints are real files and not LFS pointer stubs BEFORE the TensorRT rebuild in step 5:
@@ -81,6 +83,11 @@ git clone https://github.com/Soul-AILab/SoulX-FlashHead "$FLASHHEAD_REPO"
 conda create -y -n flashhead python=3.10 && conda activate flashhead
 pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
 pip install -r "$FLASHHEAD_REPO/requirements.txt"
+```
+
+Pins that worked on B0: the upstream requirements conflict (`mediapipe==0.10.9` is not on PyPI; `opencv-python>=4.12` needs numpy 2), so install `numpy==1.26.4 mediapipe==0.10.15 opencv-python==4.11.* opencv-python-headless==4.11.*`, do not pin `nvidia-nccl-cu12`, and install `xfuser==0.4.5` under a constraints file that keeps those versions (FlashHead Pro needs xfuser).
+
+```
 pip install ninja
 pip install flash_attn==2.8.0.post2 --no-build-isolation
 pip install "huggingface_hub[cli]"
@@ -147,7 +154,7 @@ $BENCH_PYTHON prep_inputs.py --wav /mnt/video/bench-in/<w1>.wav --wav /mnt/video
 bash trt_rebuild.sh
 ```
 
-It refuses to run unless the GPU is sm_89 and never overwrites existing engines. After a failed build, run `rm -rf "$DITTO_DATA_ROOT_TRT"` before retrying.
+It refuses to run unless the GPU is sm_89 and never overwrites existing engines. It now exits 5 unless exactly 12 `.engine` files exist (override with `DITTO_TRT_ENGINE_COUNT`); a full B0 build took about 40 minutes (2438 s). After a failed build, run `rm -rf "$DITTO_DATA_ROOT_TRT"` before retrying.
 
 Contingency: the upstream `cvt_onnx_to_trt.py` builds with the Ampere_Plus hardware-compatibility level on any sm>=80 GPU, so the engines may be slower than a native sm_89 build. If Ditto TRT misses the speed gate by 10% or less, rebuild natively. The script is the upstream clone, so keep a backup and edit it in place: `cp "$DITTO_REPO/scripts/cvt_onnx_to_trt.py" "$DITTO_REPO/scripts/cvt_onnx_to_trt.py.orig"`, then change BOTH `cap[0] >= 8` checks in `$DITTO_REPO/scripts/cvt_onnx_to_trt.py` to `False` (the polygraphy `Ampere_Plus` argument and the gridsample `config.hardware_compatibility_level` path). Then:
 
@@ -293,3 +300,18 @@ rm -f <the MuseTalk and LTX output media (they show your face)>
 Delete the laptop copy of the pairs after the verdict. Snapshot the data volume.
 
 **Last reminder.** The instance keeps billing until you turn it down: stop or terminate it yourself when testing is complete. Claude never changes security groups.
+
+## B0 outcome (2026-12-20, g6e.xlarge, 1x L40S)
+
+| Model | c1 speed / first frame | c2 | c3 | Slots |
+|---|---|---|---|---|
+| flashhead/lite | 3.25x / 500 ms | 2.29x / 743 ms | 1.55x / 946 ms (start buffer 1000 ms) | 3 PASS |
+| ditto/trt | 2.09x / 333 ms | 1.20x / 400 ms | 0.82x, start buffer 8000 ms FAIL | 2 |
+| flashhead/pro (no accelerator) | 0.56-0.58x offline | | out of memory (about 16 GiB per process) | 0 |
+| ditto/pytorch | never ran successfully | | | 0 |
+
+Re-run folder reproduced Lite (3.24x / 2.11x / 1.54x).
+
+Blind review picked FlashHead Pro and Pro-accelerator over the reference, with Lite and Ditto TRT below it, and Lite above Ditto.
+
+Owner decision: FlashHead Lite, VIDEO_SLOTS=3, because it is the only candidate that passed the first-frame gate and it beat Ditto on look.
