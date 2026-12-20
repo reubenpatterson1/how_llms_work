@@ -181,6 +181,7 @@ unset FLASHHEAD_LOSSY_ACCEL
 
 ```
 export RERUN_OUT=/mnt/video/bench-out/<date>-r2
+echo "export RERUN_OUT=$RERUN_OUT" >> /mnt/video/bench.env   # survives a new shell or reboot
 mkdir -p "$RERUN_OUT"
 BENCH_OUT=$RERUN_OUT BENCH_MODELS=<model/variant of the failed rows> bash run_matrix.sh 2>&1 | tee "$RERUN_OUT/matrix.log"
 $BENCH_PYTHON evaluate.py "$RERUN_OUT/results.jsonl"
