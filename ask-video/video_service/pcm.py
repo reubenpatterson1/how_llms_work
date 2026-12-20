@@ -47,6 +47,8 @@ class PcmError(Exception):
 class PcmSource:
     def __init__(self, url, key, fingerprint, session=None, clock=time.monotonic,
                  sleep=time.sleep):
+        if not isinstance(url, str) or not url.startswith("https://"):
+            raise ValueError("https url required")
         self.url = url
         self.key = key
         self.clock = clock
@@ -60,13 +62,10 @@ class PcmSource:
     @staticmethod
     def _read_body(r):
         raw = getattr(r, "raw", None)
-        try:
-            if raw is None:
-                body = r.content
-            else:
-                body = raw.read(MAX_BODY + 1, decode_content=True)
-        finally:
-            r.close()
+        if raw is None:
+            body = r.content
+        else:
+            body = raw.read(MAX_BODY + 1, decode_content=True)
         if len(body) > MAX_BODY:
             raise PcmError("too_big")
         return body
@@ -77,17 +76,23 @@ class PcmSource:
         while True:
             if stop():
                 return
+            r = None
             try:
                 r = self.session.get(self.url, params=[("id", speech_id), ("from", str(k))],
-                                     headers={"X-Video-Key": self.key}, timeout=TIMEOUT,
-                                     verify=False, allow_redirects=False, stream=True)
+                                     headers={"X-Video-Key": self.key,
+                                              "Accept-Encoding": "identity"},
+                                     timeout=TIMEOUT, verify=False, allow_redirects=False,
+                                     stream=True)
                 if r.status_code == 404:
                     raise PcmError("gone")
                 if r.status_code != 200:
                     raise PcmError("request")
                 body = self._read_body(r)
-            except requests.RequestException:
+            except (requests.RequestException, urllib3.exceptions.HTTPError):
                 raise PcmError("request") from None
+            finally:
+                if r is not None:
+                    r.close()
             done = r.headers.get("X-Done") == "1"
             if not body:
                 if done:

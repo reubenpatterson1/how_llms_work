@@ -122,6 +122,8 @@ class SlotPool:
                     todo.append(slot)
             self._cond.notify_all()
         for slot in todo:
+            if self._stop_event.is_set():
+                return
             for end in (slot.jobs, slot.out):
                 try:
                     end.close()
@@ -190,6 +192,8 @@ class SlotPool:
         if process.is_alive():
             process.kill()
             process.join(STOP_JOIN_S)
+            if process.is_alive():
+                log.warning("slot process survived kill")
 
     def release(self, slot, kill=False):
         process = None

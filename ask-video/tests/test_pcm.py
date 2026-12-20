@@ -3,6 +3,7 @@ import tempfile
 
 import pytest
 import requests
+import urllib3
 
 from video_service.pcm import (MAX_BODY, PcmError, PcmSource, PinnedAdapter, POLL_S, STALL_S,
                                read_fingerprint)
@@ -194,3 +195,34 @@ def test_stop_ends_pull():
     flag.append(1)
     assert list(gen) == []
     assert len(sess.calls) == 1
+
+
+@pytest.mark.parametrize("exc", [urllib3.exceptions.ProtocolError("reset"),
+                                 urllib3.exceptions.ReadTimeoutError(None, "u", "t")])
+def test_mid_body_urllib3_errors_map_to_request(exc):
+    class Raw:
+        def read(self, n, decode_content=True):
+            raise exc
+
+    r = Resp(200, b"", {"X-Sample-Rate": "24000"})
+    r.raw = Raw()
+    src, _, _ = source([r])
+    with pytest.raises(PcmError, match="request"):
+        list(src.pull("x"))
+
+
+def test_response_closed_on_error_status_and_identity_encoding():
+    closed = []
+    r = Resp(500)
+    r.close = lambda: closed.append(1)
+    src, sess, _ = source([r])
+    with pytest.raises(PcmError, match="request"):
+        list(src.pull("x"))
+    assert closed == [1]
+    assert sess.calls[0][1]["headers"]["Accept-Encoding"] == "identity"
+
+
+@pytest.mark.parametrize("bad", ["http://ask.test/x", "", None, "ftp://ask.test"])
+def test_url_must_be_https(bad):
+    with pytest.raises(ValueError, match="https url required"):
+        PcmSource(bad, KEY, FP, session=FakeSession([Resp(200)]))

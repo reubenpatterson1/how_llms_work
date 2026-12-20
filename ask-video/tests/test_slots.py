@@ -457,3 +457,36 @@ def test_spawn_start_passes_plain_dict():
     assert type(seen["args"][3]) is dict and seen["args"][3] == dict(os.environ)
     assert seen["args"][:3] == (2, "flashhead-lite", "warm.png")
     assert seen["daemon"] is True and seen["started"]
+
+
+def test_reap_warns_when_process_survives_kill(monkeypatch, caplog):
+    monkeypatch.setattr(slots, "STOP_JOIN_S", 0.01)
+
+    class Immortal:
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+        def join(self, timeout=None):
+            pass
+
+        def is_alive(self):
+            return True
+
+    SlotPool._reap(Immortal())
+    assert "slot process survived kill" in caplog.text
+
+
+def test_supervise_skips_spawn_after_stop():
+    clock = Clock()
+    pool, f = make_pool(1, clock)
+    f.latest(0).kill_now()
+    pool.supervise_once()
+    n = len(f.procs)
+    pool._stop_event.set()
+    clock.t += 60
+    pool.supervise_once()
+    assert len(f.procs) == n
+    pool.stop()
