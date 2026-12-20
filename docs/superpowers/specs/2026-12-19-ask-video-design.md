@@ -221,8 +221,8 @@ The video job starts when its speech job **starts rendering**, so the worker is 
 ### 8.3 Video worker API
 
 - **`GET /healthz`** (no key):
-  - `200 ok` when every slot is loaded and warm;
-  - `503 {"error":"not_ready"}` before then, or when every render process is down;
+  - `200 ok` once every slot has warmed for the first time, and afterwards while at least one slot is warm (section 9: fewer slots until a restarted one is warm) *(rev 2: pre-flight fix, plan ruling R52)*;
+  - `503 {"error":"not_ready"}` before the first full warm-up, or when no slot is warm;
   - `503 {"error":"stuck"}` when any slot has been held for more than 120 s.
 - **`POST /v1/stream`**:
   - Header `X-Video-Key`, compared with `hmac.compare_digest`. JSON with exactly the keys `{"speech_id": 32 lowercase hex, "identity": registered name}`; body ≤ 1024 bytes.
@@ -279,7 +279,7 @@ Otherwise the response has no `video` flag, and `video_status` records why.
   - `&fb=wait|media_error` records `video_fallback` (first value wins).
 - `GET /video?id=&from=k&to=n` (0 ≤ k < n ≤ chunks) returns the concatenated chunks `[k, n)` as `video/mp4`; anything else gives `404 {"error":"gone"}`. **My call:** an explicit `to`, because the relay passes back no headers, so the browser cannot otherwise tell how many chunks a body holds.
 - `GET /video?idle=1` returns the idle loop, cached in memory from the worker's `/v1/idle`, only to invites with video enabled; otherwise 404. **My call:** the face is never a public static asset, and the kill switch also removes it.
-- `GET /video-pcm?id=&from=k` is internal and is not in the relay's `ALLOWED`. It requires `X-Video-Key`, and `X-Ask-Key` does not grant access. It returns the raw PCM `[k, samples)` with the headers `X-Sample-Rate`, `X-Samples` and `X-Done: 0|1`, and only for a speech job whose video job is streaming. Otherwise 404.
+- `GET /video-pcm?id=&from=k` is internal and is not in the relay's `ALLOWED`. It requires `X-Video-Key`, and `X-Ask-Key` does not grant access. It returns the raw PCM `[k, samples)` with the headers `X-Sample-Rate`, `X-Samples` and `X-Done: 0|1`, and only for a speech job whose video job is streaming. Otherwise 404. Before the first speech frame it returns 200 with an empty body, `X-Samples` and `X-Done`, and no `X-Sample-Rate`; the worker polls again *(rev 2: pre-flight fix, plan ruling R76)*.
 
 **Jobs:**
 
@@ -603,3 +603,4 @@ Anything that changes behaviour comes back to this design.
 6. **Instance** (12, 15). The B0 host, a g6e.xlarge, is the production host; the g6e.2xlarge becomes the resize target if F4 shows the work is CPU-bound. The idle-stop "my call" is withdrawn because it contradicted owner decision 17.2.
 7. **Cold start** (12, 13, 17). Not yet measured. New gate G-CS reads it after W3; ≤ 180 s makes on-demand operation workable; the owner decides.
 8. **Staging placement** (14, my call). W4 staging runs on the production container with `ASK_VIDEO=owner` and widget v4, because the PCM pull would otherwise need a third SG rule and a second pinned certificate. The relay route and `log.html` deploy at W4.
+9. **Pre-flight fixes** (8.3, 8.4). `/healthz` stays `ok` after the first full warm-up while at least one slot is warm (plan R52); `/video-pcm` answers an empty 200 before the first speech frame (plan R76). All other pre-flight fixes live in the plan (R71-R86).
