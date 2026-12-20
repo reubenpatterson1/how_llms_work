@@ -178,6 +178,26 @@ def test_host_facts_never_reads_host_identity(tmp_path):
     assert (out / "requirements-flashhead.lock.txt").exists()
 
 
+def test_host_facts_bench_commit_from_script_location(tmp_path):
+    import shutil
+    tb = tool_bin(tmp_path)
+    write_exe(tb / "nvidia-smi", "exit 1\n")
+    write_exe(tmp_path / "py", "exit 1\n")
+    for name, want in (("abc1234def", "abc1234def"), ("not-a-sha", "unknown")):
+        d = tmp_path / name / "ask-video" / "tools" / "bench"
+        d.mkdir(parents=True)
+        shutil.copy(BENCH / "host_facts.sh", d / "host_facts.sh")
+        out = tmp_path / ("out-" + name)
+        env = {**os.environ, "PATH": f"{tb}:{os.environ['PATH']}",
+               "DITTO_PYTHON": str(tmp_path / "py"),
+               "FLASHHEAD_PYTHON": str(tmp_path / "py")}
+        r = subprocess.run(["bash", str(d / "host_facts.sh"), str(out)],
+                           env=env, capture_output=True, text=True,
+                           cwd=str(tmp_path))
+        assert r.returncode == 0, r.stderr
+        assert f"bench-commit {want}\n" in (out / "host-facts.txt").read_text()
+
+
 def test_bench_has_no_ip_literals_or_secrets():
     header = re.compile("BEGIN [A-Z ]*PRIVATE" + " KEY")
     pats = (re.compile(r"\b\d{1,3}(\.\d{1,3}){3}\b"),

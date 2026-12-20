@@ -10,6 +10,10 @@ mkdir -p "$OUT"
 F="$OUT/host-facts.txt"
 DPY="${DITTO_PYTHON:-python}"
 FPY="${FLASHHEAD_PYTHON:-python}"
+sha=$(basename "$(cd "$(dirname "$0")/../../.." && pwd)")
+if ! printf '%s' "$sha" | grep -Eq '^[0-9a-fA-F]{7,40}$'; then
+  sha=unknown
+fi
 
 {
   echo "python-ditto $("$DPY" -V 2>&1 || echo none)"
@@ -21,7 +25,7 @@ FPY="${FLASHHEAD_PYTHON:-python}"
   echo "ditto-commit $(git -C "${DITTO_REPO:-/nonexistent}" rev-parse HEAD 2>/dev/null || echo none)"
   echo "flashhead-commit $(git -C "${FLASHHEAD_REPO:-/nonexistent}" rev-parse HEAD 2>/dev/null || echo none)"
   echo "engines-sha256 $(sha256sum "${DITTO_DATA_ROOT_TRT:-/nonexistent}/SHA256SUMS" 2>/dev/null || echo none)"
-  echo "bench-commit $(for t in /mnt/video/bench/bench-*.tar; do [ -f "$t" ] && git get-tar-commit-id < "$t" && break; done 2>/dev/null || echo unknown)"
+  echo "bench-commit $sha"
   echo "flashhead-lossy-accel ${FLASHHEAD_LOSSY_ACCEL:-unset}"
   echo "recorded $(date -u +%F)"
 } > "$F"

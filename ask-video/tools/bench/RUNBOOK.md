@@ -149,7 +149,13 @@ bash trt_rebuild.sh
 
 It refuses to run unless the GPU is sm_89 and never overwrites existing engines. After a failed build, run `rm -rf "$DITTO_DATA_ROOT_TRT"` before retrying.
 
-Contingency: the upstream `cvt_onnx_to_trt.py` builds with the Ampere_Plus hardware-compatibility level on any sm>=80 GPU, so the engines may be slower than a native sm_89 build. If Ditto TRT misses the speed gate by 10% or less, rebuild into a second folder using a copy of the script with the compatibility flag forced off, then re-run `ditto/trt` into its OWN results folder (new `BENCH_OUT`, never the same folder), and record in `host-facts.txt` which build (default or native) was used.
+Contingency: the upstream `cvt_onnx_to_trt.py` builds with the Ampere_Plus hardware-compatibility level on any sm>=80 GPU, so the engines may be slower than a native sm_89 build. If Ditto TRT misses the speed gate by 10% or less, rebuild natively. The script is the upstream clone, so keep a backup and edit it in place: `cp "$DITTO_REPO/scripts/cvt_onnx_to_trt.py" "$DITTO_REPO/scripts/cvt_onnx_to_trt.py.orig"`, then change BOTH `cap[0] >= 8` checks in `$DITTO_REPO/scripts/cvt_onnx_to_trt.py` to `False` (the polygraphy `Ampere_Plus` argument and the gridsample `config.hardware_compatibility_level` path). Then:
+
+```
+DITTO_DATA_ROOT_TRT=$DITTO_REPO/checkpoints/ditto_trt_sm89_native bash trt_rebuild.sh
+```
+
+Re-run `ditto/trt` into its OWN results folder (new `BENCH_OUT`, never the same folder) with the SAME `DITTO_DATA_ROOT_TRT=$DITTO_REPO/checkpoints/ditto_trt_sm89_native` override set, and run `host_facts.sh` with that same override so `host-facts.txt` records which engines (default or native) were used. Without the override the re-run silently measures the old engines.
 
 ## 6. Dry run
 
@@ -169,7 +175,7 @@ mkdir -p "$BENCH_OUT"
 BENCH_MODELS="flashhead/pro ditto/trt ditto/pytorch flashhead/lite" bash run_matrix.sh 2>&1 | tee "$BENCH_OUT/matrix.log"
 ```
 
-A failed run prints `run failed: ... (continuing)` and the loop goes on. The encoder probe and the evaluation run at the end.
+A failed run prints `run failed: ... (continuing)` and the loop goes on. The encoder probe and the evaluation run at the end. A busy GPU is different: `run_matrix.sh` stops with exit 3 (before the encoder probe and the evaluation), and `tee` hides the exit code. Check `matrix.log` for `GPU still in use`; if present, kill the leftover processes and re-run the remaining rows into `RERUN_OUT` (see Re-runs below).
 
 Only if Pro misses the real-time bar, re-run Pro with the accelerator into a separate folder and judge its quality by eye (step 9):
 
@@ -224,7 +230,7 @@ Then:
 $BENCH_PYTHON blind_prep.py --reference /mnt/video/bench-in/pilot_clip3_8steps.mp4 --candidate ditto/trt=<render> --candidate flashhead/lite=<render> --candidate flashhead/pro=<render> --candidate flashhead/pro-accel=<render> [--candidate musetalk=<render>] --out "$BENCH_OUT/blind" --key "$BENCH_OUT/blind-key.json"
 ```
 
-`blind_prep.py` crops every input to a centred square, scales it to 512x512 at 25 fps, strips metadata, and keeps only the reference's audio on every pair. Pairs are cut to the shorter clip. Copy `blind/` to your laptop outside any git folder, fill in `ratings.csv`, and only then open the key.
+To include MuseTalk, run its step-11 `timed_cmd.py` line first; otherwise omit the musetalk candidate. `blind_prep.py` crops every input to a centred square, scales it to 512x512 at 25 fps, strips metadata, and keeps only the reference's audio on every pair. Pairs are cut to the shorter clip. Copy `blind/` to your laptop outside any git folder, fill in `ratings.csv`, and only then open the key.
 
 ## 10. Cold start
 
@@ -237,7 +243,7 @@ cd /mnt/video/bench/<sha>/ask-video/tools/bench
 "$FLASHHEAD_PYTHON" run.py --model flashhead --variant pro --mode online --concurrency <slots> --cold-start --source "$BENCH_SOURCE" --out "$BENCH_OUT"
 ```
 
-`<slots>` is the slot count printed by `evaluate.py` (the `slots 3` or `slots 2` line; run the step-12 command first, it prints the slot count even while the look verdict is still pending), not a fixed 3. Run only the lines of the variants that passed (use `ditto --variant pytorch` with `$DITTO_PYTHON` if that one passed). `--source` is required; without it the run exits with code 2.
+`<slots>` is the slot count printed by `evaluate.py` (the `slots 3` or `slots 2` line; run `$BENCH_PYTHON evaluate.py "$BENCH_OUT/results.jsonl"` first, WITHOUT `--look-ok`, and read its `slots N` line; it prints the slot count even while the look verdict is still pending. If the passing rows are in a re-run folder, evaluate `"$RERUN_OUT/results.jsonl"` separately the same way), not a fixed 3. Run only the lines of the variants that passed (use `ditto --variant pytorch` with `$DITTO_PYTHON` if that one passed). `--source` is required; without it the run exits with code 2.
 
 `total_s` includes your own login delay (the record counts from kernel boot until the run ends). The production estimate is boot-to-service-ready plus `load_warm_s`, not `total_s`.
 
