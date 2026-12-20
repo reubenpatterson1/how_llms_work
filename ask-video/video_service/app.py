@@ -14,7 +14,7 @@ from flask import Flask, Response, jsonify, request
 from video_service.framing import END, frame
 from video_service.identity import load_identities
 from video_service.models import MODELS
-from video_service.pcm import PcmSource, read_fingerprint
+from video_service.pcm import PcmError, PcmSource, read_fingerprint
 from video_service.slots import DRAIN_S, SlotPool, spawn_start
 
 log = logging.getLogger("video_service.app")
@@ -75,6 +75,7 @@ class _Body:
 
 def create_app(pool, identities, key, pcm_factory, clock=time.monotonic):
     app = Flask(__name__, static_folder=None)
+    app.extensions["pool"] = pool
     key_bytes = key.encode("utf-8")
 
     @app.after_request
@@ -146,7 +147,9 @@ def create_app(pool, identities, key, pcm_factory, clock=time.monotonic):
                         _send(slot, ("pcm", jid, rate, data))
                 if not stop.is_set():
                     _send(slot, ("end", jid))
-            except Exception:  # PcmError and any other source failure cancel the job
+            except Exception as e:  # any source failure cancels the job
+                reason = e.args[0] if isinstance(e, PcmError) and e.args else type(e).__name__
+                log.info("pcm failure reason=%s", reason)
                 try:
                     _send(slot, ("cancel", jid))
                 except Exception:
@@ -167,6 +170,16 @@ def create_app(pool, identities, key, pcm_factory, clock=time.monotonic):
                     st["idle"] = True
                     return
 
+        def cancel_async():
+            # the request thread must never block on the jobs pipe: a feeder stuck in send
+            # holds send_lock; killing the process on release makes every blocked send fail
+            def run():
+                try:
+                    _send(slot, ("cancel", jid))
+                except Exception:
+                    pass
+            threading.Thread(target=run, daemon=True).start()
+
         def cleanup(status):
             if st["closed"]:
                 return
@@ -174,16 +187,12 @@ def create_app(pool, identities, key, pcm_factory, clock=time.monotonic):
             try:
                 stop.set()
                 if not st["complete"]:
-                    try:
-                        _send(slot, ("cancel", jid))
-                    except Exception:
-                        pass
+                    cancel_async()
                 drain()
                 if feeder is not None:
                     feeder.join(FEEDER_JOIN_S)
             finally:
-                stuck = feeder is not None and feeder.is_alive()
-                pool.release(slot, kill=(not st["idle"]) or stuck)
+                pool.release(slot, kill=not st["idle"])
             stats = st["stats"] or {}
             media_s = float(stats.get("media_s", 0.0))
             elapsed = clock() - t0
@@ -198,67 +207,74 @@ def create_app(pool, identities, key, pcm_factory, clock=time.monotonic):
             return jsonify({"error": "failed"}), 500
 
         try:
-            _send(slot, ("start", jid, str(identity.source)))
-        except Exception:
-            return fail()
-        feeder = threading.Thread(target=feed, daemon=True)
-        feeder.start()
-
-        init = first = None
-        deadline = clock() + FIRST_WAIT_S
-        while first is None:
             try:
-                msg = out.read(deadline)
-            except EOFError:
+                _send(slot, ("start", jid, str(identity.source)))
+            except Exception:
                 return fail()
-            if msg is None:  # silent render process: fail() cancels the job
-                return fail()
-            kind = msg[0]
-            if kind == "init":
-                init = msg[2]
-            elif kind == "frag" and init is not None:
-                first = msg[2]
-            elif kind == "idle":
-                st["idle"] = True
-                return fail()
-            elif kind in ("error", "done", "frag"):
-                return fail()
-        try:
-            frame_init, frame_first = frame(init), frame(first)
-        except ValueError:
-            return fail()
+            thread = threading.Thread(target=feed, daemon=True)
+            thread.start()
+            feeder = thread
 
-        def body():
-            yield frame_init
-            yield frame_first
-            while True:
+            init = first = None
+            deadline = clock() + FIRST_WAIT_S
+            while first is None:
                 try:
-                    msg = out.read()
+                    msg = out.read(deadline)
                 except EOFError:
-                    return
+                    return fail()
+                if msg is None:  # silent render process: fail() cancels the job
+                    return fail()
                 kind = msg[0]
-                if kind == "frag":
-                    try:
-                        data = frame(msg[2])
-                    except ValueError:
-                        return
-                    yield data
-                elif kind == "done":
-                    st["stats"] = msg[2]
-                    st["complete"] = True
-                    yield END
-                    return
-                else:
-                    if kind == "idle":
-                        st["idle"] = True
-                    return
+                if kind == "init":
+                    init = msg[2]
+                elif kind == "frag" and init is not None:
+                    first = msg[2]
+                elif kind == "idle":
+                    st["idle"] = True
+                    return fail()
+                elif kind in ("error", "done", "frag"):
+                    return fail()
+            try:
+                frame_init, frame_first = frame(init), frame(first)
+            except ValueError:
+                return fail()
 
-        resp = Response(_Body(body(), lambda: cleanup(200)), status=200, mimetype="application/octet-stream",
-                        direct_passthrough=True)
-        resp.headers["X-Video-Format"] = "fmp4_framed"
-        resp.headers["X-Chunk-Ms"] = "1000"
-        resp.headers["X-Video-Mime"] = MIME
-        return resp
+            def body():
+                yield frame_init
+                yield frame_first
+                while True:
+                    try:
+                        msg = out.read(clock() + FIRST_WAIT_S)
+                    except EOFError:
+                        return
+                    if msg is None:  # silent render process: cleanup cancels and kills
+                        return
+                    kind = msg[0]
+                    if kind == "frag":
+                        try:
+                            data = frame(msg[2])
+                        except ValueError:
+                            return
+                        yield data
+                    elif kind == "done":
+                        st["stats"] = msg[2]
+                        st["complete"] = True
+                        yield END
+                        return
+                    else:
+                        if kind == "idle":
+                            st["idle"] = True
+                        return
+
+            resp = Response(_Body(body(), lambda: cleanup(200)), status=200, mimetype="application/octet-stream",
+                            direct_passthrough=True)
+            resp.headers["X-Video-Format"] = "fmp4_framed"
+            resp.headers["X-Chunk-Ms"] = "1000"
+            resp.headers["X-Video-Mime"] = MIME
+            return resp
+        except BaseException:
+            cleanup(500)
+            raise
 
     @app.get("/v1/idle")
     def idle():

@@ -3,12 +3,14 @@ import json
 import logging
 import multiprocessing
 import struct
+import types
 import threading
 import time
 
 import numpy as np
 import pytest
 
+from video_service import app as app_mod
 from video_service.app import MIME, build, create_app
 from video_service.identity import Identity
 from video_service.models import FakeModel
@@ -33,7 +35,10 @@ def pcm_bytes(seconds):
 class FakePcm:
     """Scripted source: audio chunks, then done; or an error; or hold open until stopped."""
 
-    def __init__(self, seconds=0.0, error=None, hold=False, seen=None):
+    def __init__(self, seconds=0.0, error=None, hold=False, seen=None, block=None,
+                 empty_first=False):
+        self.block = block
+        self.empty_first = empty_first
         self.seconds = seconds
         self.error = error
         self.hold = hold
@@ -44,6 +49,8 @@ class FakePcm:
             self.seen.append(threading.current_thread())
         if self.error:
             raise PcmError(self.error)
+        if self.empty_first:
+            yield (None, b"", False)
         data = pcm_bytes(self.seconds)
         step = int(0.4 * RATE) * 2
         for i in range(0, len(data), step):
@@ -52,12 +59,15 @@ class FakePcm:
             yield (RATE, data[i:i + step], False if self.hold else i + step >= len(data))
         while self.hold and not stop():
             time.sleep(0.005)
+        if self.block is not None:  # a feeder stuck in a network read that ignores stop
+            self.block.wait(10)
 
 
 class ThreadProc:
     """A render process run in a thread: the real slot_main with FakeModel and FakeMuxer."""
 
-    def __init__(self, index, model_factory, kills):
+    def __init__(self, index, model_factory, kills, on_kill=None):
+        self.on_kill = on_kill
         self.jobs_r, self.jobs_s = multiprocessing.Pipe(duplex=False)
         self.out_r, self.out_s = multiprocessing.Pipe(duplex=False)
         self.gone = threading.Event()
@@ -69,7 +79,7 @@ class ThreadProc:
         try:
             slot_main(index, "m", "src.png", {}, self.jobs_r, self.out_s,
                       model_factory=model_factory, muxer_factory=FakeMuxer)
-        except (EOFError, OSError):
+        except (EOFError, OSError, SystemExit):
             pass
         finally:
             self.gone.set()
@@ -80,6 +90,8 @@ class ThreadProc:
 
     def terminate(self):
         self.kills.append(1)
+        if self.on_kill:
+            self.on_kill()
         self.jobs_s.close()
 
     def kill(self):
@@ -89,8 +101,39 @@ class ThreadProc:
         self.gone.wait(timeout)
 
 
+class SpyConn:
+    def __init__(self, conn, log):
+        self._conn = conn
+        self._log = log
+
+    def send(self, msg):
+        self._log.append(msg)
+        self._conn.send(msg)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+class GatedModel(FakeModel):
+    """Blocks in render_slice number `block_at` until `gate` is set; `die_at` kills the thread."""
+
+    def __init__(self, gate, block_at=None, die_at=None):
+        super().__init__()
+        self.gate = gate
+        self.block_at = block_at
+        self.die_at = die_at
+
+    def render_slice(self, samples):
+        if self.slices == self.die_at:
+            raise SystemExit  # not an Exception: ends the render thread, closing its out pipe
+        if self.slices == self.block_at:
+            self.gate.wait(10)
+        return super().render_slice(samples)
+
+
 class Rig:
-    def __init__(self, n=1, model_factory=None, scripts=None):
+    def __init__(self, n=1, model_factory=None, scripts=None, on_kill=None):
+        self.sent = []
         self.kills = []
         self.spawned = []
         self.scripts = list(scripts or [])
@@ -98,10 +141,10 @@ class Rig:
         mf = model_factory or (lambda env: FakeModel())
 
         def start_process(index):
-            p = ThreadProc(index, mf, self.kills)
+            p = ThreadProc(index, mf, self.kills, on_kill)
             self.spawned.append(p)
             p.thread.start()
-            return p, p.jobs_s, p.out_r
+            return p, SpyConn(p.jobs_s, self.sent), p.out_r
 
         self.pool = SlotPool(n, start_process)
         self.pool.start()
@@ -429,4 +472,152 @@ def test_build_succeeds_with_good_env(tmp_path):
         return p, p.jobs_s, p.out_r
 
     app = build(env, gpu_count=lambda: 1, start_process=start_process)
-    assert app.test_client().get("/healthz").status_code in (200, 503)
+    pool = app.extensions["pool"]
+    try:
+        deadline = time.monotonic() + 10
+        while pool.state() != "ok":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert app.test_client().get("/healthz").status_code == 200
+    finally:
+        pool.stop()
+
+
+class HangSlot:
+    """A slot whose render process never reads jobs and never writes out (hang probe)."""
+
+    def __init__(self):
+        self.index = 0
+        self.jid = 1
+        self.send_lock = threading.Lock()
+        self.jobs_r, self.jobs = multiprocessing.Pipe(duplex=False)
+        self.out, self.out_s = multiprocessing.Pipe(duplex=False)
+
+
+class HangPool:
+    def __init__(self, slot):
+        self.slot = slot
+        self.released = []
+
+    def state(self):
+        return "ok"
+
+    def acquire(self, timeout=2.0):
+        return self.slot
+
+    def release(self, slot, kill=False):
+        self.released.append(kill)
+        if kill:
+            self.slot.jobs_r.close()  # a killed process: blocked sends now fail
+
+
+class BigPcm:
+    def pull(self, sid, stop=lambda: False):
+        yield (RATE, b"\x00\x00" * (512 * 1024), False)  # larger than the pipe buffer
+        while not stop():
+            time.sleep(0.01)
+
+
+def test_cleanup_never_blocks_on_a_full_jobs_pipe(monkeypatch):
+    monkeypatch.setattr(app_mod, "FIRST_WAIT_S", 0.5)
+    monkeypatch.setattr(app_mod, "DRAIN_S", 0.5)
+    monkeypatch.setattr(app_mod, "FEEDER_JOIN_S", 0.5)
+    slot = HangSlot()
+    pool = HangPool(slot)
+    ids = {"reuben": Identity("reuben", "src.png", None)}
+    c = create_app(pool, ids, KEY, BigPcm).test_client()
+    res = {}
+
+    def go():
+        res["r"] = c.post("/v1/stream", data=BODY, headers=HDR)
+
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    t.join(15)
+    assert not t.is_alive()
+    assert res["r"].status_code == 500
+    assert pool.released == [True]
+
+
+def test_silent_process_before_first_media_times_out_and_kills(make_rig, monkeypatch):
+    monkeypatch.setattr(app_mod, "FIRST_WAIT_S", 0.3)
+    monkeypatch.setattr(app_mod, "DRAIN_S", 0.3)
+    gate = threading.Event()
+    rig = make_rig(model_factory=lambda env: GatedModel(gate, block_at=0),
+                   scripts=[FakePcm(1.0)], on_kill=gate.set)
+    r = rig.post()
+    assert r.status_code == 500 and r.get_json() == {"error": "failed"}
+    assert rig.kills == [1]
+    assert rig.pool.slots[0].held_since is None
+    assert ("cancel", 1) in rig.sent
+
+
+def test_render_death_before_media_is_500_and_killed(make_rig):
+    gate = threading.Event()
+    rig = make_rig(model_factory=lambda env: GatedModel(gate, die_at=0), scripts=[FakePcm(1.0)])
+    r = rig.post()
+    assert r.status_code == 500
+    assert rig.kills == [1]
+    assert rig.pool.slots[0].held_since is None
+
+
+def test_silence_after_first_frames_ends_stream_and_kills(make_rig, monkeypatch):
+    monkeypatch.setattr(app_mod, "FIRST_WAIT_S", 0.3)
+    monkeypatch.setattr(app_mod, "DRAIN_S", 0.3)
+    gate = threading.Event()
+    rig = make_rig(model_factory=lambda env: GatedModel(gate, block_at=1),
+                   scripts=[FakePcm(3.0)], on_kill=gate.set)
+    r = rig.post()
+    assert r.status_code == 200
+    data = b"".join(r.response)
+    r.close()
+    assert data[-4:] != b"\x00" * 4
+    assert parse(data + b"\x00" * 4)[0] == b"INIT"
+    assert rig.kills == [1]
+    assert rig.pool.slots[0].held_since is None
+
+
+def test_idle_seen_with_stuck_feeder_is_not_killed(make_rig, monkeypatch):
+    monkeypatch.setattr(app_mod, "FEEDER_JOIN_S", 0.2)
+    block = threading.Event()
+    rig = make_rig(model_factory=lambda env: FakeModel(fail_at=1),
+                   scripts=[FakePcm(3.0, block=block)])
+    try:
+        r = rig.post()
+        assert r.status_code == 200
+        b"".join(r.response)
+        r.close()
+        assert rig.kills == []
+        assert rig.pool.slots[0].held_since is None
+    finally:
+        block.set()
+
+
+def test_feeder_start_failure_does_not_leak_the_slot(make_rig, monkeypatch):
+    real = threading.Thread
+
+    class BadThread(real):
+        def start(self):
+            if getattr(self, "_target", None) is not None and self._target.__name__ == "feed":
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    monkeypatch.setattr(app_mod, "threading",
+                        types.SimpleNamespace(Thread=BadThread, Event=threading.Event,
+                                              Lock=threading.Lock))
+    rig = make_rig(n=1, scripts=[FakePcm(1.0)])
+    r = rig.post()
+    assert r.status_code == 500
+    slot = rig.pool.acquire(timeout=2)
+    assert slot is not None
+    rig.pool.release(slot)
+
+
+def test_empty_pcm_yield_sends_no_pcm_message(make_rig):
+    rig = make_rig(scripts=[FakePcm(1.0, empty_first=True)])
+    r = rig.post()
+    b"".join(r.response)
+    r.close()
+    pcm_msgs = [m for m in rig.sent if m[0] == "pcm"]
+    assert pcm_msgs and all(m[2] == RATE and len(m[3]) > 0 for m in pcm_msgs)
+    assert [m[0] for m in rig.sent][0] == "start" and rig.sent[-1][0] in ("end", "cancel")
