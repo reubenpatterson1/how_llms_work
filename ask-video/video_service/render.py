@@ -1,4 +1,5 @@
 """Render-process job loop: PCM in, framed fMP4 messages out (plan R53, R54, R72, R73)."""
+import os
 import threading
 import time
 
@@ -143,7 +144,7 @@ def run_job(model, jid, source, jobs, out, send_lock, muxer_factory, clock=time.
 
 def slot_main(slot, model_name, warm_source, env, jobs, out, model_factory=None,
               muxer_factory=None):
-    if env.get("FLASHHEAD_LOSSY_ACCEL"):
+    if "FLASHHEAD_LOSSY_ACCEL" in os.environ or "FLASHHEAD_LOSSY_ACCEL" in env:
         raise RuntimeError("FLASHHEAD_LOSSY_ACCEL must not be set")
     muxer_factory = muxer_factory or Muxer
     model = model_factory(env) if model_factory else make_model(model_name, env)

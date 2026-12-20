@@ -13,6 +13,11 @@ from video_service.render import run_job, slot_main
 RATE = 24000
 
 
+def recv(r):
+    assert r.out_r.poll(5), "timed out waiting for render output"
+    return r.out_r.recv()
+
+
 def pcm(seconds, rate=RATE):
     n = int(round(seconds * rate))
     t = np.arange(n) / rate
@@ -91,26 +96,38 @@ def test_resampled_length():
 
     class Spy(FakeModel):
         def render_slice(self, samples):
-            seen.append(len(samples))
+            seen.append(np.array(samples))
             return super().render_slice(samples)
 
     r = Rig(Spy(frames_per_slice=10))
     r.send_audio(1, 3.0)
     r.jobs_send(("end", 1))
     assert r.run(1) == "done"
-    assert all(n == r.model.slice_samples for n in seen)
-    total = len(seen) * r.model.slice_samples
-    assert abs(total - 3 * RATE * 2 // 3) < r.model.slice_samples + 32
+    assert all(len(x) == r.model.slice_samples for x in seen)
+    allx = np.concatenate(seen)
+    n_real = len(np.trim_zeros(allx, "b"))
+    assert abs(n_real - 3 * RATE * 2 // 3) <= 32
 
 
 def test_cancel_mid_job_aborts_and_no_done():
-    r = Rig()
-    r.send_audio(1, 0.4)
-    r.jobs_send(("cancel", 1))
+    rig = []
+
+    class CancelAfterFirst(FakeModel):
+        def render_slice(self, samples):
+            frames = super().render_slice(samples)
+            if self.slices == 1:
+                rig[0].jobs_send(("cancel", 1))
+            return frames
+
+    r = Rig(CancelAfterFirst())
+    rig.append(r)
+    r.send_audio(1, 1.5)
     assert r.run(1) == "cancelled"
-    kinds = [m[0] for m in r.messages()]
+    msgs = r.messages()
+    kinds = [m[0] for m in msgs]
+    assert len(r.muxers) == 1 and r.muxers[0].aborted
     assert "done" not in kinds and "error" not in kinds
-    assert all(m.aborted for m in r.muxers)
+    assert kinds[0] == "init"
 
 
 def test_model_failure_sends_error():
@@ -137,7 +154,7 @@ def test_slot_main_ready_then_idle_after_each_job():
                          kwargs={"model_factory": lambda env: r.model,
                                  "muxer_factory": r.factory}, daemon=True)
     t.start()
-    ready = r.out_r.recv()
+    ready = recv(r)
     assert ready[0] == "ready" and ready[1] >= 0 and ready[2] >= 0
     assert r.model.begins == 1  # warm
     for jid in (1, 2):
@@ -145,7 +162,7 @@ def test_slot_main_ready_then_idle_after_each_job():
         r.send_audio(jid, 0.5)
         r.jobs_send(("end", jid))
         while True:
-            m = r.out_r.recv()
+            m = recv(r)
             if m[0] == "idle":
                 assert m[1] == jid
                 break
@@ -155,10 +172,12 @@ def test_slot_main_ready_then_idle_after_each_job():
     assert not t.is_alive()
 
 
-def test_slot_main_refuses_lossy_accel():
+@pytest.mark.parametrize("value", ["0", "1"])
+def test_slot_main_refuses_lossy_accel(monkeypatch, value):
     r = Rig()
+    monkeypatch.setenv("FLASHHEAD_LOSSY_ACCEL", value)
     with pytest.raises(RuntimeError, match="FLASHHEAD_LOSSY_ACCEL must not be set"):
-        slot_main(0, "x", "w", {"FLASHHEAD_LOSSY_ACCEL": "1"}, r.jobs_r, r.out_s,
+        slot_main(0, "x", "w", {}, r.jobs_r, r.out_s,
                   model_factory=lambda env: r.model, muxer_factory=r.factory)
     assert not r.out_r.poll(0)
 
@@ -169,13 +188,13 @@ def test_two_jobs_back_to_back_one_idle_each():
                          kwargs={"model_factory": lambda env: r.model,
                                  "muxer_factory": r.factory}, daemon=True)
     t.start()
-    assert r.out_r.recv()[0] == "ready"
+    assert recv(r)[0] == "ready"
     r.jobs_send(("start", 1, "src.png"))
     r.send_audio(1, 0.5)
     r.jobs_send(("end", 1))
-    msgs = [r.out_r.recv()]
+    msgs = [recv(r)]
     while msgs[-1][0] != "idle":  # the front waits for idle before the next start
-        msgs.append(r.out_r.recv())
+        msgs.append(recv(r))
     r.jobs_send(("start", 2, "src.png"))
     r.jobs_send(("pcm", 1, RATE, pcm(0.4)))
     r.jobs_send(("cancel", 1))
@@ -184,7 +203,7 @@ def test_two_jobs_back_to_back_one_idle_each():
     r.jobs_send(("cancel", 1))
     r.jobs_send(("end", 2))
     while msgs[-1] != ("idle", 2):
-        msgs.append(r.out_r.recv())
+        msgs.append(recv(r))
     r.jobs_send(("stop",))
     t.join(10)
     assert not t.is_alive()
