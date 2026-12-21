@@ -1126,6 +1126,12 @@ export function mount(doc, win, boot) {
     return cur.autoOn && auto.get() && isOpen && !closing && !cur.userStopped && player.running && player.playingId === null && v === cur && e === latest && !e.playedSent && !cur.played && !micBusy() && e.status.state === 'ready'
   }
 
+  function autoPlayed(cur) {
+    if (v !== cur || cur.flagged || cur.how !== 'auto') return
+    cur.flagged = true
+    flag(cur, { p: 2 })
+  }
+
   function tryVideoAuto(cur) {
     if (v !== cur || cur.autoTried || cur.fs.name !== 'idle' || !cur.fs.ready || !autoOk(cur)) return
     cur.autoTried = true
@@ -1133,17 +1139,21 @@ export function mount(doc, win, boot) {
     cur.wantPlay = true
     ensureVoiceRow(cur.ai, cur.entry)
     openMs(cur)
+    let p = null
+    let threw = false
     try {
-      const p = face.talk.play()
-      if (p && typeof p.catch === 'function') {
-        p.catch((e) => {
-          if (v === cur && e && e.name === 'NotAllowedError') dispatch('stop')
-        })
-      }
+      p = face.talk.play()
     } catch {
-      // handled as a media error by the element
+      threw = true // handled as a media error by the element
     }
     dispatch('auto')
+    if (p && typeof p.then === 'function') {
+      p.then(() => autoPlayed(cur), (e) => {
+        if (v === cur && e && e.name === 'NotAllowedError') dispatch('stop')
+      })
+    } else if (!threw) {
+      autoPlayed(cur)
+    }
   }
 
   function startDeadline(cur) {
@@ -1189,9 +1199,10 @@ export function mount(doc, win, boot) {
         ui.setWaiting(false)
       }
       cur.stalled = false
-      if (!cur.played) {
-        cur.played = true
-        flag(cur, { p: cur.how === 'auto' ? 2 : 1 })
+      cur.played = true
+      if (!cur.flagged && cur.how !== 'auto') {
+        cur.flagged = true
+        flag(cur, { p: 1 })
       }
       if (cur.broken) dispatch('media-error')
       else pump(cur)
@@ -1220,7 +1231,7 @@ export function mount(doc, win, boot) {
         ui.setWaiting(false)
       }
       if (ev === 'deadline') flag(cur, { fb: 'wait' })
-      else if (ev === 'media-error') flag(cur, { fb: 'media_error' })
+      else if (ev === 'media-error' && !(cur.vent.truncated && cur.next >= cur.vent.parts.length)) flag(cur, { fb: 'media_error' })
       if (cur.wantPlay && ui) {
         player.play(cur.entry, ui, cur.how, fromSample)
       } else if (ev !== 'media-error' && autoOk(cur)) {
@@ -1255,11 +1266,11 @@ export function mount(doc, win, boot) {
   function startVideo(ai, entry, autoOn) {
     teardownVideo()
     attachFace(ai)
-    const vent = { id: entry.id, parts: [], count: 0, status: { state: 'pending', chunks: 0, done: false } }
+    const vent = { id: entry.id, parts: [], count: 0, truncated: false, status: { state: 'pending', chunks: 0, done: false } }
     const cur = {
       ai, entry, vent, autoOn,
       fs: faceReducer({ name: 'hidden', ready: false }, 'video'),
-      fetcher: null, deadline: null, userStopped: false, how: 'click', wantPlay: false, stalled: false, played: false, autoTried: false,
+      fetcher: null, deadline: null, userStopped: false, how: 'click', wantPlay: false, stalled: false, played: false, flagged: false, autoTried: false,
       ms: null, sb: null, url: null, next: 0, appending: false, eos: false, broken: false,
     }
     v = cur
@@ -2005,6 +2016,7 @@ export function mount(doc, win, boot) {
     if (v && !v.vent.status.done) {
       const st = { state: v.vent.count > 1 ? 'ready' : 'off', chunks: v.vent.count, done: true }
       v.vent.status = st
+      v.vent.truncated = true
       closing = true
       try {
         applyVideoStatus(v, st, true)

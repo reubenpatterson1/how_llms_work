@@ -1198,6 +1198,7 @@ function fakeMse() {
   window.__pauses = []
   window.__msUrls = []
   window.__revoked = []
+  window.__blobUrls = []
   let n = 0
   const urls = new Map()
   class FakeBuffer extends EventTarget {
@@ -1235,7 +1236,11 @@ function fakeMse() {
   const create = URL.createObjectURL.bind(URL)
   const revoke = URL.revokeObjectURL.bind(URL)
   URL.createObjectURL = (obj) => {
-    if (!(obj instanceof FakeMediaSource)) return create(obj)
+    if (!(obj instanceof FakeMediaSource)) {
+      const u = create(obj)
+      window.__blobUrls.push(u)
+      return u
+    }
     n += 1
     const url = 'blob:fake-ms-' + n
     window.__appends = []
@@ -1573,6 +1578,17 @@ const rejectTalk = () => {
     return play.call(this)
   }
 }
+const rejectTalkWhile = () => {
+  window.__rejectTalk = true
+  const play = HTMLMediaElement.prototype.play
+  HTMLMediaElement.prototype.play = function () {
+    if (this.dataset.ask === 'face-talk' && window.__rejectTalk) {
+      window.__plays.push('face-talk')
+      return Promise.reject(new DOMException('blocked', 'NotAllowedError'))
+    }
+    return play.call(this)
+  }
+}
 const meSeq = (seq) => (n) => {
   if (n === 1) return json(VID)
   const s = seq[Math.min(n - 2, seq.length - 1)]
@@ -1661,7 +1677,7 @@ test('video: after the kill the intro no longer announces video', async ({ page 
   const rec = await start(page, vOpts({ me: meSeq([false]) }))
   await openPanel(page)
   await expect(ask(page, 'intro')).toContainText('AI-generated video')
-  await expect.poll(() => rec.idle.length).toBe(1)
+  await expect.poll(() => page.evaluate(() => window.__blobUrls.length)).toBe(1)
   await meTick(page, rec, 2); await meTick(page, rec, 3)
   await expect(ask(page, 'intro')).not.toContainText('AI-generated video')
   await expect(ask(page, 'intro')).toContainText('AI-generated version of the instructor')
@@ -1749,6 +1765,7 @@ test('video: kill during preparing continues in audio from sample 0', async ({ p
   await videoInit(page, bufSpy)
   const rec = await start(page, vOpts({ video: vpending(), me: meSeq([false]) }))
   await openPanel(page)
+  await expect.poll(() => page.evaluate(() => window.__blobUrls.length)).toBe(1)
   await meTick(page, rec, 2)
   await typeQuestion(page, 'Why?'); await waitAnswered(page)
   await ask(page, 'listen').click(); await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(1)
@@ -1886,4 +1903,41 @@ test('video: a failed idle fetch is retried by the next healthy recheck', async 
   await typeQuestion(page, 'Why?'); await waitAnswered(page)
   expect(JSON.parse(rec.answer[0].postData()).video).toBe(true)
   await expect(ask(page, 'face')).toBeVisible()
+})
+
+// ---- video: follow-up wave (T20) ----
+
+test('video: refused auto-play sends no p=2; a later Listen sends p=1', async ({ page }) => {
+  await page.addInitScript(fakeMse)
+  await autoOnInit(page)
+  await page.addInitScript(rejectTalkWhile)
+  const rec = await start(page, vOpts({ video: vpending() }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  rec.release = true
+  await expect.poll(() => rec.vchunks.length).toBe(1)
+  await expect(ask(page, 'listen')).toHaveText('Listen')
+  await page.waitForTimeout(500)
+  expect(rec.vflags).toEqual([])
+  await page.evaluate(() => { window.__rejectTalk = false })
+  await ask(page, 'listen').click()
+  await expect.poll(() => rec.vflags.length).toBe(1)
+  expect(rec.vflags[0].endsWith('&p=1')).toBe(true)
+})
+
+test('video: an early end after the panel closed mid-stream continues in audio without fb=media_error', async ({ page }) => {
+  await videoInit(page, bufSpy)
+  const rec = await start(page, vOpts({ video: () => VS('ready', 2, false) }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await expect.poll(() => rec.vchunks.length).toBe(1)
+  await ask(page, 'close').click()
+  await openPanel(page)
+  await ask(page, 'listen').click()
+  await expect.poll(() => page.evaluate(() => window.__eos)).toBe(true)
+  await page.evaluate(setTalkTime, 1)
+  await page.evaluate(() => window.__fire('ended'))
+  await expect.poll(() => startsOf(page)).toBe(1)
+  expect(await page.evaluate(() => window.__bufs)).toEqual([72000 - 24000])
+  await page.waitForTimeout(300)
+  expect(rec.vflags.length).toBe(1)
+  expect(rec.vflags[0].endsWith('&p=1')).toBe(true)
 })
