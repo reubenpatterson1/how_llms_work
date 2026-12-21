@@ -2,11 +2,13 @@
 
 Invites come only from ASK_PROBE_INVITES (comma-separated); records use the labels a, b, c, d and never hold
 an invite, id, URL or answer text.
+ASK_PROBE_GATE holds the site gate login as user:password (sent as a Basic Authorization header when set).
 
 F1 prints FAIL with n/a values when there is no server log (or no matching first_ms), or when there are no
 video-on or no video-off latency records.
 """
 import argparse
+import base64
 import hashlib
 import json
 import math
@@ -85,6 +87,9 @@ class Probe:
         if body is not None:
             data = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
+        gate = os.environ.get("ASK_PROBE_GATE")
+        if gate:
+            headers["Authorization"] = "Basic " + base64.b64encode(gate.encode()).decode()
         req = urllib.request.Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:

@@ -1,3 +1,4 @@
+import base64
 import collections
 import hashlib
 import json
@@ -124,6 +125,47 @@ def test_latency_records_and_no_secrets(tmp_path, monkeypatch, fake):
         assert secret not in text
     assert fake.bodies[0] == {"module": "part4", "question": "Q0", "source": "typed", "voice": True,
                               "video": True}
+
+
+GATE_SENTINEL = "gateuser:SENTINEL_NOT_A_REAL_KEY_000"
+
+
+def capture_requests(monkeypatch):
+    seen = []
+    real = video_probe.urllib.request.urlopen
+
+    def spy(req, *a, **kw):
+        seen.append(req)
+        return real(req, *a, **kw)
+
+    monkeypatch.setattr(video_probe.urllib.request, "urlopen", spy)
+    return seen
+
+
+def test_gate_header_absent_when_unset(tmp_path, monkeypatch, fake):
+    monkeypatch.delenv("ASK_PROBE_GATE", raising=False)
+    seen = capture_requests(monkeypatch)
+    rc, recs, out = run(fake, tmp_path, monkeypatch, "--mode", "latency", "--n", "1", "--video", "on")
+    assert rc == 0 and seen
+    assert all(not r.has_header("Authorization") for r in seen)
+
+
+def test_gate_header_sent_when_set(tmp_path, monkeypatch, fake):
+    monkeypatch.setenv("ASK_PROBE_GATE", GATE_SENTINEL)
+    seen = capture_requests(monkeypatch)
+    rc, recs, out = run(fake, tmp_path, monkeypatch, "--mode", "latency", "--n", "1", "--video", "on")
+    assert rc == 0 and seen
+    expected = "Basic " + base64.b64encode(GATE_SENTINEL.encode()).decode()
+    assert all(r.get_header("Authorization") == expected for r in seen)
+
+
+def test_gate_secret_not_in_records(tmp_path, monkeypatch, fake):
+    monkeypatch.setenv("ASK_PROBE_GATE", GATE_SENTINEL)
+    rc, recs, out = run(fake, tmp_path, monkeypatch, "--mode", "latency", "--n", "1", "--video", "on")
+    assert rc == 0 and recs
+    text = (out / "records.jsonl").read_text()
+    encoded = base64.b64encode(GATE_SENTINEL.encode()).decode()
+    assert "SENTINEL_NOT_A_REAL_KEY_000" not in text and encoded not in text
 
 
 def test_latency_video_off(tmp_path, monkeypatch, fake):
