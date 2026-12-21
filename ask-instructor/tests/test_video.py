@@ -157,10 +157,10 @@ def test_start_rule_fake_clock():
     job, trace = ready_trace(1.25, 7)                       # s = 0.8, L = 20 s: need ceil(4000) + 1000 = 5000 ms
     assert trace[5] is False and trace[6] is True and job.status == "ok"
     ready_at = job.ready_at; assert ready_at == 1000.0 + 1.25 * 5
-    job, trace = ready_trace(0.5, 4)                        # s = 2: floor of 2000 ms
-    assert trace[2] is False and trace[3] is True
-    job, trace = ready_trace(0.0, 4)                        # same timestamps: s = 1.0, no ZeroDivisionError, floor 2000 ms
-    assert trace[2] is False and trace[3] is True and job.status == "ok"
+    job, trace = ready_trace(0.5, 4)                        # s = 2: floor of 3000 ms
+    assert trace[3] is False and trace[4] is True
+    job, trace = ready_trace(0.0, 4)                        # same timestamps: s = 1.0, no ZeroDivisionError, floor 3000 ms
+    assert trace[3] is False and trace[4] is True and job.status == "ok"
     job, trace = ready_trace(1.25, 4)                       # 4 media fragments: not ready until the stream ends with media
     assert trace[-1] is False and job.ready is True and job.status == "ok"
 
@@ -181,10 +181,17 @@ def test_start_rule_body_words_before_done_and_floor():
     job.chunks = [b"i"] + [frag()] * 3; job.frag_at = [1000.0, 1002.0, 1004.0]       # s = 0.5, media 3000 ms
     s._eval_ready_locked(job, pv(audio_ms=100, done=False, body_words=10))          # L = 4200: ceil(2100) + 1000 = 3100 > 3000
     assert job.ready is False
-    s._eval_ready_locked(job, pv(audio_ms=100, done=True, body_words=10)); assert job.ready is True   # L = 100 once done: floor 2000
+    s._eval_ready_locked(job, pv(audio_ms=100, done=True, body_words=10)); assert job.ready is True   # L = 100 once done: floor 3000
     job2 = start(s, "s2", "r2", BO); job2.chunks = [b"i", frag()]; job2.frag_at = [1000.0]
-    s._eval_ready_locked(job2, pv(100, True)); assert job2.ready is False             # 1000 ms < 2000 floor
+    s._eval_ready_locked(job2, pv(100, True)); assert job2.ready is False             # 1000 ms < 3000 floor
     s._eval_ready_locked(job2, None); assert job2.ready is False                       # no view: L = 0, still the floor
+
+def test_start_min_ms_is_3000_and_floors_the_start_rule():
+    assert V.START_MIN_MS == 3000
+    s, *_ = mk(); job = start(s)
+    job.frag_at = [1000.0, 1000.5, 1001.0]; assert s._speed(job) == 2.0         # s >= 1: computed term ceil(100 * -1) + 1000 = 900 < 3000
+    job.chunks = [b"i"] + [frag()] * 2; job.ready = False; s._eval_ready_locked(job, pv(100, True)); assert job.ready is False     # 2000 ms held
+    job.chunks = [b"i"] + [frag()] * 3; job.frag_at = [1000.0, 1000.5, 1001.0, 1001.5]; s._eval_ready_locked(job, pv(100, True)); assert job.ready is True   # exactly 3000 ms
 
 
 # ---- reader outcomes ----
@@ -357,12 +364,12 @@ def test_log_line_has_no_ids(caplog):
 def test_log_line_dashes_and_underrun(caplog):
     s, clk, vo, cl, lg, pend = mk(); vo.views[SID] = pv(audio_ms=1000, done=True)
     with caplog.at_level(logging.INFO, logger="ask_service"):
-        run(s, cl, pend, [b"init"] + [frag(i) for i in range(4)], gap=[0.5, 0.5, 0.5, 3.0])     # ready at 1001.0; k=3 at 1004.5 is late
+        run(s, cl, pend, [b"init"] + [frag(i) for i in range(4)], gap=[0.5, 0.5, 0.5, 3.0])     # ready at 1001.5; k=3 at 1004.5 is late
         s.plan(BO, "rb", "sb"); s.voice_final("sb", False)
         run(s, cl, pend, [b"init", frag()], gap=1.0, sid="s3", row="r3", inv=Invite("C" * 20, "Cy", "tester"))
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("video job ")]
     tag = lambda r: hashlib.sha256(r.encode()).hexdigest()[:8]
-    assert lines[0] == f"video job tag={tag(ROW)} status=ok chunks=4 first_ms=10500 start_to_ready_ms=1000 speed=0.75 underrun_free=0"
+    assert lines[0] == f"video job tag={tag(ROW)} status=ok chunks=4 first_ms=10500 start_to_ready_ms=1500 speed=0.75 underrun_free=0"
     assert lines[1] == f"video job tag={tag('rb')} status=no_voice chunks=0 first_ms=- start_to_ready_ms=- speed=- underrun_free=-"
     assert lines[2] == f"video job tag={tag('r3')} status=ok chunks=1 first_ms=15500 start_to_ready_ms=1000 speed=- underrun_free=1"
 
