@@ -18,7 +18,15 @@ export const LIMITS = {
   resumeBufferMs: 1000,
   voiceRate: 24000,
   voiceKeepAnswers: 5,
+  videoPollMs: 500,
+  videoTimeoutMs: 6000,
+  videoMaxFails: 3,
+  videoLimitMs: 60000,
+  videoDeadlineMs: 5500,
+  videoFadeMs: 150,
 }
+
+export const VIDEO_MIME = 'video/mp4; codecs="avc1.4D401F, mp4a.40.2"'
 
 export const TEXT = {
   open: 'Ask the instructor',
@@ -46,6 +54,8 @@ export const TEXT = {
   listenAria: 'Listen to this answer in an AI-generated voice',
   voiceIntro: "Answers can be played in an AI-generated version of the instructor's voice.",
   autoplay: 'Play answers automatically',
+  videoLabel: 'AI-generated video of the instructor',
+  videoIntro: "Answers can be played as an AI-generated video of the instructor's face and voice.",
 }
 
 export function subText(me) {
@@ -54,7 +64,17 @@ export function subText(me) {
 
 export function introText(me) {
   const base = me.has_pack === false ? TEXT.introPackless : me.cross_part ? TEXT.introCross(me.label) : TEXT.intro(me.label)
+  if (me.video === true) return base + ' ' + TEXT.videoIntro
   return me.voice === true ? base + ' ' + TEXT.voiceIntro : base
+}
+
+export function videoSupported(win) {
+  try {
+    const M = win.ManagedMediaSource || win.MediaSource
+    return M.isTypeSupported(VIDEO_MIME) === true
+  } catch {
+    return false
+  }
 }
 
 export function errorMessage(code) {
@@ -151,6 +171,16 @@ export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeo
     },
     speechSlice(id, from) {
       return call('/api/ask/speech?id=' + encodeURIComponent(id) + '&from=' + from, { headers: getHeaders, cache: 'no-store' }, LIMITS.speechTimeoutMs, 'binary')
+    },
+    video(id, extra) {
+      const tail = extra && extra.p ? '&p=' + extra.p : extra && extra.fb ? '&fb=' + encodeURIComponent(extra.fb) : ''
+      return call('/api/ask/video?id=' + encodeURIComponent(id) + tail, { headers: getHeaders, cache: 'no-store' }, LIMITS.videoTimeoutMs)
+    },
+    videoChunks(id, from, to) {
+      return call('/api/ask/video?id=' + encodeURIComponent(id) + '&from=' + from + '&to=' + to, { headers: getHeaders, cache: 'no-store' }, LIMITS.videoTimeoutMs, 'binary')
+    },
+    videoIdle() {
+      return call('/api/ask/video?idle=1', { headers: getHeaders, cache: 'no-store' }, LIMITS.videoTimeoutMs, 'binary')
     },
     feedback(id, rating) {
       return call('/api/ask/feedback', {
@@ -366,6 +396,111 @@ export function streamSpeech({ api, entry, intervalMs, pendingLimitMs, limitMs, 
   return { stop: halt }
 }
 
+export function streamVideo({ api, entry, intervalMs, limitMs, onUpdate, setTimer, clearTimer, now }) {
+  const start = now()
+  let stopped = false
+  let timer = null
+  let fails = 0
+
+  function halt() {
+    stopped = true
+    if (timer !== null) clearTimer(timer)
+    timer = null
+  }
+
+  function fail() {
+    const status = { state: entry.count > 1 ? 'ready' : 'off', chunks: entry.count, done: true }
+    entry.status = status
+    halt()
+    onUpdate(status)
+  }
+
+  function failed() {
+    fails += 1
+    if (fails >= LIMITS.videoMaxFails) fail()
+  }
+
+  async function step() {
+    timer = null
+    if (stopped) return
+    const r = await api.video(entry.id)
+    if (stopped) return
+    if (!r.ok) {
+      if (r.error === 'gone') fail()
+      else failed()
+    } else if (r.data.state === 'off') {
+      entry.status = r.data
+      halt()
+      onUpdate(r.data)
+    } else {
+      let proceed = true
+      if (r.data.chunks > entry.count) {
+        const c = await api.videoChunks(entry.id, entry.count, r.data.chunks)
+        if (stopped) return
+        if (!c.ok) {
+          if (c.error === 'gone') fail()
+          else failed()
+          proceed = false
+        } else {
+          entry.parts.push(c.data)
+          entry.count = r.data.chunks
+        }
+      }
+      if (proceed) {
+        fails = 0
+        entry.status = r.data
+        onUpdate(r.data)
+        if (r.data.done && entry.count >= r.data.chunks) halt()
+      }
+    }
+    if (stopped) return
+    if (now() - start >= limitMs) return fail()
+    timer = setTimer(tick, intervalMs)
+  }
+
+  async function tick() {
+    try {
+      await step()
+    } catch {
+      if (!stopped) {
+        try {
+          fail()
+        } catch {
+          // the listener itself threw; nothing more to report
+        }
+      }
+    }
+  }
+
+  tick()
+  return { stop: halt }
+}
+
+export function faceReducer(state, event) {
+  const { name, ready } = state
+  if (event === 'kill') return { name: 'hidden', ready }
+  if (name === 'hidden') return event === 'video' ? { name: 'idle', ready } : state
+  if (name === 'fallback') return state
+  if (event === 'listen' || event === 'auto') {
+    return name === 'idle' ? { name: ready ? 'playing' : 'preparing', ready } : state
+  }
+  if (event === 'ready') {
+    if (name === 'idle') return { name: 'idle', ready: true }
+    if (name === 'preparing') return { name: 'playing', ready: true }
+    return state
+  }
+  if (event === 'deadline') return name === 'idle' || name === 'preparing' ? { name: 'fallback', ready } : state
+  if (event === 'off') return { name: 'fallback', ready }
+  if (event === 'media-error') return name === 'playing' ? { name: 'fallback', ready } : state
+  if (event === 'ended') return name === 'playing' ? { name: 'idle', ready } : state
+  if (event === 'stop') return name === 'preparing' || name === 'playing' ? { name: 'idle', ready } : state
+  return state
+}
+
+export function fallbackSample(currentTimeS, rate) {
+  return Math.floor(currentTimeS * 10) * (rate / 10)
+}
+
 export function createPlayer({ api, makeContext, setTimer, clearTimer, nav = null }) {
   let ctx = null
   let playingId = null
@@ -489,7 +624,7 @@ export function createPlayer({ api, makeContext, setTimer, clearTimer, nav = nul
     }
   }
 
-  async function play(entry, ui2, how) {
+  async function play(entry, ui2, how, fromSample = 0) {
     stop()
     ui = ui2
     const gen = generation
@@ -521,8 +656,8 @@ export function createPlayer({ api, makeContext, setTimer, clearTimer, nav = nul
         }
       }
       next = ctx.currentTime + LIMITS.startLeadMs / 1000
-      scheduled = 0
-      if (entry.held > 0) scheduleAvailable()
+      scheduled = Math.min(fromSample, entry.held)
+      if (entry.held > scheduled) scheduleAvailable()
       else {
         stalled = true
         ui.setWaiting(true)
