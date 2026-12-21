@@ -42,6 +42,7 @@ class Deps:
     key: str
     clock: Callable[[], float] = time.monotonic
     voice: object | None = None
+    video: object | None = None
 
 
 def _error(code: str, status: int):
@@ -136,12 +137,18 @@ def create_app(deps: Deps) -> Flask:
                 voice_ok = bool(deps.voice.available_for(inv))
             except Exception as exc:
                 log.warning("voice available_for failed: %s", type(exc).__name__)
+        video_ok = False
+        if deps.video is not None:
+            try:
+                video_ok = bool(deps.video.available_for(inv))
+            except Exception as exc:
+                log.warning("video available_for failed: %s", type(exc).__name__)
         return jsonify({"allowed": True, "ready": deps.gemma.ready(),
                         "widget": f"/ask-instructor/widget.js?v={deps.settings.widget_version}",
                         "label": label, "no_ask": no_ask,
                         "cross_part": bool(deps.settings.router and len(rt.packs) > 1),
                         "has_pack": pack is not None,
-                        "voice": voice_ok})
+                        "voice": voice_ok, "video": video_ok})
 
     @app.post("/transcribe")
     def transcribe():
@@ -236,6 +243,8 @@ def create_app(deps: Deps) -> Flask:
             return _error("failed", 400)
         if "voice" in data and not isinstance(data["voice"], bool):
             return _error("failed", 400)
+        if "video" in data and not isinstance(data["video"], bool):
+            return _error("failed", 400)
         requested = data.get("voice") is True
         learner = learner[:64] if learner is not None else None
         history = [{"question": h["question"], "answer": h["answer"]} for h in (history or [])][-3:]
@@ -296,7 +305,15 @@ def create_app(deps: Deps) -> Flask:
             except Exception as exc:
                 log.warning("voice decide failed: %s", type(exc).__name__)
                 voice_status = "unhealthy"
-        row_id = deps.logdb.add(**fields, voice_status=voice_status, answer=checked.answer, in_scope=checked.in_scope,
+        if deps.video is None:
+            video_status = "off_setting"
+        else:
+            try:
+                video_status = deps.video.decide(inv, data.get("video") is True, voice_status)
+            except Exception as exc:
+                log.warning("video decide failed: %s", type(exc).__name__)
+                video_status = "unhealthy"
+        row_id = deps.logdb.add(**fields, voice_status=voice_status, video_status=video_status, answer=checked.answer, in_scope=checked.in_scope,
                                 basis=checked.basis, citations=list(checked.citations),
                                 extra_slide=extra_slide, ms_pick=result.ms_pick,
                                 ms_answer=result.ms_answer, retried=result.retried,
@@ -318,6 +335,12 @@ def create_app(deps: Deps) -> Flask:
             except Exception as exc:
                 log.warning("voice submit failed: %s", type(exc).__name__)
                 speech_id = None
+            planned = False
+            if video_status is None and speech_id is not None:
+                try:
+                    planned = bool(deps.video.plan(inv, row_id, speech_id))
+                except Exception as exc:
+                    log.warning("video plan failed: %s", type(exc).__name__)
             if speech_id is None:
                 try:
                     deps.logdb.update_voice(row_id, voice_status="busy")
@@ -325,6 +348,14 @@ def create_app(deps: Deps) -> Flask:
                     log.warning("voice log update failed: %s", type(exc).__name__)
             else:
                 response["speech_id"] = speech_id
+            if video_status is None:
+                if planned:
+                    response["video"] = True
+                else:
+                    try:
+                        deps.logdb.update_video(row_id, video_status="no_voice" if speech_id is None else "busy")
+                    except Exception as exc:
+                        log.warning("video log update failed: %s", type(exc).__name__)
         return jsonify(response)
 
     @app.get("/speech")
@@ -349,6 +380,59 @@ def create_app(deps: Deps) -> Flask:
         if status is None:
             return _error("gone", 404)
         return jsonify(status)
+
+    @app.get("/video")
+    def video():
+        if not key_ok():
+            return _error("unauthorized", 401)
+        inv = invite()
+        if inv is None or deps.video is None:
+            return _error("gone", 404)
+        if request.args.get("idle") == "1":
+            data = deps.video.idle_for(inv)
+            if data is None:
+                return _error("gone", 404)
+            return Response(data, mimetype="video/mp4")
+        speech_id = request.args.get("id", "")
+        if not re.fullmatch(r"[0-9a-f]{32}", speech_id):
+            return _error("gone", 404)
+        first, last = request.args.get("from"), request.args.get("to")
+        if first is not None or last is not None:
+            pat = r"(0|[1-9][0-9]{0,5})"
+            if first is None or last is None or not re.fullmatch(pat, first) or not re.fullmatch(pat, last):
+                return _error("gone", 404)
+            data = deps.video.chunks(speech_id, inv.name, int(first), int(last))
+            if data is None:
+                return _error("gone", 404)
+            return Response(data, mimetype="video/mp4")
+        p = request.args.get("p")
+        fb = request.args.get("fb")
+        status = deps.video.status(speech_id, inv.name, 1 if p == "1" else 2 if p == "2" else None,
+                                   fb if fb in ("wait", "media_error") else None)
+        if status is None:
+            return _error("gone", 404)
+        return jsonify(status)
+
+    @app.get("/video-pcm")
+    def video_pcm():
+        if deps.video is None:
+            return _error("gone", 404)
+        given = request.headers.get("X-Video-Key", "")
+        if not hmac.compare_digest(given.encode(), deps.video.key.encode()):
+            return _error("unauthorized", 401)
+        speech_id = request.args.get("id", "")
+        start = request.args.get("from", "")
+        if not re.fullmatch(r"[0-9a-f]{32}", speech_id) or not re.fullmatch(r"(0|[1-9][0-9]{0,11})", start):
+            return _error("gone", 404)
+        view = deps.video.pcm(speech_id, int(start))
+        if view is None:
+            return _error("gone", 404)
+        response = Response(view.pcm, mimetype="application/octet-stream")
+        response.headers["X-Samples"] = str(view.samples)
+        response.headers["X-Done"] = "1" if view.done else "0"
+        if view.rate is not None:
+            response.headers["X-Sample-Rate"] = str(view.rate)
+        return response
 
     @app.post("/feedback")
     def feedback():

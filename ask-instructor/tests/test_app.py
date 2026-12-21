@@ -37,7 +37,7 @@ def test_key_required(client):
 def test_me(client):
     j = client.get("/me?module=part4", headers=H).get_json()
     assert j == {"allowed": True, "ready": True, "widget": "/ask-instructor/widget.js?v=1",
-                 "label": "Module 4", "no_ask": ["s18"], "cross_part": False, "has_pack": True, "voice": False}
+                 "label": "Module 4", "no_ask": ["s18"], "cross_part": False, "has_pack": True, "voice": False, "video": False}
     assert client.get("/me?module=part4", headers={**H, "X-Ask-Invite": "nope"}).get_json() == {"allowed": False}
     assert client.get("/me?module=part9", headers=H).get_json() == {"allowed": False}
 
@@ -331,7 +331,7 @@ def test_answer_response_keeps_v1_fields(client, deps):
 
 def test_me_packless(client2):
     assert client2.get("/me?module=part5", headers=H).get_json() == {"allowed": True, "ready": True,
-        "widget": "/ask-instructor/widget.js?v=1", "label": "Part 5", "no_ask": ["quiz"], "cross_part": True, "has_pack": False, "voice": False}
+        "widget": "/ask-instructor/widget.js?v=1", "label": "Part 5", "no_ask": ["quiz"], "cross_part": True, "has_pack": False, "voice": False, "video": False}
     assert client2.get("/me?module=part4", headers=H).get_json()["cross_part"] is True
 
 
@@ -536,3 +536,235 @@ def test_dockerfile_cmd_never_preloads_or_reloads():
     from pathlib import Path
     cmd = [l for l in (Path(__file__).parent.parent / "Dockerfile").read_text().splitlines() if l.startswith("CMD")]
     assert len(cmd) == 1 and "--preload" not in cmd[0] and "--reload" not in cmd[0]
+
+
+# ---- video (Task 18) ----
+
+VKEY = "SENTINEL_NOT_A_REAL_KEY_000"
+VID = "a" * 32
+
+
+class FakeView:
+    def __init__(self, pcm=b"", rate=24000, samples=0, done=False): self.pcm, self.rate, self.samples, self.done = pcm, rate, samples, done
+
+
+class FakeVideo:
+    key = VKEY
+
+    def __init__(self, decide=None, plan=True, avail=True, view=None, raising=()):
+        self.d, self.planned, self.avail, self.view, self.raising, self.calls = decide, plan, avail, view, raising, []
+
+    def _maybe(self, name):
+        if name in self.raising:
+            raise RuntimeError("secret detail")
+
+    def available_for(self, inv): self._maybe("available_for"); return self.avail
+    def decide(self, inv, requested, voice_status): self.calls.append(("decide", inv.name, requested, voice_status)); self._maybe("decide"); return self.d
+    def plan(self, inv, row_id, speech_id): self.calls.append(("plan", row_id, speech_id)); self._maybe("plan"); return self.planned
+    def idle_for(self, inv): self.calls.append(("idle", inv.name)); return b"IDLE" if inv.name == "Ana" else None
+    def status(self, sid, name, played=None, fb=None):
+        self.calls.append(("status", sid, name, played, fb)); return {"state": "pending"} if (sid, name) == (VID, "Ana") else None
+    def chunks(self, sid, name, k, n):
+        self.calls.append(("chunks", k, n)); return b"CHUNKS" if (sid, name) == (VID, "Ana") else None
+    def pcm(self, sid, start):
+        self.calls.append(("pcm", sid, start)); return self.view if sid == VID else None
+
+
+def with_video(deps, fv, voice=None):
+    voice = voice or FakeVoice(); voice.limiter = deps.limiter; deps.voice = voice; deps.video = fv
+    return create_app(deps).test_client()
+
+
+def test_me_video_flag(deps):
+    assert with_video(deps, FakeVideo()).get("/me?module=part4", headers=H).get_json()["video"] is True
+    assert with_video(deps, FakeVideo(avail=False)).get("/me?module=part4", headers=H).get_json()["video"] is False
+    deps.video = None
+    assert create_app(deps).test_client().get("/me?module=part4", headers=H).get_json()["video"] is False
+
+
+def test_me_survives_video_exception(deps, caplog):
+    c = with_video(deps, FakeVideo(raising=("available_for",)))
+    with caplog.at_level(logging.WARNING):
+        r = c.get("/me?module=part4", headers=H)
+    assert (r.status_code, r.get_json()["video"]) == (200, False) and "secret" not in caplog.text
+
+
+@pytest.mark.parametrize("bad", ["true", 1, None, [], {}])
+def test_answer_video_field_validation(deps, bad):
+    c = with_video(deps, FakeVideo())
+    r = c.post("/answer", headers=H, json={**BODY, "video": bad})
+    assert (r.status_code, r.get_json()) == (400, {"error": "failed"})
+
+
+def test_answer_plans_video_and_logs(deps):
+    fv = FakeVideo(); c = with_video(deps, fv); deps.gemma.replies = [PICK, OK]
+    j = c.post("/answer", headers=H, json={**BODY, "voice": True, "video": True}).get_json()
+    assert j["video"] is True and j["speech_id"] == "s" * 32
+    assert fv.calls[0] == ("decide", "Ana", True, None) and fv.calls[1] == ("plan", j["id"], "s" * 32)
+    assert deps.logdb.recent()[0]["video_status"] is None
+    # voice not eligible -> decide says no_voice, nothing planned
+    fv = FakeVideo(decide="no_voice"); c = with_video(deps, fv, FakeVoice(decide="not_requested")); deps.gemma.replies = [PICK, OK]
+    j = c.post("/answer", headers=H, json={**BODY, "video": True}).get_json()
+    assert "video" not in j and deps.logdb.recent()[0]["video_status"] == "no_voice" and ("decide", "Ana", True, "not_requested") in fv.calls
+    # voice submit gives no id -> no_voice
+    fv = FakeVideo(); c = with_video(deps, fv, FakeVoice(sid=None)); deps.gemma.replies = [PICK, OK]
+    j = c.post("/answer", headers=H, json={**BODY, "voice": True, "video": True}).get_json()
+    assert "video" not in j and deps.logdb.recent()[0]["video_status"] == "no_voice" and not any(x[0] == "plan" for x in fv.calls)
+    # plan says no room -> busy
+    fv = FakeVideo(plan=False); c = with_video(deps, fv); deps.gemma.replies = [PICK, OK]
+    j = c.post("/answer", headers=H, json={**BODY, "voice": True, "video": True}).get_json()
+    assert "video" not in j and deps.logdb.recent()[0]["video_status"] == "busy"
+    # no video service -> off_setting
+    deps.video = None; c = create_app(deps).test_client(); deps.gemma.replies = [PICK, OK]
+    j = c.post("/answer", headers=H, json={**BODY, "voice": True, "video": True}).get_json()
+    assert "video" not in j and deps.logdb.recent()[0]["video_status"] == "off_setting"
+
+
+def test_answer_decide_exception_is_unhealthy(deps, caplog):
+    c = with_video(deps, FakeVideo(raising=("decide",))); deps.gemma.replies = [PICK, OK]
+    with caplog.at_level(logging.WARNING):
+        r = c.post("/answer", headers=H, json={**BODY, "voice": True, "video": True})
+    assert r.status_code == 200 and "video" not in r.get_json() and "secret" not in caplog.text
+    assert deps.logdb.recent()[0]["video_status"] == "unhealthy"
+
+
+def test_answer_plan_exception_never_502s(deps, caplog):
+    c = with_video(deps, FakeVideo(raising=("plan",))); deps.gemma.replies = [PICK, OK]
+    with caplog.at_level(logging.WARNING):
+        r = c.post("/answer", headers=H, json={**BODY, "voice": True, "video": True})
+    j = r.get_json()
+    assert r.status_code == 200 and j["speech_id"] == "s" * 32 and "video" not in j
+    assert "video plan failed: RuntimeError" in caplog.text and "secret" not in caplog.text
+    assert deps.logdb.recent()[0]["video_status"] == "busy"
+
+
+def test_answer_never_overwrites_decided_video_status(deps):
+    for decided in ("not_requested", "unhealthy", "busy", "no_voice"):
+        fv = FakeVideo(decide=decided, plan=False); c = with_video(deps, fv); deps.gemma.replies = [PICK, OK]
+        j = c.post("/answer", headers=H, json={**BODY, "voice": True, "video": True}).get_json()
+        assert "video" not in j and deps.logdb.recent()[0]["video_status"] == decided
+        assert not any(x[0] == "plan" for x in fv.calls)
+        fv = FakeVideo(decide=decided); c = with_video(deps, fv, FakeVoice(sid=None)); deps.gemma.replies = [PICK, OK]
+        c.post("/answer", headers=H, json={**BODY, "voice": True, "video": True})
+        assert deps.logdb.recent()[0]["video_status"] == decided
+
+
+def test_answer_plan_follows_submit_immediately(deps, monkeypatch):
+    order = []
+    fv = FakeVideo(); fvo = FakeVoice(); c = with_video(deps, fv, fvo)
+    real_submit, real_plan = fvo.submit, fv.plan
+    fvo.submit = lambda *a: (order.append("submit"), real_submit(*a))[1]
+    fv.plan = lambda *a: (order.append("plan"), real_plan(*a))[1]
+    monkeypatch.setattr(type(deps.logdb), "update_voice", lambda *a, **k: order.append("sqlite"))
+    monkeypatch.setattr(type(deps.logdb), "update_video", lambda *a, **k: order.append("sqlite"))
+    deps.gemma.replies = [PICK, OK]
+    c.post("/answer", headers=H, json={**BODY, "voice": True, "video": True})
+    assert order == ["submit", "plan"]
+
+
+def test_video_routes_invite_match_bounds_idle(deps):
+    fv = FakeVideo(); c = with_video(deps, fv)
+    assert c.get(f"/video?id={VID}", headers={"X-Ask-Invite": "TESTER"}).status_code == 401
+    r = c.get(f"/video?id={VID}", headers=H); assert (r.status_code, r.get_json(), r.headers["Cache-Control"]) == (200, {"state": "pending"}, "no-store")
+    c.get(f"/video?id={VID}&p=2&fb=wait", headers=H); assert fv.calls[-1] == ("status", VID, "Ana", 2, "wait")
+    c.get(f"/video?id={VID}&p=1&fb=bogus", headers=H); assert fv.calls[-1] == ("status", VID, "Ana", 1, None)
+    c.get(f"/video?id={VID}&p=3", headers=H); assert fv.calls[-1] == ("status", VID, "Ana", None, None)
+    r = c.get(f"/video?id={VID}&from=0&to=3", headers=H); assert (r.status_code, r.mimetype, r.data) == (200, "video/mp4", b"CHUNKS")
+    r = c.get("/video?idle=1", headers=H); assert (r.status_code, r.mimetype, r.data) == (200, "video/mp4", b"IDLE")
+    gone = {"error": "gone"}
+    r = c.get("/video?idle=1", headers={**H, "X-Ask-Invite": "OWNER"}); assert (r.status_code, r.get_json()) == (404, gone)
+    for q in (f"id={VID}&from=0", f"id={VID}&to=3", f"id={VID}&from=01&to=3", f"id={VID}&from=0&to=1000000",
+              f"id={VID}&from=-1&to=3", f"id={VID}&from=0&to=x", f"id={VID}&from=0&to=3%0A", "id=nope", f"id={'A' * 32}",
+              f"id={VID}0", "", "idle=0", f"id={'b' * 32}"):
+        r = c.get(f"/video?{q}", headers=H); assert (r.status_code, r.get_json()) == (404, gone), q
+    r = c.get(f"/video?id={VID}", headers={**H, "X-Ask-Invite": "OWNER"}); assert r.status_code == 404
+    r = c.get(f"/video?id={VID}", headers={"X-Ask-Key": K, "X-Ask-Invite": "nope"}); assert (r.status_code, r.get_json()) == (404, gone)
+    deps.video = None; r = create_app(deps).test_client().get(f"/video?id={VID}", headers=H); assert (r.status_code, r.get_json()) == (404, gone)
+
+
+def test_video_pcm_requires_video_key(deps):
+    fv = FakeVideo(view=FakeView(b"\x01\x00\x02\x00", 24000, 2, True)); c = with_video(deps, fv)
+    q = f"/video-pcm?id={VID}&from=0"
+    r = c.get(q); assert (r.status_code, r.get_json()) == (401, {"error": "unauthorized"})
+    r = c.get(q, headers={"X-Ask-Key": K, "X-Ask-Invite": "TESTER"}); assert (r.status_code, r.get_json()) == (401, {"error": "unauthorized"})
+    r = c.get(q, headers={"X-Video-Key": "wrong"}); assert r.status_code == 401
+    # right key, not streaming (view None for another id) -> 404
+    r = c.get(f"/video-pcm?id={'b' * 32}&from=0", headers={"X-Video-Key": VKEY}); assert (r.status_code, r.get_json()) == (404, {"error": "gone"})
+    r = c.get(q, headers={"X-Video-Key": VKEY})
+    assert (r.status_code, r.mimetype, r.data) == (200, "application/octet-stream", b"\x01\x00\x02\x00")
+    assert (r.headers["X-Samples"], r.headers["X-Done"], r.headers["X-Sample-Rate"], r.headers["Cache-Control"]) == ("2", "1", "24000", "no-store")
+    r = c.get(f"/video-pcm?id={VID}&from={'1' * 12}", headers={"X-Video-Key": VKEY}); assert r.status_code == 200
+    for bad in ("1" * 13, "01", "-1", "x", "", "0%0A"):
+        r = c.get(f"/video-pcm?id={VID}&from={bad}", headers={"X-Video-Key": VKEY}); assert (r.status_code, r.get_json()) == (404, {"error": "gone"}), bad
+    for bad in ("nope", "A" * 32):
+        r = c.get(f"/video-pcm?id={bad}&from=0", headers={"X-Video-Key": VKEY}); assert r.status_code == 404, bad
+    assert c.get(f"/video-pcm?id={VID}", headers={"X-Video-Key": VKEY}).status_code == 404
+    deps.video = None; r = create_app(deps).test_client().get(q, headers={"X-Video-Key": VKEY}); assert (r.status_code, r.get_json()) == (404, {"error": "gone"})
+
+
+def test_video_pcm_before_first_frame(deps):
+    c = with_video(deps, FakeVideo(view=FakeView(b"", None, 0, False)))
+    r = c.get(f"/video-pcm?id={VID}&from=0", headers={"X-Video-Key": VKEY})
+    assert (r.status_code, r.data, r.headers["X-Samples"], r.headers["X-Done"]) == (200, b"", "0", "0")
+    assert "X-Sample-Rate" not in r.headers
+
+
+def test_phase2_unchanged_when_video_off(deps):
+    fvo = FakeVoice(); fvo.limiter = deps.limiter; deps.voice = fvo; deps.video = None
+    c = create_app(deps).test_client(); deps.gemma.replies = [PICK, OK]
+    r = c.post("/answer", headers=H, json={**BODY, "voice": True, "video": True, "slide_id": "s5"})
+    j = r.get_json()
+    assert r.status_code == 200
+    assert j == {"id": j["id"], "in_scope": True, "basis": "slides", "answer": "Two waves.",
+                 "citations": [{"slide_id": "s5", "number": 2, "title": "The Build Agent's Pipeline",
+                                "module": "part4", "label": "Module 4"}],
+                 "speech_id": "s" * 32}
+    row = deps.logdb.recent()[0]
+    assert (row["voice_status"], row["spoken"], row["voice_retried"], row["voice_shortened"], row["ms_rewrite"],
+            row["ms_first_chunk"], row["voice_played"]) == (None, None, None, None, None, None, None)
+    assert (row["video_status"], row["ms_first_frame"], row["video_chunks"], row["video_fallback"], row["video_played"]) == (
+        "off_setting", None, None, None, None)
+    r = c.get(f"/speech?id={'s' * 32}", headers=H)
+    assert (r.status_code, r.get_json()) == (200, {"state": "ready", "samples": 4, "rate": 24000, "audio_ms": 0, "done": True})
+    r = c.get(f"/video?id={VID}", headers=H); assert (r.status_code, r.get_json()) == (404, {"error": "gone"})
+    r = c.get(f"/video-pcm?id={VID}&from=0", headers={"X-Video-Key": VKEY}); assert r.status_code == 404
+    assert c.get("/me?module=part4", headers=H).get_json() == {
+        "allowed": True, "ready": True, "widget": "/ask-instructor/widget.js?v=1", "label": "Module 4",
+        "no_ask": ["s18"], "cross_part": False, "has_pack": True, "voice": True, "video": False}
+
+
+def _video_data_dir(tmp_path, built_pack, monkeypatch):
+    _voice_data_dir(tmp_path, built_pack, monkeypatch)
+    data = tmp_path / "datadir"
+    (data / "video").mkdir()
+    (data / "video" / "cert.pem").write_text("not a real cert\n")
+    (data / "video.key").write_text(VKEY.ljust(40, "0") + "\n")
+    monkeypatch.setenv("ASK_VIDEO", "1")
+    monkeypatch.setenv("ASK_VIDEO_URL", "https://video.test:8460")
+
+
+def test_wsgi_builds_and_starts_video_once(tmp_path, built_pack, monkeypatch):
+    from ask_service.video import VideoService
+    from ask_service.voice import VoiceService
+    starts = []
+    monkeypatch.setattr(VoiceService, "start", lambda self: None)
+    monkeypatch.setattr(VideoService, "start", lambda self: starts.append(self))
+    _video_data_dir(tmp_path, built_pack, monkeypatch)
+    sys.modules.pop("ask_service.wsgi", None)
+    try:
+        wsgi = importlib.import_module("ask_service.wsgi")
+        assert wsgi._deps.video is not None and starts == [wsgi._deps.video]
+    finally:
+        sys.modules.pop("ask_service.wsgi", None)
+
+
+def test_wsgi_video_off_leaves_deps_video_none(tmp_path, built_pack, monkeypatch):
+    from ask_service.voice import VoiceService
+    monkeypatch.setattr(VoiceService, "start", lambda self: None)
+    _video_data_dir(tmp_path, built_pack, monkeypatch)
+    monkeypatch.setenv("ASK_VIDEO", "0")
+    sys.modules.pop("ask_service.wsgi", None)
+    try:
+        assert importlib.import_module("ask_service.wsgi")._deps.video is None
+    finally:
+        sys.modules.pop("ask_service.wsgi", None)
