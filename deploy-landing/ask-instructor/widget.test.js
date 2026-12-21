@@ -6,6 +6,7 @@ import {
   subText, introText, answerExtras, mount,
   pcmToInt16, autoplaySetting, streamSpeech, createPlayer,
   VIDEO_MIME, videoSupported, streamVideo, faceReducer, fallbackSample,
+  videoCheck, videoEnabled,
 } from './widget.js'
 
 afterEach(() => { vi.useRealTimers() })
@@ -632,4 +633,20 @@ describe('fallbackSample', () => {
     expect(fallbackSample(1.37, 24000)).toBe(31200)
     expect(fallbackSample(0, 24000)).toBe(0)
   })
+})
+
+describe('videoCheck and videoEnabled', () => {
+  it.each([
+    [undefined, 'ignore'], [{ ok: false, error: 'failed' }, 'ignore'], [{ ok: true, data: null }, 'ignore'],
+    [{ ok: true, data: { allowed: false } }, 'ignore'], [{ ok: true, data: { allowed: 'true', video: true } }, 'ignore'],
+    [{ ok: true, data: { allowed: true, video: true } }, 'healthy'], [{ ok: true, data: { allowed: true, video: false } }, 'unhealthy'],
+    [{ ok: true, data: { allowed: true } }, 'unhealthy'], [{ ok: true, data: { allowed: true, video: false, video_enabled: true } }, 'unhealthy'],
+    [{ ok: true, data: { allowed: true, video: true, video_enabled: true } }, 'healthy'],
+    [{ ok: true, data: { allowed: true, video: false, video_enabled: false } }, 'disabled'],
+    [{ ok: true, data: { allowed: true, video: true, video_enabled: false } }, 'disabled'],
+  ])('videoCheck(%j) is %s', (r, want) => { expect(videoCheck(r)).toBe(want) })
+  it.each([
+    [{ video_enabled: true, video: false }, true], [{ video_enabled: false, video: true }, false], [{ video: true }, true],
+    [{ video: false }, false], [{}, false], [{ video_enabled: 'yes', video: false }, false],
+  ])('videoEnabled(%j) is %s', (me, want) => { expect(videoEnabled(me)).toBe(want) })
 })

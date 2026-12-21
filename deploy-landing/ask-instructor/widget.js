@@ -77,6 +77,18 @@ export function videoSupported(win) {
   }
 }
 
+export function videoEnabled(me) {
+  return typeof me.video_enabled === 'boolean' ? me.video_enabled : me.video === true
+}
+
+// One /me recheck reply for video: 'ignore' (failed request or the relay's allowed:false
+// fallback), 'disabled' (switched off for this invite), 'healthy' or 'unhealthy'.
+export function videoCheck(r) {
+  if (!(r && r.ok && r.data && r.data.allowed === true)) return 'ignore'
+  if (r.data.video_enabled === false) return 'disabled'
+  return r.data.video === true ? 'healthy' : 'unhealthy'
+}
+
 export function errorMessage(code) {
   if (code === 'no_speech') return "I didn't catch that. Hold the button and try again."
   if (code === 'rate') return "You've reached the limit for now. Try again later."
@@ -911,6 +923,8 @@ export function mount(doc, win, boot) {
   let face = null
   let v = null
   let closing = false
+  let videoOn = videoEnabled(me)
+  let idleBusy = false
 
   function wantVideo() {
     return me.video === true && idleUrl !== null && videoSupported(win)
@@ -934,13 +948,17 @@ export function mount(doc, win, boot) {
   }
 
   async function loadIdle() {
+    if (idleBusy || idleUrl !== null) return
+    idleBusy = true
     try {
       const r = await api.videoIdle()
-      if (!(r.ok && r.data && r.data.byteLength > 0) || me.video !== true) return
+      if (!(r.ok && r.data && r.data.byteLength > 0) || !videoOn || idleUrl !== null) return
       idleUrl = win.URL.createObjectURL(new win.Blob([r.data], { type: 'video/mp4' }))
-      if (isOpen) startRecheck()
+      if (face) face.idleSet = false
     } catch {
-      // video stays off for the page
+      // no idle loop yet; the next healthy recheck tries again
+    } finally {
+      idleBusy = false
     }
   }
 
@@ -1296,6 +1314,10 @@ export function mount(doc, win, boot) {
     }
     if (v) dispatch('kill')
     else if (face) face.el.remove()
+    if (face) {
+      face.idle.removeAttribute('src')
+      face.idleSet = false
+    }
     setIntro()
     if (resume) player.play(resume.entry, ui, resume.how, resume.from)
   }
@@ -1901,7 +1923,7 @@ export function mount(doc, win, boot) {
   }
 
   function recheckWanted() {
-    return !ready || (me.video === true && idleUrl !== null)
+    return !ready || (videoOn && videoSupported(win))
   }
 
   async function recheckTick() {
@@ -1909,16 +1931,28 @@ export function mount(doc, win, boot) {
     meBusy = true
     try {
       const r = await api.me()
-      if (!(r.ok && r.data)) return
-      if (me.video === true) {
-        if (r.data.video === true) {
+      const verdict = videoCheck(r)
+      if (verdict === 'ignore') return
+      if (videoOn && verdict === 'disabled') {
+        videoOn = false
+        meMisses = 0
+        if (me.video === true || idleUrl !== null) {
+          me = { ...me, video: false }
+          kill()
+        }
+      } else if (videoOn && verdict === 'healthy') {
+        meMisses = 0
+        if (idleUrl === null) await loadIdle()
+        if (me.video !== true && idleUrl !== null && videoOn) {
+          me = { ...me, video: true }
+          setIntro()
+        }
+      } else if (videoOn && verdict === 'unhealthy' && me.video === true) {
+        meMisses += 1
+        if (meMisses >= 2) {
           meMisses = 0
-        } else {
-          meMisses += 1
-          if (meMisses >= 2) {
-            me = { ...me, video: false }
-            kill()
-          }
+          me = { ...me, video: false }
+          kill()
         }
       }
       if (!ready && r.data.ready === true) {

@@ -137,9 +137,10 @@ def create_app(deps: Deps) -> Flask:
                 voice_ok = bool(deps.voice.available_for(inv))
             except Exception as exc:
                 log.warning("voice available_for failed: %s", type(exc).__name__)
-        video_ok = False
+        video_ok = video_enabled = False
         if deps.video is not None:
             try:
+                video_enabled = bool(deps.video.enabled_for(inv))
                 video_ok = bool(deps.video.available_for(inv))
             except Exception as exc:
                 log.warning("video available_for failed: %s", type(exc).__name__)
@@ -148,7 +149,7 @@ def create_app(deps: Deps) -> Flask:
                         "label": label, "no_ask": no_ask,
                         "cross_part": bool(deps.settings.router and len(rt.packs) > 1),
                         "has_pack": pack is not None,
-                        "voice": voice_ok, "video": video_ok})
+                        "voice": voice_ok, "video": video_ok, "video_enabled": video_enabled})
 
     @app.post("/transcribe")
     def transcribe():

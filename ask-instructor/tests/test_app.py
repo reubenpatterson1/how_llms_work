@@ -37,7 +37,7 @@ def test_key_required(client):
 def test_me(client):
     j = client.get("/me?module=part4", headers=H).get_json()
     assert j == {"allowed": True, "ready": True, "widget": "/ask-instructor/widget.js?v=1",
-                 "label": "Module 4", "no_ask": ["s18"], "cross_part": False, "has_pack": True, "voice": False, "video": False}
+                 "label": "Module 4", "no_ask": ["s18"], "cross_part": False, "has_pack": True, "voice": False, "video": False, "video_enabled": False}
     assert client.get("/me?module=part4", headers={**H, "X-Ask-Invite": "nope"}).get_json() == {"allowed": False}
     assert client.get("/me?module=part9", headers=H).get_json() == {"allowed": False}
 
@@ -331,7 +331,7 @@ def test_answer_response_keeps_v1_fields(client, deps):
 
 def test_me_packless(client2):
     assert client2.get("/me?module=part5", headers=H).get_json() == {"allowed": True, "ready": True,
-        "widget": "/ask-instructor/widget.js?v=1", "label": "Part 5", "no_ask": ["quiz"], "cross_part": True, "has_pack": False, "voice": False, "video": False}
+        "widget": "/ask-instructor/widget.js?v=1", "label": "Part 5", "no_ask": ["quiz"], "cross_part": True, "has_pack": False, "voice": False, "video": False, "video_enabled": False}
     assert client2.get("/me?module=part4", headers=H).get_json()["cross_part"] is True
 
 
@@ -551,14 +551,16 @@ class FakeView:
 class FakeVideo:
     key = VKEY
 
-    def __init__(self, decide=None, plan=True, avail=True, view=None, raising=()):
+    def __init__(self, decide=None, plan=True, avail=True, view=None, raising=(), enabled=True):
         self.d, self.planned, self.avail, self.view, self.raising, self.calls = decide, plan, avail, view, raising, []
+        self.enabled = enabled
 
     def _maybe(self, name):
         if name in self.raising:
             raise RuntimeError("secret detail")
 
     def available_for(self, inv): self._maybe("available_for"); return self.avail
+    def enabled_for(self, inv): self._maybe("enabled_for"); return self.enabled
     def decide(self, inv, requested, voice_status): self.calls.append(("decide", inv.name, requested, voice_status)); self._maybe("decide"); return self.d
     def plan(self, inv, row_id, speech_id): self.calls.append(("plan", row_id, speech_id)); self._maybe("plan"); return self.planned
     def idle_for(self, inv): self.calls.append(("idle", inv.name)); return b"IDLE" if inv.name == "Ana" else None
@@ -573,6 +575,20 @@ class FakeVideo:
 def with_video(deps, fv, voice=None):
     voice = voice or FakeVoice(); voice.limiter = deps.limiter; deps.voice = voice; deps.video = fv
     return create_app(deps).test_client()
+
+
+def test_me_video_enabled_is_split_from_health(deps):
+    for fv, want in [(FakeVideo(), (True, True)), (FakeVideo(avail=False), (False, True)), (FakeVideo(avail=False, enabled=False), (False, False))]:
+        j = with_video(deps, fv).get("/me?module=part4", headers=H).get_json(); assert (j["video"], j["video_enabled"]) == want
+    deps.video = None
+    j = create_app(deps).test_client().get("/me?module=part4", headers=H).get_json(); assert (j["video"], j["video_enabled"]) == (False, False)
+
+
+def test_me_survives_enabled_for_exception(deps, caplog):
+    c = with_video(deps, FakeVideo(raising=("enabled_for",)))
+    with caplog.at_level(logging.WARNING):
+        r = c.get("/me?module=part4", headers=H)
+    j = r.get_json(); assert (r.status_code, j["video"], j["video_enabled"]) == (200, False, False) and "secret" not in caplog.text
 
 
 def test_me_video_flag(deps):
@@ -730,7 +746,7 @@ def test_phase2_unchanged_when_video_off(deps):
     r = c.get(f"/video-pcm?id={VID}&from=0", headers={"X-Video-Key": VKEY}); assert r.status_code == 404
     assert c.get("/me?module=part4", headers=H).get_json() == {
         "allowed": True, "ready": True, "widget": "/ask-instructor/widget.js?v=1", "label": "Module 4",
-        "no_ask": ["s18"], "cross_part": False, "has_pack": True, "voice": True, "video": False}
+        "no_ask": ["s18"], "cross_part": False, "has_pack": True, "voice": True, "video": False, "video_enabled": False}
 
 
 def _video_data_dir(tmp_path, built_pack, monkeypatch):

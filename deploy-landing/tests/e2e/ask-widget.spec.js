@@ -80,8 +80,9 @@ async function mockApi(page, o = {}) {
     rec.video.push(url)
     if (url.includes('idle=1')) {
       rec.idle.push(url)
-      if (o.idle === 404) return route.fulfill(json({ error: 'gone' }, 404))
-      return route.fulfill({ status: 200, contentType: 'video/mp4', body: o.idle || Buffer.alloc(2048) })
+      const idle = typeof o.idle === 'function' ? o.idle(rec.idle.length) : o.idle
+      if (idle === 404) return route.fulfill(json({ error: 'gone' }, 404))
+      return route.fulfill({ status: 200, contentType: 'video/mp4', body: idle || Buffer.alloc(2048) })
     }
     const m = url.match(/[?&]from=(\d+)&to=(\d+)/)
     if (m) {
@@ -1511,7 +1512,7 @@ test('video: kill switch on recheck removes the face; v4 behaviour', async ({ pa
   expect(await vlist(page, '__appends')).toEqual([])
 })
 
-test('video: idle fetch failure means no face and no video field for the page', async ({ page }) => {
+test('video: idle fetch failure means no face and no video field', async ({ page }) => {
   await videoInit(page)
   const rec = await start(page, vOpts({ idle: 404 }))
   await openPanel(page)
@@ -1572,7 +1573,14 @@ const rejectTalk = () => {
     return play.call(this)
   }
 }
-const meSeq = (seq) => (n) => (n === 1 ? json(VID) : seq[Math.min(n - 2, seq.length - 1)] === 500 ? json({}, 500) : json({ ...VID, video: seq[Math.min(n - 2, seq.length - 1)] }))
+const meSeq = (seq) => (n) => {
+  if (n === 1) return json(VID)
+  const s = seq[Math.min(n - 2, seq.length - 1)]
+  if (s === 500) return json({}, 500)
+  if (s === 'deny') return json({ allowed: false })
+  if (s === 'off') return json({ ...VID, video: false, video_enabled: false })
+  return json({ ...VID, video: s })
+}
 const meTick = async (page, rec, k) => {
   await page.clock.runFor(31000)
   await expect.poll(() => rec.me.length).toBe(k)
@@ -1809,4 +1817,73 @@ test('video: the recheck is skipped while the tab is hidden and resumes when it 
   expect(rec.me.length).toBe(1)
   await page.evaluate(() => { window.__hidden = false; document.dispatchEvent(new Event('visibilitychange')) })
   await expect.poll(() => rec.me.length).toBe(2)
+})
+
+// ---- video: follow-up wave (I1) ----
+
+test('video: an allowed:false /me reply (relay fallback) neither counts nor resets', async ({ page }) => {
+  await page.clock.install(); await videoInit(page)
+  const rec = await start(page, vOpts({ me: meSeq([false, 'deny', 'deny', false]) }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  for (let k = 2; k <= 4; k++) { await meTick(page, rec, k); await expect(ask(page, 'face')).toBeVisible() }
+  await meTick(page, rec, 5)
+  await expect(ask(page, 'face')).toHaveCount(0)
+})
+
+test('video: video_enabled false kills at the first reply and stops the recheck', async ({ page }) => {
+  await page.clock.install(); await videoInit(page)
+  const rec = await start(page, vOpts({ me: meSeq(['off']) }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await expect(ask(page, 'face')).toBeVisible()
+  await meTick(page, rec, 2)
+  await expect(ask(page, 'face')).toHaveCount(0)
+  await page.clock.runFor(95000); await page.waitForTimeout(300)
+  expect(rec.me.length).toBe(2)
+})
+
+test('video: after a health kill, a video:true reply re-fetches the idle loop and re-arms video', async ({ page }) => {
+  await page.clock.install(); await videoInit(page)
+  const rec = await start(page, vOpts({ me: meSeq([false, false, true]) }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await expect(ask(page, 'face')).toBeVisible()
+  const first = await ask(page, 'face-idle').evaluate((v) => v.src)
+  await meTick(page, rec, 2); await meTick(page, rec, 3)
+  await expect(ask(page, 'face')).toHaveCount(0)
+  expect(await vlist(page, '__revoked')).toContain(first)
+  await meTick(page, rec, 4)
+  await expect.poll(() => rec.idle.length).toBe(2)
+  await typeQuestion(page, 'And?'); await waitAnswered(page, 2)
+  expect(JSON.parse(rec.answer[1].postData()).video).toBe(true)
+  await expect(ask(page, 'face')).toHaveCount(1)
+  const second = await ask(page, 'face-idle').evaluate((v) => v.src)
+  expect(second).not.toBe(first)
+  expect(second.startsWith('blob:')).toBe(true)
+  expect(await vlist(page, '__revoked')).not.toContain(second)
+})
+
+test('video: unhealthy at page load, video arrives when a recheck reports it healthy', async ({ page }) => {
+  await page.clock.install(); await videoInit(page)
+  const rec = await start(page, vOpts({ me: (n) => json(n === 1 ? { ...VID, video: false, video_enabled: true } : { ...VID, video_enabled: true }) }))
+  await openPanel(page)
+  await expect(ask(page, 'intro')).toContainText('AI-generated version of the instructor')
+  expect(rec.idle.length).toBe(0)
+  await meTick(page, rec, 2)
+  await expect.poll(() => rec.idle.length).toBe(1)
+  await expect(ask(page, 'intro')).toContainText('AI-generated video')
+  await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  expect(JSON.parse(rec.answer[0].postData()).video).toBe(true)
+  await expect(ask(page, 'face')).toBeVisible()
+})
+
+test('video: a failed idle fetch is retried by the next healthy recheck', async ({ page }) => {
+  await page.clock.install(); await videoInit(page)
+  const rec = await start(page, vOpts({ me: meSeq([true]), idle: (n) => (n === 1 ? 404 : undefined) }))
+  await openPanel(page)
+  await expect.poll(() => rec.idle.length).toBe(1)
+  await page.waitForTimeout(300)
+  await meTick(page, rec, 2)
+  await expect.poll(() => rec.idle.length).toBe(2)
+  await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  expect(JSON.parse(rec.answer[0].postData()).video).toBe(true)
+  await expect(ask(page, 'face')).toBeVisible()
 })
