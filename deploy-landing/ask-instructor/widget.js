@@ -910,6 +910,7 @@ export function mount(doc, win, boot) {
   let idleUrl = null
   let face = null
   let v = null
+  let closing = false
 
   function wantVideo() {
     return me.video === true && idleUrl !== null && videoSupported(win)
@@ -937,6 +938,7 @@ export function mount(doc, win, boot) {
       const r = await api.videoIdle()
       if (!(r.ok && r.data && r.data.byteLength > 0) || me.video !== true) return
       idleUrl = win.URL.createObjectURL(new win.Blob([r.data], { type: 'video/mp4' }))
+      if (isOpen) startRecheck()
     } catch {
       // video stays off for the page
     }
@@ -968,6 +970,10 @@ export function mount(doc, win, boot) {
     talk.addEventListener('waiting', () => {
       const cur = v
       if (!cur || cur.fs.name !== 'playing') return
+      if (cur.vent.status.done && cur.next >= cur.vent.parts.length && !cur.appending) {
+        dispatch('media-error')
+        return
+      }
       cur.stalled = true
       const ui = voiceUi.get(cur.ai)
       if (ui) ui.setWaiting(true)
@@ -1099,7 +1105,7 @@ export function mount(doc, win, boot) {
 
   function autoOk(cur) {
     const e = cur.entry
-    return cur.autoOn && auto.get() && isOpen && player.running && player.playingId === null && v === cur && e === latest && !e.playedSent && !cur.played && !micBusy() && e.status.state === 'ready'
+    return cur.autoOn && auto.get() && isOpen && !closing && player.running && player.playingId === null && v === cur && e === latest && !e.playedSent && !cur.played && !micBusy() && e.status.state === 'ready'
   }
 
   function tryVideoAuto(cur) {
@@ -1276,12 +1282,21 @@ export function mount(doc, win, boot) {
   }
 
   function kill() {
+    const cur = v
+    const ui = cur ? voiceUi.get(cur.ai) : null
+    let resume = null
+    if (cur && ui && (cur.fs.name === 'playing' || cur.fs.name === 'preparing')) {
+      const from = cur.fs.name === 'playing' && cur.entry.rate ? fallbackSample(face.talk.currentTime, cur.entry.rate) : 0
+      resume = { entry: cur.entry, how: cur.how, from }
+    }
     if (idleUrl) {
       win.URL.revokeObjectURL(idleUrl)
       idleUrl = null
     }
     if (v) dispatch('kill')
     else if (face) face.el.remove()
+    setIntro()
+    if (resume) player.play(resume.entry, ui, resume.how, resume.from)
   }
 
   // ---- layout, open, close ----
@@ -1606,6 +1621,7 @@ export function mount(doc, win, boot) {
   win.addEventListener('blur', () => hold.cancel())
   doc.addEventListener('visibilitychange', () => {
     if (doc.visibilityState === 'hidden') hold.cancel()
+    else if (isOpen && ready && recheckTimer !== null) recheckTick()
   })
   mic.addEventListener('contextmenu', (e) => e.preventDefault())
   mic.addEventListener('keydown', (e) => {
@@ -1816,7 +1832,13 @@ export function mount(doc, win, boot) {
     btn.addEventListener('click', () => {
       if (v && v.entry === entry && v.fs.name !== 'fallback') videoListen(v)
       else if (player.playingId === entry.id) player.stop()
-      else player.play(entry, ui, 'click')
+      else {
+        if (v && (v.fs.name === 'preparing' || v.fs.name === 'playing')) {
+          face.talk.pause()
+          dispatch('stop')
+        }
+        player.play(entry, ui, 'click')
+      }
     })
     const tag = doc.createElement('span')
     tag.className = 'aq-vlabel'
@@ -1863,6 +1885,9 @@ export function mount(doc, win, boot) {
 
   // ---- not-ready recheck ----
 
+  let meBusy = false
+  let meMisses = 0
+
   function stopRecheck() {
     if (recheckTimer !== null) {
       win.clearInterval(recheckTimer)
@@ -1870,23 +1895,42 @@ export function mount(doc, win, boot) {
     }
   }
 
-  function startRecheck() {
-    stopRecheck()
-    if (ready && me.video !== true) return
-    recheckTimer = win.setInterval(async () => {
+  function recheckWanted() {
+    return !ready || (me.video === true && idleUrl !== null)
+  }
+
+  async function recheckTick() {
+    if (meBusy || (ready && doc.hidden)) return
+    meBusy = true
+    try {
       const r = await api.me()
       if (!(r.ok && r.data)) return
-      if (me.video === true && r.data.video !== true) {
-        me = { ...me, video: false }
-        kill()
+      if (me.video === true) {
+        if (r.data.video === true) {
+          meMisses = 0
+        } else {
+          meMisses += 1
+          if (meMisses >= 2) {
+            me = { ...me, video: false }
+            kill()
+          }
+        }
       }
       if (!ready && r.data.ready === true) {
         ready = true
         setIntro()
         syncControls()
       }
-      if (ready && me.video !== true) stopRecheck()
-    }, LIMITS.recheckMs)
+      if (!recheckWanted()) stopRecheck()
+    } finally {
+      meBusy = false
+    }
+  }
+
+  function startRecheck() {
+    stopRecheck()
+    if (!recheckWanted()) return
+    recheckTimer = win.setInterval(recheckTick, LIMITS.recheckMs)
   }
 
   // ---- open / close ----
@@ -1920,7 +1964,12 @@ export function mount(doc, win, boot) {
     if (v && !v.vent.status.done) {
       const st = { state: v.vent.count > 1 ? 'ready' : 'off', chunks: v.vent.count, done: true }
       v.vent.status = st
-      applyVideoStatus(v, st, true)
+      closing = true
+      try {
+        applyVideoStatus(v, st, true)
+      } finally {
+        closing = false
+      }
     }
     if (!isOpen) return
     hold.cancel()

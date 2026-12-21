@@ -1204,6 +1204,7 @@ function fakeMse() {
       this.updating = false
     }
     appendBuffer(b) {
+      if (this.updating) throw new DOMException('append while updating', 'InvalidStateError')
       this.updating = true
       window.__appends.push(b.byteLength)
       queueMicrotask(() => {
@@ -1385,11 +1386,6 @@ test('video: Listen while pending shows Stop with dots, appends start at ready, 
   expect(await ask(page, 'face-talk').evaluate((v) => v.style.opacity)).toBe('1')
   expect(await ask(page, 'face-idle').evaluate((v) => v.style.opacity)).toBe('0')
   expect(await startsOf(page)).toBe(0)
-  const before = await talkCount(page)
-  await page.evaluate(() => window.__fire('waiting'))
-  await expect.poll(() => talkCount(page)).toBeGreaterThan(before)
-  await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(0)
-  expect(await vlist(page, '__pauses')).toContain('face-talk')
 })
 
 test('video: the deadline 5.5 s after speech ready falls back to audio and sends fb=wait', async ({ page }) => {
@@ -1504,7 +1500,7 @@ test('video: kill switch on recheck removes the face; v4 behaviour', async ({ pa
   const rec = await start(page, vOpts({ me: (n) => json(n === 1 ? VID : { ...VID, video: false }) }))
   await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
   await expect(ask(page, 'face')).toBeVisible()
-  await page.clock.runFor(31000)
+  await meTick(page, rec, 2); await meTick(page, rec, 3)
   await expect(ask(page, 'face')).toHaveCount(0)
   await typeQuestion(page, 'And?'); await waitAnswered(page, 2)
   expect(JSON.parse(rec.answer[1].postData()).video).toBeUndefined()
@@ -1561,4 +1557,170 @@ test('video: replay after the end re-appends all parts into a new MediaSource', 
   expect(await vlist(page, '__revoked')).toContain('blob:fake-ms-1')
   await expect(ask(page, 'listen')).toHaveText('Stop')
   expect(rec.vchunks.length).toBe(1); expect(rec.vflags.length).toBe(1); expect(await startsOf(page)).toBe(0)
+})
+
+// ---- video: review fixes ----
+
+const rejectTalk = () => {
+  const play = HTMLMediaElement.prototype.play
+  HTMLMediaElement.prototype.play = function () {
+    if (this.dataset.ask === 'face-talk') {
+      window.__plays.push('face-talk')
+      return Promise.reject(new DOMException('blocked', 'NotAllowedError'))
+    }
+    return play.call(this)
+  }
+}
+const meSeq = (seq) => (n) => (n === 1 ? json(VID) : seq[Math.min(n - 2, seq.length - 1)] === 500 ? json({}, 500) : json({ ...VID, video: seq[Math.min(n - 2, seq.length - 1)] }))
+const meTick = async (page, rec, k) => {
+  await page.clock.runFor(31000)
+  await expect.poll(() => rec.me.length).toBe(k)
+  await page.waitForTimeout(150)
+}
+
+test('video: auto on, video pending, speech ready, panel closed: no sound', async ({ page }) => {
+  await page.addInitScript(fakeMse)
+  await autoOnInit(page)
+  const rec = await start(page, vOpts({ video: vpending() }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await expect.poll(() => rec.vstatus.length).toBeGreaterThanOrEqual(1)
+  await ask(page, 'close').click()
+  await page.waitForTimeout(900)
+  expect(await startsOf(page)).toBe(0); expect(pCount(rec)).toBe(0)
+})
+
+test('video: Listen on an older answer stops the playing video; one sound only', async ({ page }) => {
+  await videoInit(page)
+  const id1 = '1'.repeat(32)
+  await start(page, {
+    me: VID, pcm: pcmBytes(3000), speech: [READY3],
+    answer: (n) => json({ ...ANSWER, video: true, speech_id: String(n).repeat(32) }),
+    video: (k, r) => (r.vstatus[r.vstatus.length - 1].includes('id=' + id1) ? VS('pending', 0, false) : VREADY),
+  })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await typeQuestion(page, 'And?'); await waitAnswered(page, 2)
+  await ask(page, 'listen').last().click()
+  await expect.poll(() => vlist(page, '__appends')).toEqual([2000])
+  const paused = (await vlist(page, '__pauses')).filter((x) => x === 'face-talk').length
+  await ask(page, 'listen').first().click()
+  await expect.poll(() => startsOf(page)).toBe(1)
+  expect((await vlist(page, '__pauses')).filter((x) => x === 'face-talk').length).toBeGreaterThan(paused)
+  await expect(ask(page, 'listen').last()).toHaveText('Listen')
+  await expect(ask(page, 'listen').first()).toHaveText('Stop')
+})
+
+test('video: kill during playing continues in audio at the right offset', async ({ page }) => {
+  await page.clock.install()
+  await videoInit(page, bufSpy)
+  const rec = await start(page, vOpts({ me: meSeq([false]) }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click()
+  await expect.poll(() => vlist(page, '__appends')).toEqual([2000])
+  await page.evaluate(setTalkTime, 1.37)
+  await meTick(page, rec, 2)
+  await expect(ask(page, 'face')).toBeVisible(); expect(await startsOf(page)).toBe(0)
+  await meTick(page, rec, 3)
+  await expect(ask(page, 'face')).toHaveCount(0)
+  await expect.poll(() => startsOf(page)).toBe(1)
+  expect(await page.evaluate(() => window.__bufs)).toEqual([72000 - 31200])
+  await expect(ask(page, 'listen')).toHaveText('Stop')
+})
+
+test('video: one video:false reply does not kill; a true reply resets the count', async ({ page }) => {
+  await page.clock.install()
+  await videoInit(page)
+  const rec = await start(page, vOpts({ me: meSeq([false, true, false, true]) }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  for (let k = 2; k <= 5; k++) { await meTick(page, rec, k); await expect(ask(page, 'face')).toBeVisible() }
+})
+
+test('video: a failed /me between two video:false replies neither counts nor resets', async ({ page }) => {
+  await page.clock.install()
+  await videoInit(page)
+  const rec = await start(page, vOpts({ me: meSeq([false, 500, false]) }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await meTick(page, rec, 2); await expect(ask(page, 'face')).toBeVisible()
+  await meTick(page, rec, 3); await expect(ask(page, 'face')).toBeVisible()
+  await meTick(page, rec, 4)
+  await expect(ask(page, 'face')).toHaveCount(0)
+})
+
+test('video: after the kill the intro no longer announces video', async ({ page }) => {
+  await page.clock.install()
+  await videoInit(page)
+  const rec = await start(page, vOpts({ me: meSeq([false]) }))
+  await openPanel(page)
+  await expect(ask(page, 'intro')).toContainText('AI-generated video')
+  await expect.poll(() => rec.idle.length).toBe(1)
+  await meTick(page, rec, 2); await meTick(page, rec, 3)
+  await expect(ask(page, 'intro')).not.toContainText('AI-generated video')
+  await expect(ask(page, 'intro')).toContainText('AI-generated version of the instructor')
+})
+
+test('video: no recheck polling without MSE support', async ({ page }) => {
+  await page.clock.install()
+  await page.addInitScript(fakeNoMse)
+  const rec = await start(page, vOpts())
+  await openPanel(page)
+  await page.clock.runFor(95000)
+  await page.waitForTimeout(200)
+  expect(rec.me.length).toBe(1)
+})
+
+test('video: a partial end (ended before the audio length) continues in audio', async ({ page }) => {
+  await videoInit(page, bufSpy)
+  const rec = await start(page, vOpts())
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click()
+  await expect.poll(() => vlist(page, '__appends')).toEqual([2000])
+  await page.evaluate(setTalkTime, 1)
+  await page.evaluate(() => window.__fire('ended'))
+  await expect.poll(() => startsOf(page)).toBe(1)
+  expect(await page.evaluate(() => window.__bufs)).toEqual([72000 - 24000])
+  await expect.poll(() => rec.vflags.length).toBe(2)
+  expect(rec.vflags[1].endsWith('&fb=media_error')).toBe(true)
+})
+
+test('video: auto-play refused with NotAllowedError offers Listen and does not retry', async ({ page }) => {
+  await page.addInitScript(fakeMse)
+  await autoOnInit(page)
+  await page.addInitScript(rejectTalk)
+  const rec = await start(page, vOpts({ video: vpending() }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  rec.release = true
+  await expect.poll(() => rec.vchunks.length).toBe(1)
+  await expect(ask(page, 'listen')).toHaveText('Listen')
+  const n = await talkCount(page)
+  await page.waitForTimeout(1200)
+  expect(await talkCount(page)).toBe(n); expect(await startsOf(page)).toBe(0)
+})
+
+test('video: waiting after everything is appended and done is a media error', async ({ page }) => {
+  await videoInit(page, bufSpy)
+  const rec = await start(page, vOpts())
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click()
+  await expect.poll(() => page.evaluate(() => window.__eos)).toBe(true)
+  await page.evaluate(setTalkTime, 1.37)
+  await page.evaluate(() => window.__fire('waiting'))
+  await expect.poll(() => startsOf(page)).toBe(1)
+  await expect.poll(() => rec.vflags.length).toBe(2)
+  expect(rec.vflags[1].endsWith('&fb=media_error')).toBe(true)
+})
+
+test('video: after waiting, playback resumes only at 1.0 s buffered or when done', async ({ page }) => {
+  await videoInit(page)
+  const rec = await start(page, vOpts({ video: (k, r) => (r.release ? VS('ready', 3, true) : VS('ready', 2, false)) }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click()
+  await expect.poll(() => vlist(page, '__appends')).toEqual([2000])
+  await page.evaluate(() => window.__fire('waiting'))
+  await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(1)
+  const n = await talkCount(page)
+  await page.waitForTimeout(1200)
+  expect(await talkCount(page)).toBe(n); await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(1)
+  rec.release = true
+  await expect.poll(() => vlist(page, '__appends')).toEqual([2000, 1000])
+  await expect.poll(() => talkCount(page)).toBeGreaterThan(n)
+  await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(0)
 })
