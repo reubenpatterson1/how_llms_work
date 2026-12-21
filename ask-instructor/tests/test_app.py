@@ -591,6 +591,13 @@ def test_me_survives_enabled_for_exception(deps, caplog):
     j = r.get_json(); assert (r.status_code, j["video"], j["video_enabled"]) == (200, False, False) and "secret" not in caplog.text
 
 
+def test_me_survives_available_for_exception(deps, caplog):
+    c = with_video(deps, FakeVideo(raising=("available_for",)))
+    with caplog.at_level(logging.WARNING):
+        r = c.get("/me?module=part4", headers=H)
+    j = r.get_json(); assert (r.status_code, j["video"], j["video_enabled"]) == (200, False, True) and "secret" not in caplog.text
+
+
 def test_me_video_flag(deps):
     assert with_video(deps, FakeVideo()).get("/me?module=part4", headers=H).get_json()["video"] is True
     assert with_video(deps, FakeVideo(avail=False)).get("/me?module=part4", headers=H).get_json()["video"] is False

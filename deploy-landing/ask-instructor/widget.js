@@ -923,7 +923,7 @@ export function mount(doc, win, boot) {
   let face = null
   let v = null
   let closing = false
-  let videoOn = videoEnabled(me)
+  let videoOn = videoEnabled(me) && me.voice === true
   let idleBusy = false
 
   function wantVideo() {

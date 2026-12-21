@@ -1850,7 +1850,9 @@ test('video: an allowed:false /me reply (relay fallback) neither counts nor rese
 test('video: video_enabled false kills at the first reply and stops the recheck', async ({ page }) => {
   await page.clock.install(); await videoInit(page)
   const rec = await start(page, vOpts({ me: meSeq(['off']) }))
-  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await openPanel(page)
+  await expect(ask(page, 'intro')).toContainText('AI-generated video')
+  await typeQuestion(page, 'Why?'); await waitAnswered(page)
   await expect(ask(page, 'face')).toBeVisible()
   await meTick(page, rec, 2)
   await expect(ask(page, 'face')).toHaveCount(0)
@@ -1940,4 +1942,16 @@ test('video: an early end after the panel closed mid-stream continues in audio w
   await page.waitForTimeout(300)
   expect(rec.vflags.length).toBe(1)
   expect(rec.vflags[0].endsWith('&p=1')).toBe(true)
+})
+
+test('video: voice off at page load never re-arms video', async ({ page }) => {
+  await page.clock.install(); await videoInit(page)
+  const rec = await start(page, vOpts({ me: (n) => json(n === 1 ? { ...VME, voice: false, video: false, video_enabled: true } : { ...VME, voice: false, video: true, video_enabled: true }) }))
+  await openPanel(page)
+  await page.clock.runFor(31000); await page.clock.runFor(95000); await page.waitForTimeout(300)
+  expect(rec.idle.length).toBe(0)
+  await expect(ask(page, 'intro')).not.toContainText('AI-generated video')
+  expect(rec.me.length).toBe(1)
+  await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  expect(JSON.parse(rec.answer[0].postData()).video).not.toBe(true)
 })
