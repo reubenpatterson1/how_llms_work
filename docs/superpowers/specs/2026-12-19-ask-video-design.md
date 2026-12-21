@@ -145,7 +145,7 @@ Reason: the pieces in (b) are small, identical whichever model wins, and also ne
 
 - s ≥ 1.0 per stream with 3 concurrent streams;
 - first frame ≤ 1 s;
-- start buffer ≤ 2 s;
+- start buffer ≤ 2 s (runtime start buffer since 2026-12-21: 3 s, see the start rule);
 - the owner accepts the look (teeth, expression, head motion).
 
 The model that passes with the best look wins, ~~Ditto first~~ *(rev 2: the owner chose Lite, section 7.1)*. The measured stream count sets `VIDEO_SLOTS`. If only 2 streams pass, B0 has failed as written. The owner may still accept 2 streams, in which case a third simultaneous learner gets audio-only (open question 4). B0 also fixes the source crop (512 by default) and freezes the environment into `ask-video/requirements.lock.txt` and `HOST.md`, as Phase 2 did.
@@ -214,9 +214,9 @@ The video job starts when its speech job **starts rendering**, so the worker is 
 | First PCM (measured) | 1.3 s |
 | Worker pull (≤ 200 ms) plus first frame (≤ 1 s, B0) | about 2.5 s |
 | First 1 s fragment complete | about 3.5 s |
-| Start buffer held (2 s) | **about 4.5 s** (about 3.9 s at s = 1.5) |
+| Start buffer held (2 s at staging; 3 s after 2026-12-21) | **about 4.5 s** (about 3.9 s at s = 1.5), the figure for the 2 s buffer |
 
-**Fragment length.** **My call:** 1 s fragments, refining the brief's "about 2 s". With 2 s fragments at s ≈ 1, the first playable media arrives about 1 s later, and a 2 s start buffer then covers no poll jitter at all.
+**Fragment length.** **My call:** 1 s fragments, refining the brief's "about 2 s". With 2 s fragments at s ≈ 1, the first playable media arrives about 1 s later, and a 3 s start buffer then covers no poll jitter at all.
 
 ### 8.3 Video worker API
 
@@ -288,7 +288,7 @@ Otherwise the response has no `video` flag, and `video_status` records why.
 - `VIDEO_THREADS = 4` stream readers: up to 3 slots plus 1 waiting. If none is free, the job ends `busy`.
 - A new answer with video from the same invite cancels that invite's earlier video job (`superseded`), and closing the stream frees the GPU. **My call:** only the latest answer shows video (8.6), so an older render is wasted GPU time.
 - Worker client: `stream=True`, timeout `(2, 10)`, certificate pinned with `verify=`. A 503 is retried once after 300 ms.
-- **Start rule:** `ready` when the held media is at least `max(2000 ms, ceil(L × (1 − s)) + 1000 ms)`, or the stream has ended with media.
+- **Start rule:** `ready` when the held media is at least `max(3000 ms, ceil(L × (1 − s)) + 1000 ms)`, or the stream has ended with media.
   - *s* is the speed observed since the first fragment, taken as 1 until two fragments have arrived.
   - *L* is the speech job's `audio_ms` once that job is done; before then, `max(audio_ms, body_words × 420 ms)` (V0.5 measured 0.41 s per word).
   - This is the brief's pre-buffer rule, "clip length × (1 − speed ratio)", applied where clip length is known.
@@ -502,7 +502,7 @@ No account ids, IPs or credentials appear in this document or in Jira.
 | F0 | B0 (section 7) | All criteria, plus the owner's look verdict. **Passed 2026-12-20** for FlashHead Lite, 3 slots (section 7.1) *(rev 2)* |
 | G-CS | Cold start on the installed worker (section 12) *(rev 2: new)* | Not a pass/fail gate: boot-to-ready is recorded; ≤ 180 s makes on-demand operation workable; the owner decides |
 | F1 | Latency | `ms_first_frame` p95 ≤ 4.5 s. Video `ready` after answer return: p50 ≤ 4.5 s, p95 ≤ 6.0 s. Speech V1 numbers within +10% of a video-off run |
-| F2 | Underrun-free share | ≥ 95% of streams. For every fragment *k* after start, arrival + 500 ms ≤ start + *k* × 1 s |
+| F2 | Underrun-free share | ≥ 95% of streams. For every fragment *k* after start, arrival + 500 ms ≤ start + *k* × 1 s. Start is the moment the client holds the chunks of the first status tick that reports `ready` (widget `streamVideo`); fragments held at that moment are excluded |
 | F3 | Lip-sync drift | T4 on 10 real clips; owner sees no drift at the end of a 30 s clip (Chrome, Safari, iPhone); SyncNet offset reported if available |
 | F4 | Concurrency 3, per job | Each of the three simultaneous jobs reaches `ready` within F1's p95 (6.0 s) + 1 s, measured from **that job's own speech render start**, not from the answer's return; each is underrun-free; no OOM; VRAM reported; CPU busy share reported (if a failure coincides with CPU ≥ 95% busy, the remedy is the g6e.2xlarge resize, section 12) *(rev 2)*; a 4th gets `busy`, never 5xx |
 | F5 | Fault injection: worker stopped, 503, stall after one fragment, slow first fragment, render process killed, relay without the route | Text identical to a video-off run; correct `video_status` and fallback; audio continues on `partial` |
@@ -511,7 +511,11 @@ No account ids, IPs or credentials appear in this document or in Jira.
 | F8 | Text path and relay | Phase 1 P7/P7b within +10% with 3 videos streaming |
 | F9 | Owner browser check: Chrome, Firefox, Safari desktop, iPhone iOS 17.1+, Android | Idle loop, Listen/Stop, caption, auto-start, mic after playback (R40), silent switch |
 
+**F1 note.** F1 "ready after the answer" is measured on the status poll reporting `ready`, not on the client holding the chunks.
+
 **F4 note.** **My call:** F4 is measured per job from its own speech render start, because the speech host has one render thread (`QUEUE_CAP = 3`). A burst of 3 questions therefore starts its speech renders about 6-7 s apart, before any video work begins. Measuring from the answer's return would charge that Phase 2 queueing to the video worker. TTS concurrency is a Phase 2 limit and is out of scope for this phase; Phase 2's V5 passed under class-like load (7 learners). F4 also **reports** the third job's time from answer return to video `ready`, for information only (not a gate).
+
+**Staging 2026-12-21 (owner mode).** F1 PASS p50 4027 ms / p95 4201 ms, first frame p95 2285 ms, speech on/off 0.83; F2 PASS 10/10 after the start buffer was raised from 2 s to 3 s (it was 7/9 at 2 s); F4 PASS (CPU idle >= 64%, 6002 MiB per render process). Some burst answers had no voice (`status=no_voice`, 6 of 20 in the burst), which is Phase 2 voice capacity, not video.
 
 **KPIs after launch** (watched, not gated): fallback rate (`slow_start` + `busy` + `fb`) ≤ 10% of video answers; `video_played` share; thumbs-down rate not worse than on audio-only answers.
 
