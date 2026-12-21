@@ -18,8 +18,8 @@ import statistics
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
+import http.client
+import urllib.parse
 from pathlib import Path
 
 POLL_S = 0.5
@@ -31,10 +31,23 @@ SERVER_LINE = re.compile(r"video job tag=(\S+) status=(\S+) chunks=(\S+) first_m
 
 
 def underrun_free(ready_ms, arrivals_ms):
-    """Spec F2: every media fragment k (0-based) arriving after ready satisfies arrival + 500 <= ready + 1000 k."""
+    """Spec F2: every media fragment k (0-based) arriving after start satisfies arrival + 500 <= start + 1000 k.
+
+    Here start (the first argument) is when the client holds the first chunks: the end of the tick that first
+    reports ready, after that tick's range fetch. Fragments with arrival <= start are excluded.
+    """
     if ready_ms is None:
         return None
     return all(at + 500 <= ready_ms + 1000 * k for k, at in enumerate(arrivals_ms) if at > ready_ms)
+
+
+def _kind(url):
+    """Request kind from the path only: answer, speech, video, with -range when the query has a from."""
+    parts = urllib.parse.urlsplit(url)
+    name = parts.path.rstrip("/").rsplit("/", 1)[-1] or "other"
+    if name not in ("answer", "speech", "video"):
+        name = "other"
+    return name + ("-range" if "from=" in parts.query else "")
 
 
 def _repo_root():
@@ -66,6 +79,7 @@ class Probe:
         self.save_dir = save_dir
         self.lock = threading.Lock()
         self.next_index = 0
+        self._local = threading.local()
 
     # ---- plumbing ----
 
@@ -80,8 +94,40 @@ class Probe:
             with open(self.out_path, "a") as f:
                 f.write(json.dumps(record) + "\n")
 
-    def _request(self, url, invite, body=None):
-        """Return (status, bytes); network failures count as status 599."""
+    def _open(self, method, url, headers, data):
+        """One HTTP exchange on this thread's keep-alive connection; reconnect once on any exception."""
+        parts = urllib.parse.urlsplit(url)
+        key = (parts.scheme, parts.netloc)
+        path = parts.path + ("?" + parts.query if parts.query else "")
+        conns = self._local.__dict__.setdefault("conns", {})
+        for attempt in (0, 1):
+            conn = conns.get(key)
+            if conn is None:
+                cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+                conn = conns[key] = cls(parts.netloc, timeout=30)
+            try:
+                conn.request(method, path, body=data, headers=headers)
+                resp = conn.getresponse()
+                body = resp.read()
+                return resp.status, body
+            except Exception:
+                conns.pop(key, None)
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if attempt:
+                    raise
+
+    def _close_conns(self):
+        for conn in self._local.__dict__.pop("conns", {}).values():
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _request(self, url, invite, body=None, log=None, now=None):
+        """Return (status, bytes); network failures count as status 599. log(entry) gets a timing dict."""
         headers = {"X-Ask-Invite": invite, "X-Requested-With": "ask-instructor"}
         data = None
         if body is not None:
@@ -90,14 +136,18 @@ class Probe:
         gate = os.environ.get("ASK_PROBE_GATE")
         if gate:
             headers["Authorization"] = "Basic " + base64.b64encode(gate.encode()).decode()
-        req = urllib.request.Request(url, data=data, headers=headers, method="POST" if body is not None else "GET")
+        t = now() if now else 0
+        started = time.monotonic()
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return resp.status, resp.read()
-        except urllib.error.HTTPError as exc:
-            return exc.code, b""
+            status, raw = self._open("POST" if body is not None else "GET", url, headers, data)
+            if status >= 300:
+                raw = b""
         except Exception:
-            return 599, b""
+            status, raw = 599, b""
+        if log is not None:
+            log({"k": _kind(url), "s": status, "bytes": len(raw),
+                 "ms": int((time.monotonic() - started) * 1000), "t": t})
+        return status, raw
 
     # ---- one answer ----
 
@@ -109,10 +159,17 @@ class Probe:
         def now():
             return int((time.monotonic() - t0) * 1000)
 
+        reqs = []
+        rlock = threading.Lock()
+
+        def log(entry):
+            with rlock:
+                reqs.append(entry)
+
         max_status = 0
         status, raw = self._request(self.base + "/answer", invite,
                                     {"module": self.module, "question": question, "source": "typed",
-                                     "voice": voice, "video": video})
+                                     "voice": voice, "video": video}, log, now)
         max_status = max(max_status, status)
         ms_answer = now()
         try:
@@ -125,56 +182,86 @@ class Probe:
         rec = {"kind": "answer", "mode": mode, "round": rnd, "invite": label,
                "tag": hashlib.sha256(row_id.encode()).hexdigest()[:8] if isinstance(row_id, str) else None,
                "video_requested": bool(video), "video_flag": video_flag, "ms_answer": ms_answer,
-               "ms_speech_ready": None, "ms_video_ready": None, "chunks": 0, "arrivals_ms": [],
-               "video_final": "off" if video and not video_flag else None, "max_status": 0,
-               "underrun_free": None}
+               "ms_speech_ready": None, "ms_video_ready": None, "ms_play_start": None, "chunks": 0,
+               "arrivals_ms": [], "video_final": "off" if video and not video_flag else None, "max_status": 0,
+               "underrun_free": None, "reqs": reqs}
         if phase is not None:
             rec["phase"] = phase
         clip = []
-        if speech_id and voice:
-            speech_done = False
-            video_done = not video_flag
-            fetched = 0
-            while now() < STOP_S * 1000 and not (speech_done and video_done):
-                if not speech_done:
-                    s, body = self._request(self.base + "/speech?id=" + speech_id, invite)
-                    max_status = max(max_status, s)
+        shared = threading.Lock()
+        state = {"max_status": max_status}
+
+        def note_status(s):
+            with shared:
+                state["max_status"] = max(state["max_status"], s)
+
+        def poll_speech():
+            try:
+                while now() < STOP_S * 1000:
+                    s, body = self._request(self.base + "/speech?id=" + speech_id, invite, None, log, now)
+                    note_status(s)
                     try:
                         st = json.loads(body) if s == 200 else {}
                     except ValueError:
                         st = {}
-                    if rec["ms_speech_ready"] is None and (st.get("state") == "ready" or st.get("done")):
-                        rec["ms_speech_ready"] = now()
-                    speech_done = s != 200 or st.get("state") == "off" or bool(st.get("done"))
-                if not video_done:
-                    s, body = self._request(self.base + "/video?id=" + speech_id, invite)
-                    max_status = max(max_status, s)
+                    with shared:
+                        if rec["ms_speech_ready"] is None and (st.get("state") == "ready" or st.get("done")):
+                            rec["ms_speech_ready"] = now()
+                    if s != 200 or st.get("state") == "off" or bool(st.get("done")):
+                        break
+                    time.sleep(POLL_S)
+            finally:
+                self._close_conns()
+
+        def poll_video():
+            fetched = 0
+            try:
+                while now() < STOP_S * 1000:
+                    s, body = self._request(self.base + "/video?id=" + speech_id, invite, None, log, now)
+                    note_status(s)
                     try:
                         st = json.loads(body) if s == 200 else {}
                     except ValueError:
                         st = {}
                     if s != 200:
-                        video_done = True
-                    else:
+                        break
+                    first_ready = False
+                    with shared:
                         if rec["ms_video_ready"] is None and st.get("state") == "ready":
                             rec["ms_video_ready"] = now()
+                            first_ready = True
                         rec["video_final"] = st.get("state")
-                        count = int(st.get("chunks", 0))
-                        if count > fetched:
-                            s, data = self._request("%s/video?id=%s&from=%d&to=%d"
-                                                    % (self.base, speech_id, fetched, count), invite)
-                            max_status = max(max_status, s)
-                            if s == 200:
-                                at = now()
+                    count = int(st.get("chunks", 0))
+                    if count > fetched:
+                        s, data = self._request("%s/video?id=%s&from=%d&to=%d"
+                                                % (self.base, speech_id, fetched, count), invite, None, log, now)
+                        note_status(s)
+                        if s == 200:
+                            at = now()
+                            with shared:
                                 clip.append(data)
                                 rec["arrivals_ms"].extend([at] * (count - max(fetched, 1)))
-                                fetched = count
-                        video_done = bool(st.get("done")) and fetched >= count
+                            fetched = count
+                    with shared:
+                        if first_ready:
+                            rec["ms_play_start"] = now()
                         rec["chunks"] = max(0, fetched - 1)
-                if not (speech_done and video_done):
+                    if bool(st.get("done")) and fetched >= count:
+                        break
                     time.sleep(POLL_S)
-        rec["max_status"] = max_status
-        rec["underrun_free"] = underrun_free(rec["ms_video_ready"], rec["arrivals_ms"])
+            finally:
+                self._close_conns()
+
+        if speech_id and voice:
+            threads = [threading.Thread(target=poll_speech)]
+            if video_flag:
+                threads.append(threading.Thread(target=poll_video))
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        rec["max_status"] = state["max_status"]
+        rec["underrun_free"] = underrun_free(rec["ms_play_start"], rec["arrivals_ms"])
         self.write(rec)
         if keep is not None:
             keep.append(b"".join(clip))

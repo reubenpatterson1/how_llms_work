@@ -3,6 +3,7 @@ import collections
 import hashlib
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,13 @@ SPEECH_ID = "0123456789abcdef0123456789abcdef"
 
 
 class Fake:
-    def __init__(self):
+    def __init__(self, ticks=1, delay=0.0, ready_tick=1, range_delay=0.0):
         self.questions = []
+        self.ports = []
+        self.inflight = 0
+        self.max_inflight = 0
+        self.lock = threading.Lock()
+        self.polls = collections.Counter()
         self.bodies = []
         self.counter = 0
         app = Flask(__name__)
@@ -31,15 +37,38 @@ class Fake:
             return jsonify({"id": "row-%d" % self.counter, "answer": "secret answer text",
                             "speech_id": SPEECH_ID, "video": bool(data["video"])})
 
+        @app.before_request
+        def enter():
+            with self.lock:
+                self.ports.append(request.environ.get("REMOTE_PORT"))
+                self.inflight += 1
+                self.max_inflight = max(self.max_inflight, self.inflight)
+
+        @app.teardown_request
+        def leave(exc):
+            with self.lock:
+                self.inflight -= 1
+
         @app.get("/api/ask/speech")
         def speech():
-            return jsonify({"state": "ready", "done": True})
+            time.sleep(delay)
+            with self.lock:
+                self.polls["speech"] += 1
+                n = self.polls["speech"]
+            return jsonify({"state": "ready" if n >= ticks else "pending", "done": n >= ticks})
 
         @app.get("/api/ask/video")
         def video():
             if request.args.get("from") is not None:
+                time.sleep(range_delay if request.args.get("from") == "0" else 0)
                 return b"xxxx"
-            return jsonify({"state": "ready", "chunks": 4, "done": True})
+            time.sleep(delay)
+            with self.lock:
+                self.polls["video"] += 1
+                n = self.polls["video"]
+            if n < ready_tick:
+                return jsonify({"state": "pending", "chunks": 0, "done": False})
+            return jsonify({"state": "ready", "chunks": 4, "done": n >= ticks})
 
         self.server = make_server("localhost", 0, app, threaded=True)
         self.base = f"http://localhost:{self.server.server_port}/api/ask"
@@ -111,8 +140,8 @@ def test_latency_records_and_no_secrets(tmp_path, monkeypatch, fake):
     rc, recs, out = run(fake, tmp_path, monkeypatch, "--mode", "latency", "--n", "2", "--video", "on")
     assert rc == 0 and len(recs) == 2
     keys = {"kind", "mode", "round", "invite", "tag", "video_requested", "video_flag", "ms_answer",
-            "ms_speech_ready", "ms_video_ready", "chunks", "arrivals_ms", "video_final", "max_status",
-            "underrun_free"}
+            "ms_speech_ready", "ms_video_ready", "ms_play_start", "chunks", "arrivals_ms", "video_final",
+            "max_status", "underrun_free", "reqs"}
     for r in recs:
         assert set(r) == keys
         assert r["kind"] == "answer" and r["mode"] == "latency" and r["invite"] == "a"
@@ -132,13 +161,13 @@ GATE_SENTINEL = "gateuser:SENTINEL_NOT_A_REAL_KEY_000"
 
 def capture_requests(monkeypatch):
     seen = []
-    real = video_probe.urllib.request.urlopen
+    real = video_probe.Probe._open
 
-    def spy(req, *a, **kw):
-        seen.append(req)
-        return real(req, *a, **kw)
+    def spy(self, method, url, headers, data):
+        seen.append(headers)
+        return real(self, method, url, headers, data)
 
-    monkeypatch.setattr(video_probe.urllib.request, "urlopen", spy)
+    monkeypatch.setattr(video_probe.Probe, "_open", spy)
     return seen
 
 
@@ -147,7 +176,7 @@ def test_gate_header_absent_when_unset(tmp_path, monkeypatch, fake):
     seen = capture_requests(monkeypatch)
     rc, recs, out = run(fake, tmp_path, monkeypatch, "--mode", "latency", "--n", "1", "--video", "on")
     assert rc == 0 and seen
-    assert all(not r.has_header("Authorization") for r in seen)
+    assert all("Authorization" not in h for h in seen)
 
 
 def test_gate_header_sent_when_set(tmp_path, monkeypatch, fake):
@@ -156,7 +185,7 @@ def test_gate_header_sent_when_set(tmp_path, monkeypatch, fake):
     rc, recs, out = run(fake, tmp_path, monkeypatch, "--mode", "latency", "--n", "1", "--video", "on")
     assert rc == 0 and seen
     expected = "Basic " + base64.b64encode(GATE_SENTINEL.encode()).decode()
-    assert all(r.get_header("Authorization") == expected for r in seen)
+    assert all(h.get("Authorization") == expected for h in seen)
 
 
 def test_gate_secret_not_in_records(tmp_path, monkeypatch, fake):
@@ -166,6 +195,97 @@ def test_gate_secret_not_in_records(tmp_path, monkeypatch, fake):
     text = (out / "records.jsonl").read_text()
     encoded = base64.b64encode(GATE_SENTINEL.encode()).decode()
     assert "SENTINEL_NOT_A_REAL_KEY_000" not in text and encoded not in text
+
+
+def test_f2_start_is_play_start_not_status_ready():
+    # status ready at 1000, first range fetch lands at 2300 (1.3 s), later fragments on schedule
+    arrivals = [2300, 2300, 3300, 4300]
+    assert video_probe.underrun_free(2300, arrivals) is True
+    assert video_probe.underrun_free(1000, arrivals) is False
+
+
+def test_play_start_after_first_ready_fetch(tmp_path, monkeypatch):
+    monkeypatch.setattr(video_probe, "POLL_S", 0.01)
+    f = Fake(ticks=3, ready_tick=2, range_delay=0.3)
+    try:
+        rc, recs, _ = run(f, tmp_path, monkeypatch, "--mode", "latency", "--n", "1", "--video", "on")
+    finally:
+        f.close()
+    r = recs[0]
+    assert r["ms_play_start"] is not None and r["ms_video_ready"] is not None
+    assert r["ms_play_start"] >= r["ms_video_ready"] + 250
+    assert r["ms_play_start"] >= max(r["arrivals_ms"])
+    assert r["underrun_free"] is True
+
+
+def test_speech_and_video_polled_concurrently(tmp_path, monkeypatch):
+    monkeypatch.setattr(video_probe, "POLL_S", 0.01)
+    f = Fake(ticks=4, delay=0.05)
+    try:
+        run(f, tmp_path, monkeypatch, "--mode", "latency", "--n", "1", "--video", "on")
+        assert f.max_inflight >= 2
+    finally:
+        f.close()
+
+
+def test_keep_alive_reuses_connections(tmp_path, monkeypatch):
+    # werkzeug always answers Connection: close, so use a plain HTTP/1.1 keep-alive server here
+    import http.server
+    ports, polls = [], collections.Counter()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def reply(self, body):
+            ports.append(self.client_address[1])
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.reply(json.dumps({"id": "r", "speech_id": SPEECH_ID, "video": True}).encode())
+
+        def do_GET(self):
+            kind = "speech" if "/speech" in self.path else "video"
+            if "from=" in self.path:
+                return self.reply(b"xxxx")
+            polls[kind] += 1
+            done = polls[kind] >= 4
+            self.reply(json.dumps({"state": "ready", "chunks": 4, "done": done}).encode())
+
+    srv = http.server.ThreadingHTTPServer(("localhost", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setattr(video_probe, "POLL_S", 0.01)
+    monkeypatch.setenv("ASK_PROBE_INVITES", ",".join(INVITES))
+    try:
+        probe = video_probe.Probe("http://localhost:%d/api/ask" % srv.server_port, "part4", ["Q"], INVITES,
+                                  "latency", tmp_path / "r.jsonl")
+        probe.answer("a", "latency", 0)
+    finally:
+        srv.shutdown()
+    assert len(ports) > 6
+    # main thread, speech thread and video thread: one connection each
+    assert len(set(ports)) == 3
+
+
+def test_reqs_shape_and_privacy(tmp_path, monkeypatch, fake):
+    monkeypatch.setenv("ASK_PROBE_GATE", GATE_SENTINEL)
+    rc, recs, out = run(fake, tmp_path, monkeypatch, "--mode", "latency", "--n", "1", "--video", "on")
+    reqs = recs[0]["reqs"]
+    assert reqs
+    kinds = {q["k"] for q in reqs}
+    assert {"answer", "speech", "video", "video-range"} <= kinds
+    for q in reqs:
+        assert set(q) == {"k", "s", "bytes", "ms", "t"}
+        for v in q.values():
+            if isinstance(v, str):
+                assert "http" not in v and "id=" not in v
+    assert next(q for q in reqs if q["k"] == "video-range")["bytes"] == 4
 
 
 def test_latency_video_off(tmp_path, monkeypatch, fake):
