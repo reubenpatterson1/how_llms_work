@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import make_idle
 from make_idle import REPO_ROOT, main
 from video_service.models import FakeModel
 
@@ -100,3 +101,75 @@ def test_modes_600(ident):
     assert _run(root) == 0
     for n in ("idle.mp4", "SHA256SUMS"):
         assert stat.S_IMODE(os.stat(d / n).st_mode) == 0o600
+
+
+def _rec(made):
+    return lambda name, env: (made.append(name), FakeModel())[1]
+
+
+def test_refuses_bad_name(ident, capsys):
+    root, d, log = ident
+    for n in ["..", "../reuben", "a/b", "Reuben", "", "x" * 33]:
+        made = []
+        rc = main(["--identity-dir", str(root), "--name", n], model_factory=_rec(made))
+        assert rc == 2
+        assert "refused: --name must match [a-z0-9_-]{1,32}" in capsys.readouterr().err
+        assert made == []
+    assert not log.exists()
+
+
+def test_refuses_name_symlinked_into_repo(ident, capsys):
+    root, d, log = ident
+    (root / "evil").symlink_to(REPO_ROOT / "ask-video")
+    made = []
+    rc = main(["--identity-dir", str(root), "--name", "evil"], model_factory=_rec(made))
+    assert rc == 2
+    assert "refused: identity dir must be outside the repository" in capsys.readouterr().err
+    assert made == [] and not log.exists()
+
+
+def test_refuses_non_positive_seconds(ident, capsys):
+    root, d, log = ident
+    made = []
+    for s in ["0", "-1", "nan", "inf"]:
+        rc = main(["--identity-dir", str(root), "--name", "reuben", f"--seconds={s}"], model_factory=_rec(made))
+        assert rc == 2
+        assert "refused: --seconds must be a positive number" in capsys.readouterr().err
+        assert made == []
+    assert not log.exists()
+
+
+def test_refuses_seconds_too_short_for_one_frame(ident, capsys):
+    root, d, log = ident
+    rc = _run(root, ["--seconds=0.01"])
+    assert rc == 2
+    assert "refused: --seconds too short for one frame" in capsys.readouterr().err
+    assert not log.exists()
+    assert not (d / "idle.mp4").exists()
+
+
+def test_sums_written_atomically(ident, monkeypatch):
+    root, d, log = ident
+    real = os.replace
+    seen = []
+    monkeypatch.setattr(make_idle.os, "replace",
+                        lambda s, t: (seen.append((Path(s).name, Path(t).name)), real(s, t))[1])
+    assert _run(root) == 0
+    assert seen == [(".idle.tmp.mp4", "idle.mp4"), (".SHA256SUMS.tmp", "SHA256SUMS")]
+
+
+def test_sums_write_failure_keeps_old_sums_and_cleans_tmp(ident, monkeypatch, capsys):
+    root, d, log = ident
+    real = os.replace
+
+    def spy(s, t):
+        if Path(t).name == "SHA256SUMS":
+            raise OSError("disk")
+        return real(s, t)
+
+    monkeypatch.setattr(make_idle.os, "replace", spy)
+    assert _run(root) == 1
+    assert "SHA256SUMS update failed; rerun make_idle" in capsys.readouterr().err
+    assert (d / "SHA256SUMS").read_text() == f"{_sha(SRC)}  source.png\n"
+    assert not (d / ".SHA256SUMS.tmp").exists()
+    assert (d / "idle.mp4").exists()
