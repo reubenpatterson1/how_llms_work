@@ -24,9 +24,9 @@ FAKES = {
         'printf \'#!/bin/sh\\necho "pip $*" >> "$FAKE_LOG"\\n[ "$1" = freeze ] && printf "%%s" "$FAKE_FREEZE"\\nexit 0\\n\' > "$p/bin/pip"\n'
         'chmod +x "$p/bin/python" "$p/bin/pip"\n'
     ),
-    "sudo": '#!/bin/sh\nexec "$@"\n',
-    "systemctl": '#!/bin/sh\necho "systemctl $*" >> "$FAKE_LOG"\n',
-    "openssl": '#!/bin/sh\necho "openssl $*" >> "$FAKE_LOG"\nwhile [ $# -gt 0 ]; do case "$1" in -keyout) echo FAKE-KEY > "$2";; -out) echo FAKE-CERT > "$2";; esac; shift; done\n',
+    "sudo": '#!/bin/sh\ncase "$*" in *"-m 644"*) [ -n "$FAKE_SUDO_FAIL" ] && exit 1;; esac\nexec "$@"\n',
+    "systemctl": '#!/bin/sh\necho "systemctl $*" >> "$FAKE_LOG"\n[ -n "$FAKE_SYSTEMCTL_FAIL" ] && exit 1\nexit 0\n',
+    "openssl": '#!/bin/sh\necho "openssl $*" >> "$FAKE_LOG"\n[ "$1" = x509 ] && { [ -n "$FAKE_SAN" ] && printf "X509v3 Subject Alternative Name: \\n    IP Address:%s\\n" "$FAKE_SAN"; exit 0; }\nwhile [ $# -gt 0 ]; do case "$1" in -keyout) echo FAKE-KEY > "$2";; -out) echo FAKE-CERT > "$2";; esac; shift; done\n',
     "sha256sum": '#!/bin/sh\nexec shasum -a 256 "$@"\n',
     "nvidia-smi": '#!/bin/sh\ncase "$*" in *compute-apps*) printf "1111, 6000 MiB\\n2222, 6000 MiB\\n3333, 6000 MiB\\n"; exit 0;; esac\n[ "${FAKE_GPU_OUT+x}" ] && { printf "%s" "$FAKE_GPU_OUT"; exit 0; }\necho "0, Fake L40S, ${FAKE_GPU_USED:-100} MiB, 46068 MiB"\n',
     "id": '#!/bin/sh\ncase "$*" in *-un*) echo "${FAKE_USER:-ubuntu}"; exit 0;; esac\n[ -n "$FAKE_UID" ] && echo "$FAKE_UID" || exec /usr/bin/id "$@"\n',
@@ -221,15 +221,89 @@ def test_install_decline_unit_leaves_no_unit(tmp_path):
     assert rc == 1 and not (tmp_path / "units" / "ask-video.service").exists()
 
 
+EXPECTED_TEMPLATE = """[Unit]
+Description=ask-video talking-head worker (Ask the instructor, Phase 3)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/mnt/video/current
+Environment=CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 VIDEO_MODEL=flashhead-lite VIDEO_SLOTS=@SLOTS@ VIDEO_BIND=@BIND@ ASK_PCM_URL=@PCM_URL@ PYTHONUNBUFFERED=1
+Environment=VIDEO_KEY_FILE=/mnt/video/secrets/video.key ASK_PCM_FINGERPRINT_FILE=/mnt/video/secrets/ask-cert.sha256 IDENTITY_DIR=/mnt/video/identities FLASHHEAD_REPO=/mnt/video/models/SoulX-FlashHead
+ExecStart=/mnt/video/envs/ask-video/bin/gunicorn --workers 1 --threads 8 --timeout 120 --certfile /mnt/video/tls/cert.pem --keyfile /mnt/video/tls/key.pem --bind ${VIDEO_BIND} video_service.wsgi:app
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
 def test_unit_template_exact_values():
-    t = (ROOT / "deploy" / "ask-video.service.template").read_text()
-    lines = t.splitlines()
-    for line in ["User=ubuntu", "Restart=on-failure", "RestartSec=5", "WorkingDirectory=/mnt/video/current",
-                 "StartLimitIntervalSec=300", "StartLimitBurst=5",
-                 "Environment=CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 VIDEO_MODEL=flashhead-lite VIDEO_SLOTS=@SLOTS@ VIDEO_BIND=@BIND@ ASK_PCM_URL=@PCM_URL@ PYTHONUNBUFFERED=1",
-                 "Environment=VIDEO_KEY_FILE=/mnt/video/secrets/video.key ASK_PCM_FINGERPRINT_FILE=/mnt/video/secrets/ask-cert.sha256 IDENTITY_DIR=/mnt/video/identities FLASHHEAD_REPO=/mnt/video/models/SoulX-FlashHead",
-                 "ExecStart=/mnt/video/envs/ask-video/bin/gunicorn --workers 1 --threads 8 --timeout 120 --certfile /mnt/video/tls/cert.pem --keyfile /mnt/video/tls/key.pem --bind ${VIDEO_BIND} video_service.wsgi:app"]:
-        assert line in lines, line
+    assert (ROOT / "deploy" / "ask-video.service.template").read_text() == EXPECTED_TEMPLATE
+
+
+def test_install_unit_install_failure_is_fatal(tmp_path):
+    env = fake_env(tmp_path); env["FAKE_SUDO_FAIL"] = "1"
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], ["yes", "yes"], env)
+    assert rc == 1 and "ok: unit installed" not in out and not (tmp_path / "units" / "ask-video.service").exists()
+
+
+def test_install_daemon_reload_failure_is_fatal(tmp_path):
+    env = fake_env(tmp_path); env["FAKE_SYSTEMCTL_FAIL"] = "1"
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], ["yes", "yes"], env)
+    assert rc == 1 and "ok: unit installed" not in out
+
+
+@pytest.mark.parametrize("bad", ["torch==2.7.10", "numpy==1.26.40", "flash_attn==2.8.0.post20"])
+def test_install_pin_match_is_anchored(tmp_path, bad):
+    name, ver = bad.split("==")
+    good = {"torch": "2.7.1+cu128", "numpy": "1.26.4", "flash_attn": "2.8.0.post2"}[name]
+    env = fake_env(tmp_path); env["FAKE_FREEZE"] = FREEZE.replace(f"{name}=={good}", bad)
+    assert bad in env["FAKE_FREEZE"]
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], ["yes"], env)
+    assert rc == 3 and "missing pin" in out
+
+
+def test_install_refuses_current_not_a_symlink(tmp_path):
+    (tmp_path / "root" / "current").mkdir(parents=True)
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], ["yes"], fake_env(tmp_path))
+    assert rc == 2 and "current" in out and "not a symlink" in out and not (tmp_path / "units" / "ask-video.service").exists()
+
+
+def test_install_archive_checksum_checks(tmp_path):
+    args = ARGS(tmp_path)
+    sumfile = tmp_path / f"ask-video-{SHA}.tar.sha256"
+    good = sumfile.read_text()
+    other = tmp_path / "other.tar"; other.write_bytes(b"other")
+    other_sum = subprocess.run(["shasum", "-a", "256", "other.tar"], cwd=tmp_path, capture_output=True, text=True, check=True).stdout
+    sumfile.write_text(other_sum)
+    rc, out = run_tty(["bash", INSTALL, *args], [], fake_env(tmp_path)); assert rc == 2 and "checksum" in out
+    sumfile.write_text("0" * 64 + f"  ask-video-{SHA}.tar\n")
+    rc, out = run_tty(["bash", INSTALL, *args], [], fake_env(tmp_path)); assert rc == 2 and "checksum" in out
+    sumfile.write_text(good)
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path, overrides={"--sha": "1234abd"})], [], fake_env(tmp_path))
+    assert rc == 2 and "archive name" in out
+    sumfile.write_text(good)
+    rc, out = run_tty(["bash", INSTALL, *args], ["yes", "yes"], fake_env(tmp_path)); assert rc == 0, out
+
+
+def test_install_warns_when_existing_cert_lacks_bind_ip(tmp_path):
+    root = tmp_path / "root"; (root / "tls").mkdir(parents=True)
+    (root / "tls" / "cert.pem").write_text("CERT-SENTINEL"); (root / "tls" / "key.pem").write_text("KEY-SENTINEL")
+    env = fake_env(tmp_path); env["FAKE_SAN"] = IP2
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], ["yes", "yes"], env); assert rc == 0, out
+    assert f"warning: existing certificate does not list {IP} (delete the pair by hand to regenerate)" in out
+    assert (root / "tls" / "cert.pem").read_text() == "CERT-SENTINEL" and (root / "tls" / "key.pem").read_text() == "KEY-SENTINEL"
+    env["FAKE_SAN"] = IP
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], ["yes"], env); assert rc == 0, out
+    assert "warning: existing certificate" not in out
+    env.pop("FAKE_SAN")
+    rc, out = run_tty(["bash", INSTALL, *ARGS(tmp_path)], ["yes"], env); assert rc == 0 and "warning: existing certificate" not in out
 
 
 def test_smoke_keeps_key_out_of_argv(tmp_path):
@@ -249,8 +323,10 @@ def test_lock_only_pinned_lines_and_required_pins():
     assert lines[0] == "# frozen from the B0 FlashHead environment (host_facts.sh, 2026-12-20)"
     body = lines[1:]
     assert body and all(re.match(r"^[A-Za-z0-9_.-]+==\S+$", l) for l in body)
-    for pin in PINS + ["soxr==", "librosa=="]:
-        assert any(l.startswith(pin) for l in body), pin
+    for pin in PINS:
+        assert any(l == pin or l.startswith(pin + "+") for l in body), pin
+    for name in ("soxr==", "librosa=="):
+        assert any(l.startswith(name) for l in body), name
     assert (ROOT / "requirements-svc.txt").read_text().splitlines() == ["flask>=3.0,<4", "gunicorn>=22,<24", "requests>=2.31", "soxr>=0.3"]
 
 

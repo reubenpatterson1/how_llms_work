@@ -16,7 +16,7 @@ The exact steps (O1 pack, O2 install, O3-O8 key, identity, idle loop, fingerprin
 
 - Pack (`bash ask-video/deploy/pack.sh <sha>`) writes `.claude/ask-video-work/ask-video-<sha>.tar` and its `.sha256`.
 - Install: `bash <extracted>/ask-video/deploy/install.sh --sha <sha> --archive <tar> --bind <private-ip>:8460 --pcm-url https://<ask-private-ip>:8443/video-pcm --slots 3 --conda <conda> --src-env <flashhead-env>`.
-- Use the instance's PRIVATE VPC address for `--bind` and `--pcm-url`, never a public one. The address can change when the instance is stopped and started: if it does, run the install step again with the new address (the unit is rendered again and asks for a second `yes`). The TLS certificate is generated for the bind address and is never overwritten, so delete the old `tls/cert.pem` and `tls/key.pem` by hand first if the bind address changed, then re-run, and refresh the fingerprint on the ask host.
+- Use the instance's PRIVATE VPC address for `--bind` and `--pcm-url`, never a public one. On EC2 the private address persists across stop and start; only a public address without an Elastic IP changes. The TLS certificate SAN, the unit's bind address and the security-group rules are keyed to the private address, so the worker needs the private address (or an Elastic IP for a stable public one). If the address does change, run the install step again with the new address (the unit is rendered again and asks for a second `yes`). The TLS pair is never overwritten: install.sh warns when the existing certificate does not list the bind address, and you then delete `tls/cert.pem` and `tls/key.pem` by hand, re-run, and refresh the fingerprint on the ask host.
 - Smoke: `bash /mnt/video/current/deploy/smoke.sh --bind <private-ip>:8460`.
 
 ## Rollback

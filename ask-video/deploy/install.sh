@@ -60,7 +60,11 @@ done
 [ -n "$src_env" ] || { echo "install.sh: --src-env is required" >&2; exit 2; }
 [ -n "$archive" ] && [ -f "$archive" ] || { echo "install.sh: archive not found" >&2; exit 2; }
 archive="$(cd "$(dirname "$archive")" && pwd)/$(basename "$archive")"
-(cd "$(dirname "$archive")" && sha256sum -c "$(basename "$archive").sha256" >/dev/null) || { echo "install.sh: archive checksum failed" >&2; exit 2; }
+[ "$(basename "$archive")" = "ask-video-$sha.tar" ] || { echo "install.sh: archive name must be ask-video-$sha.tar" >&2; exit 2; }
+want="" _rest=""
+read -r want _rest < "$archive.sha256" || true
+actual=$(sha256sum "$archive" | cut -d' ' -f1)
+[ -n "$want" ] && [ "$want" = "$actual" ] || { echo "install.sh: archive checksum failed" >&2; exit 2; }
 
 bind_ip=${bind%:*}
 rel="$ROOT/releases/$sha"
@@ -152,7 +156,7 @@ else
 fi
 freeze=$("$env_dir/bin/pip" freeze)
 for pin in torch==2.7.1 flash_attn==2.8.0.post2 numpy==1.26.4 mediapipe==0.10.15 opencv-python==4.11.0.86 xfuser==0.4.5; do
-  if [[ "$nl$freeze" != *"$nl$pin"* ]]; then
+  if [[ "$nl$freeze$nl" != *"$nl$pin$nl"* && "$nl$freeze" != *"$nl$pin+"* ]]; then
     echo "install.sh: missing pin $pin" >&2
     exit 3
   fi
@@ -161,6 +165,10 @@ echo "unchanged: pins verified"
 
 # 5. current symlink
 target="releases/$sha/ask-video"
+if [ -e current ] && [ ! -L current ]; then
+  echo "install.sh: $ROOT/current exists and is not a symlink; resolve by hand, nothing changed" >&2
+  exit 2
+fi
 if [ "$(readlink current 2>/dev/null || true)" = "$target" ]; then
   echo "unchanged: current"
 else
@@ -171,6 +179,10 @@ fi
 # 6. TLS
 if [ -e tls/cert.pem ] && [ -e tls/key.pem ]; then
   echo "unchanged: tls"
+  san=$(openssl x509 -noout -ext subjectAltName -in tls/cert.pem 2>/dev/null) || san=""
+  if [ -n "$san" ] && ! printf '%s\n' "$san" | grep -Eq "IP Address:$bind_ip(,|\$)"; then
+    echo "warning: existing certificate does not list $bind_ip (delete the pair by hand to regenerate)"
+  fi
 else
   (
     umask 077
@@ -201,7 +213,8 @@ else
     exit 1
   fi
   [ -d "$UNIT_DIR" ] || sudo install -d "$UNIT_DIR"
-  sudo install -m 644 "$rendered" "$UNIT_DIR/ask-video.service" && sudo systemctl daemon-reload
+  sudo install -m 644 "$rendered" "$UNIT_DIR/ask-video.service" || { echo "install.sh: unit install failed" >&2; exit 1; }
+  sudo systemctl daemon-reload || { echo "install.sh: daemon-reload failed" >&2; exit 1; }
   echo "ok: unit installed"
 fi
 
