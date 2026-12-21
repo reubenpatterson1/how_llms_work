@@ -62,4 +62,6 @@ Root `/mnt/video`, service port 8460.
 
 ## Cold start
 
-cold-start: pending
+cold-start: boot_to_ready_s=535 load_warm_s=365.6 console_to_running_s=10 decision=always-on (owner, 2026-12-21)
+
+note: boot_to_ready_s is an upper bound from the B0 bench (boot plus load_warm_s, including the owner's login delay); the spec 12 bar of 180 s is not met, so the host stays always-on, and O9 on the installed service replaces the figure.

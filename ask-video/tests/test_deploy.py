@@ -332,9 +332,24 @@ def test_lock_only_pinned_lines_and_required_pins():
 
 def test_host_md_required_facts():
     t = (ROOT / "HOST.md").read_text()
-    for s in ["FlashHead Lite", "VIDEO_SLOTS=3", "tgt_fps", "cold-start: pending", "## Host", "## Model", "## B0 numbers", "## Environment", "## Layout", "## Cold start", "Not pinned by pip:"]:
+    for s in ["FlashHead Lite", "VIDEO_SLOTS=3", "tgt_fps", "## Host", "## Model", "## B0 numbers", "## Environment", "## Layout", "## Cold start", "Not pinned by pip:"]:
         assert s in t, s
+    assert "cold-start: pending" in t or re.search(COLD_START_RE, t, re.M)
     assert not re.search(r"(?<!==)\b\d{1,3}(\.\d{1,3}){3}\b", t)
+
+
+COLD_START_RE = r"^cold-start: boot_to_ready_s=\d+(\.\d+)? load_warm_s=\d+(\.\d+)? console_to_running_s=\d+(\.\d+)? decision=(always-on|on-demand) \(owner, \d{4}-\d{2}-\d{2}\)$"
+
+
+def test_host_md_cold_start_recorded():
+    t = (ROOT / "HOST.md").read_text()
+    assert "cold-start: pending" not in t
+    assert re.search(COLD_START_RE, t, re.M)
+
+
+def test_cold_start_regex_rejects_malformed():
+    bad = "cold-start: boot_to_ready_s=535 load_warm_s=365.6 console_to_running_s=10 decision=maybe (owner, 2026-12-21)"
+    assert not re.search(COLD_START_RE, bad, re.M)
 
 
 def test_readme_warnings():
