@@ -138,6 +138,25 @@ def test_underrun_calc():
     assert f(4000, [3000, 3800, 4300, 5600, 6400]) is True
     assert f(4000, [3000, 3800, 4300, 6600, 7000]) is False
     assert f(None, [3000, 3800]) is None
+    # k=2: arrival + 500 == ready + 2000 passes, one ms later fails
+    assert f(4000, [3000, 3800, 5500]) is True
+    assert f(4000, [3000, 3800, 5501]) is False
+
+
+def test_summarize_boundaries_extra(tmp_path, capsys):
+    vids = [rec(tag="u%d" % i, underrun_free=(i >= 3)) for i in range(50)]
+    assert line_of(summarize(tmp_path, vids, [], capsys), "F2").startswith("F2 FAIL share=0.94")
+    vids[2]["underrun_free"] = True
+    assert line_of(summarize(tmp_path, vids, [], capsys), "F2").startswith("F2 PASS share=0.96")
+
+    def f8(b_slow):
+        rs = [rec(mode="f8", phase="A", invite="d", ms_answer=1000) for _ in range(10)]
+        rs += [rec(mode="f8", phase="B", invite="d", ms_answer=1000) for _ in range(10 - 2)]
+        rs += [rec(mode="f8", phase="B", invite="d", ms_answer=b_slow) for _ in range(2)]
+        return rs
+    assert line_of(summarize(tmp_path, f8(1100), [], capsys), "F8").startswith("F8 PASS")
+    l = line_of(summarize(tmp_path, f8(1111), [], capsys), "F8")
+    assert l.startswith("F8 FAIL") and "p50 B/A=1.00" in l and "p90 B/A=1.11" in l
 
 
 def test_burst_needs_three_and_f8_needs_four(tmp_path, monkeypatch, fake):
@@ -319,3 +338,11 @@ def test_summarize_f4_rounds(tmp_path, capsys):
     r, l = burst(["ok", "ok", "ok", "busy"])
     l[3] = sline("b3", "error", first="-", ready="-", ufree="-")
     assert line_of(summarize(tmp_path, r, l, capsys), "F4").startswith("F4 FAIL")
+
+    # a failed answer POST (null tag, 429) must not count as an implicit busy
+    r, l = burst(["ok", "ok", "ok", "busy"])
+    r[3].update(tag=None, max_status=429)
+    assert line_of(summarize(tmp_path, r, l, capsys), "F4").startswith("F4 FAIL")
+    r, l = burst(["ok", "ok", "ok", "busy"])
+    r[3].update(video_flag=False, tag="nolog")
+    assert line_of(summarize(tmp_path, r, l, capsys), "F4").startswith("F4 PASS")

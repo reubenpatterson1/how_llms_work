@@ -2,6 +2,9 @@
 
 Invites come only from ASK_PROBE_INVITES (comma-separated); records use the labels a, b, c, d and never hold
 an invite, id, URL or answer text.
+
+F1 prints FAIL with n/a values when there is no server log (or no matching first_ms), or when there are no
+video-on or no video-off latency records.
 """
 import argparse
 import hashlib
@@ -283,6 +286,8 @@ def _f4_round_ok(recs, server):
     for r in recs:
         if r["max_status"] >= 500:
             return False
+        if r["tag"] is None:
+            return False   # the answer POST itself failed (no id returned)
         job = server.get(r["tag"])
         if job is None and not r["video_flag"]:
             job = {"status": "busy"}   # refused on the ask side before a worker job, so no server line exists
