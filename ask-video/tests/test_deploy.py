@@ -234,7 +234,7 @@ User=ubuntu
 WorkingDirectory=/mnt/video/current
 Environment=CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 VIDEO_MODEL=flashhead-lite VIDEO_SLOTS=@SLOTS@ VIDEO_BIND=@BIND@ ASK_PCM_URL=@PCM_URL@ PYTHONUNBUFFERED=1
 Environment=VIDEO_KEY_FILE=/mnt/video/secrets/video.key ASK_PCM_FINGERPRINT_FILE=/mnt/video/secrets/ask-cert.sha256 IDENTITY_DIR=/mnt/video/identities FLASHHEAD_REPO=/mnt/video/models/SoulX-FlashHead
-ExecStart=/mnt/video/envs/ask-video/bin/gunicorn --workers 1 --threads 8 --timeout 120 --certfile /mnt/video/tls/cert.pem --keyfile /mnt/video/tls/key.pem --bind ${VIDEO_BIND} video_service.wsgi:app
+ExecStart=/mnt/video/envs/ask-video/bin/gunicorn --workers 1 --threads 12 --timeout 120 --certfile /mnt/video/tls/cert.pem --keyfile /mnt/video/tls/key.pem --bind ${VIDEO_BIND} video_service.wsgi:app
 Restart=on-failure
 RestartSec=5
 
@@ -245,6 +245,15 @@ WantedBy=multi-user.target
 
 def test_unit_template_exact_values():
     assert (ROOT / "deploy" / "ask-video.service.template").read_text() == EXPECTED_TEMPLATE
+
+
+def test_unit_threads_cover_slot_holders_waiters_and_probes():
+    t = (ROOT / "deploy" / "ask-video.service.template").read_text()
+    threads = int(re.search(r"--threads (\d+)", t).group(1))
+    max_slots = 3  # app.build accepts VIDEO_SLOTS 1..3
+    # a stream thread keeps its slot through cleanup (drain 10 s + feeder join 6 s, then up to 4 s reap);
+    # up to max_slots more wait in acquire; plus one health probe, one idle fetch and 4 spare
+    assert threads >= 2 * max_slots + 2 + 4
 
 
 def test_install_unit_install_failure_is_fatal(tmp_path):
