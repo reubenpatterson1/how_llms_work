@@ -33,7 +33,7 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 // Routes the API and the greeting files; every request to the relay is recorded.
 async function mockApi(page, o = {}) {
-  const rec = { me: [], transcribe: [], answer: [], feedback: [], api: [], speech: [], status: [] }
+  const rec = { me: [], transcribe: [], answer: [], feedback: [], api: [], speech: [], status: [], video: [], vstatus: [], vflags: [], vchunks: [], idle: [] }
   let last = null
   page.on('request', (r) => {
     if (r.url().includes('/api/ask')) rec.api.push(r.url())
@@ -73,6 +73,29 @@ async function mockApi(page, o = {}) {
     if (o.speech === undefined) return route.fulfill(json({ error: 'gone' }, 404))
     last = typeof o.speech === 'function' ? o.speech(k, rec) : o.speech[Math.min(k, o.speech.length) - 1]
     await route.fulfill(json(last))
+  })
+  await page.route('**/api/ask/video**', async (route) => {
+    const url = route.request().url()
+    rec.video.push(url)
+    if (url.includes('idle=1')) {
+      rec.idle.push(url)
+      if (o.idle === 404) return route.fulfill(json({ error: 'gone' }, 404))
+      return route.fulfill({ status: 200, contentType: 'video/mp4', body: o.idle || Buffer.alloc(2048) })
+    }
+    const m = url.match(/[?&]from=(\d+)&to=(\d+)/)
+    if (m) {
+      rec.vchunks.push(url)
+      return route.fulfill({ status: 200, contentType: 'application/octet-stream', body: Buffer.alloc((o.videoBytes || 1000) * (Number(m[2]) - Number(m[1]))) })
+    }
+    if (/[?&](p|fb)=/.test(url)) {
+      rec.vflags.push(url)
+      return route.fulfill({ status: 204 })
+    }
+    rec.vstatus.push(url)
+    const k = rec.vstatus.length
+    if (o.video === undefined) return route.fulfill(json({ error: 'gone' }, 404))
+    const st = typeof o.video === 'function' ? o.video(k, rec) : o.video[Math.min(k, o.video.length) - 1]
+    await route.fulfill(json(st))
   })
   await page.route('**/ask-instructor/greeting.mp4', (route) =>
     o.noGreeting ? route.fulfill({ status: 404, body: '' }) : route.fulfill({ status: 200, contentType: 'video/webm', body: WEBM }))
@@ -1158,4 +1181,384 @@ test('auto-start during the reveal: row order is text, chips, then Listen, label
   const ai = host(page).locator('[data-role="assistant"]').last()
   expect(await ai.evaluate((el) => [...el.children].map((c) => c.className))).toEqual(['aq-chips', 'aq-thumbs'])
   expect(await ai.locator('.aq-thumbs').evaluate((el) => [...el.children].map((c) => c.getAttribute('data-ask')))).toEqual(['listen', 'voice-label', 'up', 'down'])
+})
+
+// ---- video ----
+
+const MSE_MIME = 'video/mp4; codecs="avc1.4D401F, mp4a.40.2"'
+
+// Headless Chromium has no H.264, so the player runs against a fake MediaSource; real decoding is covered by T4, F3 and F9.
+function fakeMse() {
+  const MIME = 'video/mp4; codecs="avc1.4D401F, mp4a.40.2"'
+  window.__appends = []
+  window.__eos = false
+  window.__plays = []
+  window.__pauses = []
+  window.__msUrls = []
+  window.__revoked = []
+  let n = 0
+  const urls = new Map()
+  class FakeBuffer extends EventTarget {
+    constructor() {
+      super()
+      this.updating = false
+    }
+    appendBuffer(b) {
+      this.updating = true
+      window.__appends.push(b.byteLength)
+      queueMicrotask(() => {
+        this.updating = false
+        this.dispatchEvent(new Event('updateend'))
+      })
+    }
+  }
+  class FakeMediaSource extends EventTarget {
+    static isTypeSupported(t) {
+      return t === MIME
+    }
+    constructor() {
+      super()
+      this.readyState = 'closed'
+    }
+    addSourceBuffer() {
+      return new FakeBuffer()
+    }
+    endOfStream() {
+      window.__eos = true
+    }
+  }
+  window.MediaSource = FakeMediaSource
+  delete window.ManagedMediaSource
+  const create = URL.createObjectURL.bind(URL)
+  const revoke = URL.revokeObjectURL.bind(URL)
+  URL.createObjectURL = (obj) => {
+    if (!(obj instanceof FakeMediaSource)) return create(obj)
+    n += 1
+    const url = 'blob:fake-ms-' + n
+    window.__appends = []
+    window.__eos = false
+    window.__msUrls.push(url)
+    urls.set(url, obj)
+    setTimeout(() => {
+      obj.readyState = 'open'
+      obj.dispatchEvent(new Event('sourceopen'))
+    }, 0)
+    return url
+  }
+  URL.revokeObjectURL = (url) => {
+    window.__revoked.push(url)
+    return revoke(url)
+  }
+  const proto = HTMLMediaElement.prototype
+  const times = new WeakMap()
+  const srcDesc = Object.getOwnPropertyDescriptor(proto, 'src')
+  const fakeSrc = new WeakMap()
+  proto.play = function () {
+    window.__plays.push(this.dataset.ask)
+    return Promise.resolve()
+  }
+  proto.pause = function () {
+    window.__pauses.push(this.dataset.ask)
+  }
+  proto.load = function () {}
+  Object.defineProperty(proto, 'currentTime', {
+    configurable: true,
+    get() { return times.get(this) || 0 },
+    set(t) { times.set(this, t) },
+  })
+  Object.defineProperty(proto, 'buffered', {
+    configurable: true,
+    get() {
+      const k = window.__appends.length
+      return { length: k > 0 ? 1 : 0, start: () => 0, end: () => k - 1 }
+    },
+  })
+  Object.defineProperty(proto, 'src', {
+    configurable: true,
+    get() { return fakeSrc.has(this) ? fakeSrc.get(this) : srcDesc.get.call(this) },
+    set(v) {
+      if (String(v).startsWith('blob:fake-ms-')) fakeSrc.set(this, v)
+      else {
+        fakeSrc.delete(this)
+        srcDesc.set.call(this, v)
+      }
+    },
+  })
+  window.__fire = (name) => {
+    const el = document.getElementById('llm-ask-host').shadowRoot.querySelector('[data-ask="face-talk"]')
+    el.dispatchEvent(new Event(name))
+  }
+}
+
+function fakeNoMse() {
+  delete window.MediaSource
+  delete window.ManagedMediaSource
+}
+
+const bufSpy = () => {
+  window.__bufs = []
+  const start = AudioBufferSourceNode.prototype.start
+  AudioBufferSourceNode.prototype.start = function (when, ...rest) {
+    window.__bufs.push(this.buffer.length)
+    return start.call(this, when, ...rest)
+  }
+}
+
+const VID = { ...VME, video: true }
+const VIDANS = { ...VANS, video: true }
+const VS = (state, chunks, done) => ({ state, chunks, done })
+const VREADY = VS('ready', 2, true)
+const vpending = (ready = VREADY) => (k, r) => (r.release ? ready : VS('pending', 0, false))
+const videoInit = async (page, extra) => {
+  await page.addInitScript(fakeMse); await page.addInitScript(audioSpy)
+  if (extra) await page.addInitScript(extra)
+}
+const vlist = (page, name) => page.evaluate((n) => window[n].slice(), name)
+const talkCount = async (page) => (await vlist(page, '__plays')).filter((x) => x === 'face-talk').length
+const talkOpacity = () => document.getElementById('llm-ask-host').shadowRoot.querySelector('[data-ask="face-talk"]').style.opacity
+const setTalkTime = (t) => { document.getElementById('llm-ask-host').shadowRoot.querySelector('[data-ask="face-talk"]').currentTime = t }
+const vOpts = (extra) => ({ me: VID, answer: VIDANS, speech: [READY3], pcm: pcmBytes(3000), video: [VREADY], ...extra })
+
+test('video: no video field and no face when me.video is absent, or with fakeNoMse', async ({ page }) => {
+  await page.addInitScript(fakeMse)
+  const rec = await start(page, { me: VME, answer: VANS, speech: [READY3], pcm: pcmBytes(3000), video: [VREADY] })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  expect(JSON.parse(rec.answer[0].postData()).video).toBeUndefined()
+  await expect(ask(page, 'face')).toHaveCount(0); await expect(ask(page, 'listen')).toBeVisible()
+  expect(rec.video).toEqual([])
+
+  const p2 = await page.context().newPage()
+  await p2.addInitScript(fakeNoMse)
+  const rec2 = await start(p2, vOpts())
+  await openPanel(p2); await typeQuestion(p2, 'Why?'); await waitAnswered(p2)
+  expect(JSON.parse(rec2.answer[0].postData()).video).toBeUndefined()
+  await expect(ask(p2, 'face')).toHaveCount(0); await expect(ask(p2, 'listen')).toBeVisible()
+  expect(rec2.video).toEqual([])
+})
+
+test('video: idle fetched once per page; face above the text with the caption; intro sentence', async ({ page }) => {
+  await videoInit(page)
+  const rec = await start(page, vOpts())
+  await openPanel(page)
+  await expect(ask(page, 'intro')).toContainText("Answers can be played as an AI-generated video of the instructor's face and voice.")
+  await expect.poll(() => rec.idle.length).toBe(1)
+  await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  expect(JSON.parse(rec.answer[0].postData()).video).toBe(true)
+  await expect(ask(page, 'face')).toHaveCount(1); await expect(ask(page, 'face')).toBeVisible()
+  await expect(ask(page, 'face-label')).toHaveText('AI-generated video of the instructor')
+  const ai = host(page).locator('[data-role="assistant"]').last()
+  expect(await ai.evaluate((el) => el.firstElementChild.getAttribute('data-ask'))).toBe('face')
+  expect(await ask(page, 'face-idle').evaluate((v) => [v.muted, v.loop, v.src.startsWith('blob:') && !v.src.includes('fake-ms')])).toEqual([true, true, true])
+  expect(await ask(page, 'face-talk').evaluate((v) => v.disableRemotePlayback)).toBe(true)
+  expect(await ask(page, 'face-talk').evaluate((v) => v.style.opacity)).toBe('0')
+  await expect.poll(() => vlist(page, '__plays')).toContain('face-idle')
+  await ask(page, 'close').click(); await openPanel(page)
+  await typeQuestion(page, 'And?'); await waitAnswered(page, 2)
+  expect(rec.idle.length).toBe(1)
+})
+
+test('video: no sound and no appends before the click with auto-start off', async ({ page }) => {
+  await videoInit(page)
+  const rec = await start(page, vOpts())
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page); await expect(ask(page, 'listen')).toBeVisible()
+  await expect.poll(() => rec.vstatus.length).toBeGreaterThanOrEqual(1)
+  await page.waitForTimeout(800)
+  expect(await vlist(page, '__appends')).toEqual([]); expect(await startsOf(page)).toBe(0)
+  expect(await vlist(page, '__plays')).not.toContain('face-talk'); expect(rec.vflags).toEqual([])
+})
+
+test('video: Listen while pending shows Stop with dots, appends start at ready, one p=1', async ({ page }) => {
+  await videoInit(page)
+  const rec = await start(page, vOpts({ video: vpending() }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click()
+  await expect(ask(page, 'listen')).toHaveText('Stop'); await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(1)
+  await expect.poll(() => vlist(page, '__plays')).toContain('face-talk')
+  await page.waitForTimeout(700)
+  expect(await vlist(page, '__appends')).toEqual([]); expect(rec.vflags).toEqual([])
+  rec.release = true
+  await expect.poll(() => vlist(page, '__appends')).toEqual([2000])
+  await expect.poll(() => page.evaluate(() => window.__eos)).toBe(true)
+  await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(0); await expect(ask(page, 'listen')).toHaveText('Stop')
+  await expect.poll(() => rec.vflags.length).toBe(1)
+  expect(rec.vflags[0].endsWith('&p=1')).toBe(true)
+  expect(await ask(page, 'face-talk').evaluate((v) => v.style.opacity)).toBe('1')
+  expect(await ask(page, 'face-idle').evaluate((v) => v.style.opacity)).toBe('0')
+  expect(await startsOf(page)).toBe(0)
+  const before = await talkCount(page)
+  await page.evaluate(() => window.__fire('waiting'))
+  await expect.poll(() => talkCount(page)).toBeGreaterThan(before)
+  await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(0)
+  expect(await vlist(page, '__pauses')).toContain('face-talk')
+})
+
+test('video: the deadline 5.5 s after speech ready falls back to audio and sends fb=wait', async ({ page }) => {
+  await videoInit(page)
+  const rec = await start(page, vOpts({ video: vpending() }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click(); await expect(ask(page, 'listen')).toHaveText('Stop')
+  await page.waitForTimeout(3500)
+  expect(await startsOf(page)).toBe(0); expect(rec.vflags).toEqual([])
+  await expect.poll(() => startsOf(page), { timeout: 6000 }).toBe(1)
+  await expect.poll(() => rec.vflags.length).toBe(1)
+  expect(rec.vflags[0].endsWith('&fb=wait')).toBe(true)
+  await expect(ask(page, 'listen')).toHaveText('Stop'); await expect(ask(page, 'face-label')).toBeVisible()
+  expect(await vlist(page, '__appends')).toEqual([]); expect(await vlist(page, '__pauses')).toContain('face-idle')
+  expect(rec.vflags.filter((u) => u.includes('&p=')).length).toBe(0)
+})
+
+test('video: an off status falls back; Listen then plays audio only', async ({ page }) => {
+  await videoInit(page)
+  const rec = await start(page, vOpts({ video: [VS('off', 0, true)] }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page); await expect(ask(page, 'listen')).toBeVisible()
+  await expect(ask(page, 'face')).toBeVisible()
+  await expect.poll(() => vlist(page, '__pauses')).toContain('face-idle')
+  await ask(page, 'listen').click()
+  await expect.poll(() => startsOf(page)).toBe(1)
+  expect(await vlist(page, '__plays')).not.toContain('face-talk'); expect(await vlist(page, '__appends')).toEqual([])
+  expect(rec.vflags).toEqual([])
+})
+
+test('video: a media error mid-play continues audio from the rounded position and sends fb=media_error', async ({ page }) => {
+  await videoInit(page, bufSpy)
+  const rec = await start(page, vOpts())
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click()
+  await expect.poll(() => vlist(page, '__appends')).toEqual([2000])
+  expect(await startsOf(page)).toBe(0)
+  await page.evaluate(setTalkTime, 1.37)
+  await page.evaluate(() => window.__fire('error'))
+  await expect.poll(() => startsOf(page)).toBe(1)
+  expect(await page.evaluate(() => window.__bufs)).toEqual([72000 - 31200])
+  await expect.poll(() => rec.vflags.length).toBe(2)
+  expect(rec.vflags[0].endsWith('&p=1')).toBe(true); expect(rec.vflags[1].endsWith('&fb=media_error')).toBe(true)
+  await expect(ask(page, 'listen')).toHaveText('Stop')
+})
+
+test('video: Stop returns to idle and sends nothing', async ({ page }) => {
+  await videoInit(page)
+  const rec = await start(page, vOpts({ video: vpending() }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click(); await expect(ask(page, 'listen')).toHaveText('Stop')
+  await ask(page, 'listen').click()
+  await expect(ask(page, 'listen')).toHaveText('Listen'); await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(0)
+  expect(await vlist(page, '__pauses')).toContain('face-talk')
+  await page.waitForTimeout(500)
+  expect(rec.vflags).toEqual([]); expect(pCount(rec)).toBe(0); expect(await startsOf(page)).toBe(0)
+  await expect(ask(page, 'face-label')).toBeVisible()
+})
+
+test('video: auto-start on plays at ready and sends p=2', async ({ page }) => {
+  await page.addInitScript(fakeMse)
+  await autoOnInit(page)
+  const rec = await start(page, vOpts({ video: vpending() }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await page.waitForTimeout(700)
+  expect(await vlist(page, '__appends')).toEqual([])
+  rec.release = true
+  await expect.poll(() => vlist(page, '__appends')).toEqual([2000])
+  await expect(ask(page, 'listen')).toHaveText('Stop')
+  await expect.poll(() => rec.vflags.length).toBe(1)
+  expect(rec.vflags[0].endsWith('&p=2')).toBe(true)
+  expect(await talkCount(page)).toBeGreaterThanOrEqual(2)
+  expect(await startsOf(page)).toBe(0); expect(pCount(rec)).toBe(0)
+})
+
+test('video: a new answer moves the face; the older answer keeps an audio-only Listen', async ({ page }) => {
+  await videoInit(page)
+  const id1 = '1'.repeat(32)
+  const rec = await start(page, {
+    me: VID, pcm: pcmBytes(3000), speech: [READY3],
+    answer: (n) => json({ ...ANSWER, video: true, speech_id: String(n).repeat(32) }),
+    video: (k, r) => (r.vstatus[r.vstatus.length - 1].includes('id=' + id1) ? VS('pending', 0, false) : VREADY),
+  })
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await typeQuestion(page, 'And?'); await waitAnswered(page, 2)
+  await expect(ask(page, 'face')).toHaveCount(1)
+  const bubbles = host(page).locator('[data-role="assistant"]')
+  await expect(bubbles.last().locator('[data-ask="face"]')).toHaveCount(1)
+  await expect(bubbles.first().locator('[data-ask="face"]')).toHaveCount(0)
+  const polls = rec.video.filter((u) => u.includes('id=' + id1)).length
+  await page.waitForTimeout(1200)
+  expect(rec.video.filter((u) => u.includes('id=' + id1)).length).toBe(polls)
+  const before = await talkCount(page)
+  await ask(page, 'listen').first().click()
+  await expect.poll(() => startsOf(page)).toBe(1)
+  expect(await talkCount(page)).toBe(before); expect(await vlist(page, '__appends')).toEqual([])
+})
+
+test('video: reduced motion shows the idle loop paused at frame 0', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await videoInit(page)
+  await start(page, vOpts())
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await expect(ask(page, 'face')).toBeVisible()
+  await expect.poll(() => vlist(page, '__pauses')).toContain('face-idle')
+  expect(await vlist(page, '__plays')).not.toContain('face-idle')
+  expect(await ask(page, 'face-idle').evaluate((v) => v.currentTime)).toBe(0)
+})
+
+test('video: kill switch on recheck removes the face; v4 behaviour', async ({ page }) => {
+  await page.clock.install()
+  await videoInit(page)
+  const rec = await start(page, vOpts({ me: (n) => json(n === 1 ? VID : { ...VID, video: false }) }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await expect(ask(page, 'face')).toBeVisible()
+  await page.clock.runFor(31000)
+  await expect(ask(page, 'face')).toHaveCount(0)
+  await typeQuestion(page, 'And?'); await waitAnswered(page, 2)
+  expect(JSON.parse(rec.answer[1].postData()).video).toBeUndefined()
+  await expect(ask(page, 'face')).toHaveCount(0)
+  await ask(page, 'listen').last().click()
+  await expect.poll(() => startsOf(page)).toBe(1)
+  expect(await vlist(page, '__appends')).toEqual([])
+})
+
+test('video: idle fetch failure means no face and no video field for the page', async ({ page }) => {
+  await videoInit(page)
+  const rec = await start(page, vOpts({ idle: 404 }))
+  await openPanel(page)
+  await expect.poll(() => rec.idle.length).toBe(1)
+  await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  expect(JSON.parse(rec.answer[0].postData()).video).toBeUndefined()
+  await typeQuestion(page, 'And?'); await waitAnswered(page, 2)
+  await expect(ask(page, 'face')).toHaveCount(0); expect(rec.idle.length).toBe(1); expect(rec.vstatus).toEqual([])
+})
+
+test('video: the caption is present whenever the face is visible', async ({ page }) => {
+  await videoInit(page)
+  const rec = await start(page, vOpts({ video: vpending() }))
+  const shown = async () => { await expect(ask(page, 'face')).toBeVisible(); await expect(ask(page, 'face-label')).toBeVisible(); await expect(ask(page, 'face-label')).toHaveText('AI-generated video of the instructor') }
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await shown()
+  await ask(page, 'listen').click(); await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(1)
+  await shown()
+  rec.release = true
+  await expect.poll(() => vlist(page, '__appends')).toEqual([2000])
+  await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(0)
+  await shown()
+  await page.evaluate(() => window.__fire('error'))
+  await expect.poll(() => startsOf(page)).toBe(1)
+  await shown()
+})
+
+test('video: replay after the end re-appends all parts into a new MediaSource', async ({ page }) => {
+  await videoInit(page)
+  const rec = await start(page, vOpts())
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click()
+  await expect.poll(() => vlist(page, '__appends')).toEqual([2000])
+  await expect.poll(() => page.evaluate(() => window.__eos)).toBe(true)
+  expect(await vlist(page, '__msUrls')).toEqual(['blob:fake-ms-1'])
+  await page.evaluate(setTalkTime, 3)
+  await page.evaluate(() => window.__fire('ended'))
+  await expect(ask(page, 'listen')).toHaveText('Listen')
+  expect(await startsOf(page)).toBe(0)
+  await ask(page, 'listen').click()
+  await expect.poll(() => vlist(page, '__msUrls')).toEqual(['blob:fake-ms-1', 'blob:fake-ms-2'])
+  await expect.poll(() => vlist(page, '__appends')).toEqual([2000])
+  await expect.poll(() => page.evaluate(() => window.__eos)).toBe(true)
+  expect(await vlist(page, '__revoked')).toContain('blob:fake-ms-1')
+  await expect(ask(page, 'listen')).toHaveText('Stop')
+  expect(rec.vchunks.length).toBe(1); expect(rec.vflags.length).toBe(1); expect(await startsOf(page)).toBe(0)
 })
