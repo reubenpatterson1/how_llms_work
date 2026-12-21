@@ -101,6 +101,13 @@ class _Frames:
 
     def abort(self) -> None:
         # Closes only the response; safe to call from another thread while the generator runs.
+        # resp.close() waits on the buffer lock a blocked reader holds, so shut the socket's read side first.
+        try:
+            shutdown = getattr(getattr(self._resp, "raw", None), "shutdown", None)
+            if shutdown is not None:
+                shutdown()
+        except Exception:
+            pass
         self._close_resp()
 
     def close(self) -> None:

@@ -600,7 +600,7 @@ def test_busy_in_render_next_fires_no_render_started(runtime, tmp_path):
     assert v._store.get(sid).reason == "busy" and v.listener.calls == [("voice_final", sid, False)]
 
 def test_frames_abort_racing_generator_close_closes_response_once():
-    entered, release, readers = threading.Event(), threading.Event(), set()
+    release, readers = threading.Event(), set()
     class Racy(_Frames):
         @property
         def _closed(self):

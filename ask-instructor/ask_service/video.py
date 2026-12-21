@@ -79,13 +79,22 @@ class VideoClient(_HealthCache):
         return resp.headers.get("X-Video-Mime"), _Frames(resp, max_frame=MAX_FRAME, even=False, error=VideoError)
 
     def idle(self) -> bytes | None:
+        r = None
         try:
             r = self.session.get(f"{self.base}/v1/idle?identity={IDENTITY}", headers={"X-Video-Key": self.key},
-                                 timeout=STREAM_TIMEOUT, verify=str(self.cert_path))
-            if r.status_code == 200 and len(r.content) <= IDLE_MAX:
-                return bytes(r.content)
+                                 timeout=STREAM_TIMEOUT, verify=str(self.cert_path), stream=True)
+            if r.status_code == 200:
+                data = r.raw.read(IDLE_MAX + 1)
+                if len(data) <= IDLE_MAX:
+                    return bytes(data)
         except Exception:
             pass
+        finally:
+            if r is not None:
+                try:
+                    r.close()
+                except Exception:
+                    pass
         return None
 
 
@@ -128,6 +137,8 @@ class VideoService:
         self._idle_lock = threading.Lock()
         self._idle: bytes | None = None
         self._idle_next: float | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
 
     def _schedule_pool(self, fn) -> None:
         if self._pool is None:
@@ -213,6 +224,10 @@ class VideoService:
     def _read(self, job: VideoJob) -> None:
         try:
             self._read_stream(job)
+        except Exception as exc:
+            log.warning("video reader failed: %s", type(exc).__name__)
+            with self._lock:
+                self._finalize_locked(job, "partial" if len(job.chunks) > 1 else "render_failed")
         finally:
             with self._lock:
                 self._active -= 1
@@ -422,8 +437,7 @@ class VideoService:
     # ---- lifecycle ----
 
     def _watchdog(self) -> None:
-        while True:
-            time.sleep(SWEEP_S)
+        while not self._stop.wait(SWEEP_S):
             try:
                 self.sweep()
             except Exception as exc:
@@ -433,9 +447,18 @@ class VideoService:
         if self._pool is not None:
             return
         self._pool = ThreadPoolExecutor(VIDEO_THREADS)
-        threading.Thread(target=self._watchdog, daemon=True).start()
+        self._thread = threading.Thread(target=self._watchdog, daemon=True)
+        self._thread.start()
         threading.Thread(target=self._fetch_idle, daemon=True).start()
         self.client.healthy()
+
+    def stop(self, timeout: float = 5.0) -> bool:
+        """Stop the watchdog; True if its thread has ended."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+            return not self._thread.is_alive()
+        return True
 
 
 def build_video(settings, voice, logdb, key_path: Path | None = None,

@@ -428,16 +428,61 @@ def test_client_stream_failures(tmp_path):
         with pytest.raises(VideoError) as e: vclient(tmp_path, Seq([exc])).stream(SID)
         assert str(e.value) == "request" and KEY not in str(e.value) and SID not in str(e.value)
 
+class IdleResp:
+    def __init__(self, body=b"", status=200):
+        self.status_code, self.headers, self.reads, self.closed = status, {}, [], []
+        self.raw = SimpleNamespace(read=lambda n: (self.reads.append(n), body[:n])[1])
+    def close(self): self.closed.append(1)
+
 def test_client_health_and_idle(tmp_path):
-    g = Sess(get=SimpleNamespace(status_code=200, content=b"MP4", headers={})); c = vclient(tmp_path, g)
+    ok = IdleResp(b"MP4")
+    g = Sess(get=ok); c = vclient(tmp_path, g)
+    g.get_r = SimpleNamespace(status_code=200, content=b"ok", headers={})
     assert c.refresh() is True and g.gets[0] == ("https://video.test:8460/healthz", {"timeout": 2, "verify": str(tmp_path / "cert.pem")})
-    assert c.idle() == b"MP4"
+    g.get_r = ok; assert c.idle() == b"MP4" and ok.closed == [1]
     url, kw = g.gets[1]; assert url == "https://video.test:8460/v1/idle?identity=reuben" and kw["headers"] == {"X-Video-Key": KEY}
-    assert kw["verify"] == str(tmp_path / "cert.pem")
-    for r in [SimpleNamespace(status_code=404, content=b"x", headers={}), SimpleNamespace(status_code=200, content=b"x" * (V.IDLE_MAX + 1), headers={}),
-              requests.ConnectionError("no"), OSError("x")]:
+    assert kw["verify"] == str(tmp_path / "cert.pem") and kw["stream"] is True and kw["timeout"] == (2, 10)
+    big = IdleResp(b"x" * (V.IDLE_MAX + 50))                                  # bounded read: never more than IDLE_MAX + 1 bytes
+    assert vclient(tmp_path, Sess(get=big)).idle() is None and big.reads == [V.IDLE_MAX + 1] and big.closed == [1]
+    for r in [IdleResp(b"x", 404), requests.ConnectionError("no"), OSError("x")]:
         assert vclient(tmp_path, Sess(get=r)).idle() is None
-    assert vclient(tmp_path, Sess(get=SimpleNamespace(status_code=200, content=b"x" * V.IDLE_MAX, headers={}))).idle() == b"x" * V.IDLE_MAX
+    exact = IdleResp(b"x" * V.IDLE_MAX); assert vclient(tmp_path, Sess(get=exact)).idle() == b"x" * V.IDLE_MAX
+
+
+def test_abort_does_not_wait_for_blocked_socket_read():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from ask_service.voice import _Frames
+    release, first = threading.Event(), threading.Event()
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *a): pass
+        def do_POST(self):
+            self.send_response(200); self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
+            body = struct.pack("<I", 3) + b"abc"
+            self.wfile.write(b"%x\r\n" % len(body) + body + b"\r\n"); self.wfile.flush()
+            release.wait(10)                                                   # stall mid-body
+    srv = ThreadingHTTPServer(("localhost", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        resp = requests.post(f"http://localhost:{srv.server_address[1]}/", stream=True, timeout=(2, 10))
+        fr = _Frames(resp, max_frame=1 << 20, even=False, error=VideoError); out = []
+        def reader():
+            try:
+                for f in fr:
+                    out.append(f); first.set()
+            except Exception as exc: out.append(exc)
+        t = threading.Thread(target=reader, daemon=True); t.start()
+        assert first.wait(5)
+        done = threading.Event(); took = []
+        def do_abort():
+            t0 = time.monotonic(); fr.abort(); took.append(time.monotonic() - t0); done.set()
+        a = threading.Thread(target=do_abort, daemon=True)
+        a.start(); assert done.wait(2)                                         # returns while the reader is blocked in read
+        a.join(2); t.join(5)
+        assert took[0] < 0.5 and not t.is_alive()
+        assert out[0] == b"abc" and isinstance(out[1], VideoError) and len(out) == 2
+    finally:
+        release.set(); srv.shutdown(); srv.server_close()
 
 
 # ---- build_video ----
@@ -476,6 +521,10 @@ def test_real_voice_integration_no_deadlock(runtime, tmp_path):
     db = LogDB(tmp_path / "l.db"); speech = FakeSpeech(); speech.on_pull = lambda i: time.sleep(0.15)
     voice = VoiceService("1", SlowGemma([GOOD] * 3), speech, runtime, db, "gemma4")
     holder = {}
+    def pcm_thread(sid):                                  # the PCM poll runs on its own thread, like the Flask /video-pcm handler
+        box = []; t = threading.Thread(target=lambda: box.append(holder["svc"].pcm(sid, 0))); t.start(); t.join(5)
+        assert not t.is_alive()
+        return box[0]
     class Live(FakeClient):
         def stream(self, sid):
             def g():
@@ -483,7 +532,7 @@ def test_real_voice_integration_no_deadlock(runtime, tmp_path):
                 for k in range(1, 4):
                     end = time.monotonic() + 8
                     while True:
-                        p = holder["svc"].pcm(sid, 0)
+                        p = pcm_thread(sid)
                         if p is not None and p.samples >= 24000 * k: break
                         if time.monotonic() > end: raise VideoError("stall")
                         time.sleep(0.02)
@@ -491,6 +540,7 @@ def test_real_voice_integration_no_deadlock(runtime, tmp_path):
             return MIME, FakeFrames(g())
     svc = VideoService("1", Live(), voice, db, KEY); holder["svc"] = svc; voice.listener = svc
     voice.start(); svc.start()
+    assert svc._thread.is_alive()
     done, errors = threading.Event(), []
     invs = [ANA, BO, OWN]; rows = [db.add(invite_name=i.name, module="part4") for i in invs]
     def poll():
@@ -512,4 +562,24 @@ def test_real_voice_integration_no_deadlock(runtime, tmp_path):
             assert got[r]["video_status"] == "ok" and got[r]["video_chunks"] == 3 and got[r]["voice_status"] == "ok"
             st = svc.status(sid, i.name); assert (st["state"], st["chunks"], st["done"]) == ("ready", 4, True)
     finally:
-        done.set(); voice.stop()
+        done.set(); voice.stop(); assert svc.stop() is True and not svc._thread.is_alive()
+
+
+def test_stop_ends_watchdog_thread():
+    s, *_ = mk(); s.schedule = lambda fn: None
+    assert s.stop() is True                                                    # never started: nothing to join
+    s2, *_ = mk(); s2.start(); assert s2._thread.is_alive()
+    assert s2.stop() is True and not s2._thread.is_alive()
+
+def test_reader_exception_outside_stream_try_is_logged_and_finalized(caplog):
+    s, clk, vo, cl, lg, pend = mk(); vo.views[SID] = pv(); job = start(s)
+    class BadClose(FakeFrames):
+        def close(self): raise RuntimeError("secret detail")
+    fr = BadClose([b"init"])
+    def late(_sid): s.plan(ANA, "r3", "s3"); return (MIME, fr)             # supersede while the request is in flight
+    cl.script = late
+    with caplog.at_level(logging.WARNING, logger="ask_service"): pend.pop(0)()
+    assert job.status == "superseded" and s._active == 0 and "video reader failed: RuntimeError" in caplog.text and "secret detail" not in caplog.text
+    s2, clk2, vo2, cl2, lg2, pend2 = mk(); job2 = start(s2)
+    cl2.script = lambda _sid: (MIME, SimpleNamespace(close=lambda: None, abort=lambda: None, __iter__=None))   # not iterable: error inside the stream try
+    pend2.pop(0)(); assert job2.status == "render_failed" and s2._active == 0
