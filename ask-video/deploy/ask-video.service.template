@@ -1,0 +1,19 @@
+[Unit]
+Description=ask-video talking-head worker (Ask the instructor, Phase 3)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/mnt/video/current
+Environment=CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 VIDEO_MODEL=flashhead-lite VIDEO_SLOTS=@SLOTS@ VIDEO_BIND=@BIND@ ASK_PCM_URL=@PCM_URL@ PYTHONUNBUFFERED=1
+Environment=VIDEO_KEY_FILE=/mnt/video/secrets/video.key ASK_PCM_FINGERPRINT_FILE=/mnt/video/secrets/ask-cert.sha256 IDENTITY_DIR=/mnt/video/identities FLASHHEAD_REPO=/mnt/video/models/SoulX-FlashHead
+ExecStart=/mnt/video/envs/ask-video/bin/gunicorn --workers 1 --threads 8 --timeout 120 --certfile /mnt/video/tls/cert.pem --keyfile /mnt/video/tls/key.pem --bind ${VIDEO_BIND} video_service.wsgi:app
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

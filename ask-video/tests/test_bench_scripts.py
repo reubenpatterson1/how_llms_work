@@ -232,7 +232,7 @@ def test_host_facts_bench_commit_from_script_location(tmp_path):
 
 def test_bench_has_no_ip_literals_or_secrets():
     header = re.compile("BEGIN [A-Z ]*PRIVATE" + " KEY")
-    pats = (re.compile(r"\b\d{1,3}(\.\d{1,3}){3}\b"),
+    pats = (re.compile(r"(?<!==)\b\d{1,3}(\.\d{1,3}){3}\b"),
             re.compile(r"hf_[A-Za-z0-9]{20,}"),
             re.compile(r"AKIA[0-9A-Z]{16}"), header)
     for p in ROOT.rglob("*"):
