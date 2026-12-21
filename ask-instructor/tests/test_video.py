@@ -536,10 +536,27 @@ def test_build_video_refusals(tmp_path, caplog):
     assert svc.client.cert_path == d / "video" / "cert.pem"
 
 
+def test_build_video_unreadable_key_is_a_clear_refusal(tmp_path, caplog, monkeypatch):
+    d = tmp_path / "d"; (d / "video").mkdir(parents=True); (d / "video" / "cert.pem").write_text("CERT")
+    base = dict(data_dir=d, gemma_url="u", gemma_model="m", widget_version="1", second_image=True, stt="off")
+    good = Settings(**base, video="1", video_url="https://video.test:8460")
+    vo, db = FakeVoice(), LogDB(tmp_path / "l.db")
+    (d / "video.key").write_bytes(b"\xff\xfe" * 40)
+    with caplog.at_level(logging.ERROR, logger="ask_service"):
+        assert build_video(good, vo, db) is None
+        (d / "video.key").write_text(KEY)
+        def denied(self, *a, **k): raise PermissionError(13, "denied " + KEY)
+        monkeypatch.setattr(V.Path, "read_text", denied)
+        assert build_video(good, vo, db) is None
+    assert [r.getMessage() for r in caplog.records] == ["video disabled: key file video.key is unreadable"] * 2
+    assert KEY not in caplog.text and vo.listener is None
+
+
 # ---- real voice integration ----
 
 class SlowGemma(FakeGemma):
     def chat(self, body, timeout=None): time.sleep(0.3); return super().chat(body, timeout)
+
 
 def test_real_voice_integration_no_deadlock(runtime, tmp_path):
     db = LogDB(tmp_path / "l.db"); speech = FakeSpeech(); speech.on_pull = lambda i: time.sleep(0.15)

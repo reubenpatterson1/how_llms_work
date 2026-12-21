@@ -479,12 +479,13 @@ def build_video(settings, voice, logdb, key_path: Path | None = None,
     else:
         try:
             key = key_path.read_text().strip()
-        except OSError:
-            key = ""
-        if len(key) < KEY_MIN:
-            reason = f"key file {key_path.name} is too short"
-        elif not cert_path.is_file():
-            reason = f"cert file {cert_path.name} is missing"
+        except (OSError, UnicodeDecodeError):
+            reason = f"key file {key_path.name} is unreadable"
+        else:
+            if len(key) < KEY_MIN:
+                reason = f"key file {key_path.name} is too short"
+            elif not cert_path.is_file():
+                reason = f"cert file {cert_path.name} is missing"
     if reason:
         log.error("video disabled: %s", reason)
         return None
