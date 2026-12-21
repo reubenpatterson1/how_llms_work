@@ -58,6 +58,7 @@ class VideoClient(_HealthCache):
                 timeout=STREAM_TIMEOUT,
                 verify=str(self.cert_path),
                 stream=True,
+                allow_redirects=False,
             )
         except (requests.RequestException, OSError):
             raise VideoError("request") from None
@@ -82,7 +83,7 @@ class VideoClient(_HealthCache):
         r = None
         try:
             r = self.session.get(f"{self.base}/v1/idle?identity={IDENTITY}", headers={"X-Video-Key": self.key},
-                                 timeout=STREAM_TIMEOUT, verify=str(self.cert_path), stream=True)
+                                 timeout=STREAM_TIMEOUT, verify=str(self.cert_path), stream=True, allow_redirects=False)
             if r.status_code == 200:
                 data = r.raw.read(IDLE_MAX + 1)
                 if len(data) <= IDLE_MAX:

@@ -412,7 +412,7 @@ def test_client_stream_retry_and_framing(tmp_path):
     for url, kw in s.posts:
         assert url == "https://video.test:8460/v1/stream"
         assert kw == {"json": {"speech_id": SID, "identity": "reuben"}, "headers": {"X-Video-Key": KEY},
-                      "timeout": (2, 10), "verify": str(tmp_path / "cert.pem"), "stream": True}
+                      "timeout": (2, 10), "verify": str(tmp_path / "cert.pem"), "stream": True, "allow_redirects": False}
     assert V.STREAM_TIMEOUT == (2, 10)
 
 def test_client_frame_errors_are_video_errors(tmp_path):
@@ -448,12 +448,29 @@ def test_client_health_and_idle(tmp_path):
     assert c.refresh() is True and g.gets[0] == ("https://video.test:8460/healthz", {"timeout": 2, "verify": str(tmp_path / "cert.pem")})
     g.get_r = ok; assert c.idle() == b"MP4" and ok.closed == [1]
     url, kw = g.gets[1]; assert url == "https://video.test:8460/v1/idle?identity=reuben" and kw["headers"] == {"X-Video-Key": KEY}
-    assert kw["verify"] == str(tmp_path / "cert.pem") and kw["stream"] is True and kw["timeout"] == (2, 10)
+    assert kw["verify"] == str(tmp_path / "cert.pem") and kw["stream"] is True and kw["timeout"] == (2, 10) and kw["allow_redirects"] is False
     big = IdleResp(b"x" * (V.IDLE_MAX + 50))                                  # bounded read: never more than IDLE_MAX + 1 bytes
     assert vclient(tmp_path, Sess(get=big)).idle() is None and big.reads == [V.IDLE_MAX + 1] and big.closed == [1]
     for r in [IdleResp(b"x", 404), requests.ConnectionError("no"), OSError("x")]:
         assert vclient(tmp_path, Sess(get=r)).idle() is None
     exact = IdleResp(b"x" * V.IDLE_MAX); assert vclient(tmp_path, Sess(get=exact)).idle() == b"x" * V.IDLE_MAX
+
+class RedirectAdapter(requests.adapters.BaseAdapter):
+    def __init__(self): super().__init__(); self.sent = []
+    def send(self, request, **kw):
+        self.sent.append((request.method, request.url))
+        r = requests.Response(); r.status_code = 307; r.reason = "Temporary Redirect"
+        r.headers["Location"] = "http://elsewhere.test/steal"; r.url = request.url; r.request = request; r.raw = io.BytesIO(b"")
+        return r
+    def close(self): pass
+
+def test_client_never_follows_redirects(tmp_path):
+    ad = RedirectAdapter(); sess = requests.Session(); sess.mount("https://", ad); sess.mount("http://", ad)
+    c = vclient(tmp_path, sess)
+    with pytest.raises(VideoError) as e: c.stream(SID)
+    assert str(e.value) == "bad_response"
+    assert c.idle() is None
+    assert ad.sent == [("POST", "https://video.test:8460/v1/stream"), ("GET", "https://video.test:8460/v1/idle?identity=reuben")]
 
 
 def test_abort_does_not_wait_for_blocked_socket_read():
