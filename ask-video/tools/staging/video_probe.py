@@ -6,6 +6,7 @@ ASK_PROBE_GATE holds the site gate login as user:password (sent as a Basic Autho
 
 F1 prints FAIL with n/a values when there is no server log (or no matching first_ms), or when there are no
 video-on or no video-off latency records.
+F8 runs phases A (alone), B (3 loaders voice+video), C (3 loaders voice only).
 """
 import argparse
 import base64
@@ -302,12 +303,16 @@ class Probe:
             if i:
                 time.sleep(gap_s)
             self.answer("d", "f8", i, voice=False, video=False, phase="A")
+        self._f8_loaded(n, gap_s, "B", True)
+        self._f8_loaded(n, gap_s, "C", False)
+
+    def _f8_loaded(self, n, gap_s, phase, loader_video):
         stop = threading.Event()
 
         def loop(label):
             r = 0
             while not stop.is_set():
-                self.answer(label, "f8", r, phase="B")
+                self.answer(label, "f8", r, voice=True, video=loader_video, phase=phase)
                 r += 1
 
         loaders = [threading.Thread(target=loop, args=(lb,), daemon=True) for lb in "abc"]
@@ -317,7 +322,7 @@ class Probe:
             for i in range(n):
                 if i:
                     time.sleep(gap_s)
-                self.answer("d", "f8", i, voice=False, video=False, phase="B")
+                self.answer("d", "f8", i, voice=False, video=False, phase=phase)
         finally:
             stop.set()
             for t in loaders:
@@ -415,6 +420,18 @@ def _f8(records):
     return "F8 %s p50 B/A=%.2f p90 B/A=%.2f" % ("PASS" if r50 <= 1.10 and r90 <= 1.10 else "FAIL", r50, r90)
 
 
+def _f8_control(records):
+    def ms(phase):
+        return [r["ms_answer"] for r in records
+                if r.get("mode") == "f8" and r.get("phase") == phase and r["invite"] == "d"]
+    b, c = ms("B"), ms("C")
+    if not b or not c:
+        return "F8-video-effect n/a (no control phase)"
+    r50 = statistics.median(b) / statistics.median(c)
+    r90 = _pct(b, 0.90) / _pct(c, 0.90)
+    return "F8-video-effect %s p50 B/C=%.2f p90 B/C=%.2f" % ("PASS" if r50 <= 1.10 and r90 <= 1.10 else "FAIL", r50, r90)
+
+
 def summarize(files, server_log):
     records = []
     for f in files:
@@ -422,7 +439,8 @@ def summarize(files, server_log):
             if line.strip():
                 records.append(json.loads(line))
     server = _load_server(server_log)
-    for line in (_f1(records, server), _f2(records), _f4(records, server), _f8(records)):
+    for line in (_f1(records, server), _f2(records), _f4(records, server), _f8(records),
+                 _f8_control(records)):
         print(line)
 
 

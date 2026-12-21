@@ -351,6 +351,13 @@ def test_f8_phases(tmp_path, monkeypatch, fake):
     assert len(a) == 2 and len(b_d) == 2 and all(r["invite"] == "d" for r in a)
     assert all(r["video_requested"] is False for r in a + b_d)
     assert any(r["phase"] == "B" and r["invite"] in "abc" and r["video_requested"] for r in recs)
+    c_d = [r for r in recs if r["phase"] == "C" and r["invite"] == "d"]
+    assert len(c_d) == 2 and all(r["video_requested"] is False for r in c_d)
+    c_load = [r for r in recs if r["phase"] == "C" and r["invite"] in "abc"]
+    assert c_load and all(r["video_requested"] is False for r in c_load)
+    assert all(r["video_requested"] for r in recs if r["phase"] == "B" and r["invite"] in "abc")
+    assert {(b["voice"], b["video"]) for b in fake.bodies} >= {(True, True), (True, False), (False, False)}
+    assert [r["phase"] for r in recs if r["invite"] == "d"] == ["A", "A", "B", "B", "C", "C"]
 
 
 def test_save_writes_clips(tmp_path, monkeypatch, fake):
@@ -462,6 +469,30 @@ def test_summarize_thresholds(tmp_path, capsys):
     l = line_of(summarize(tmp_path, f8(1100), [], capsys), "F8")
     assert l == "F8 PASS p50 B/A=1.10 p90 B/A=1.10"
     assert line_of(summarize(tmp_path, f8(1101), [], capsys), "F8").startswith("F8 FAIL")
+
+
+def _f8_recs(a=1000, b=1000, c=1000, with_c=True):
+    rs = [rec(mode="f8", phase="A", invite="d", video_requested=False, ms_answer=a) for _ in range(10)]
+    rs += [rec(mode="f8", phase="B", invite="d", video_requested=False, ms_answer=b) for _ in range(10)]
+    if with_c:
+        rs += [rec(mode="f8", phase="C", invite="d", video_requested=False, ms_answer=c) for _ in range(10)]
+        rs += [rec(mode="f8", phase="C", invite="a", video_requested=False, ms_answer=99999) for _ in range(3)]
+    return rs
+
+
+def test_f8_control_pass_fail_na():
+    assert video_probe._f8_control(_f8_recs(b=1100)) == "F8-video-effect PASS p50 B/C=1.10 p90 B/C=1.10"
+    l = video_probe._f8_control(_f8_recs(b=1101))
+    assert l.startswith("F8-video-effect FAIL") and "p50 B/C=1.10" in l
+    assert video_probe._f8_control(_f8_recs(with_c=False)) == "F8-video-effect n/a (no control phase)"
+    assert video_probe._f8(_f8_recs(with_c=False)) == "F8 PASS p50 B/A=1.00 p90 B/A=1.00"
+
+
+def test_summarize_lines_in_order(tmp_path, capsys):
+    out = summarize(tmp_path, _f8_recs(b=1100), [], capsys)
+    assert [x.split()[0] for x in out] == ["F1", "F2", "F4", "F8", "F8-video-effect"]
+    assert out[3] == "F8 PASS p50 B/A=1.10 p90 B/A=1.10"
+    assert out[4] == "F8-video-effect PASS p50 B/C=1.10 p90 B/C=1.10"
 
 
 def test_summarize_f4_rounds(tmp_path, capsys):
