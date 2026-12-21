@@ -41,6 +41,7 @@ async function mockApi(page, o = {}) {
   await page.route('**/api/ask/me**', async (route) => {
     rec.me.push(route.request())
     if (o.me === 'hang') return
+    if (typeof o.meDelay === 'function') await wait(o.meDelay(rec.me.length))
     await route.fulfill(typeof o.me === 'function' ? o.me(rec.me.length) : json(o.me || ME))
   })
   await page.route('**/api/ask/transcribe**', async (route) => {
@@ -1584,6 +1585,7 @@ test('video: auto on, video pending, speech ready, panel closed: no sound', asyn
   const rec = await start(page, vOpts({ video: vpending() }))
   await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
   await expect.poll(() => rec.vstatus.length).toBeGreaterThanOrEqual(1)
+  await expect(ask(page, 'listen')).toBeVisible()
   await ask(page, 'close').click()
   await page.waitForTimeout(900)
   expect(await startsOf(page)).toBe(0); expect(pCount(rec)).toBe(0)
@@ -1710,12 +1712,13 @@ test('video: waiting after everything is appended and done is a media error', as
 
 test('video: after waiting, playback resumes only at 1.0 s buffered or when done', async ({ page }) => {
   await videoInit(page)
-  const rec = await start(page, vOpts({ video: (k, r) => (r.release ? VS('ready', 3, true) : VS('ready', 2, false)) }))
+  const rec = await start(page, vOpts({ video: (k, r) => (r.release ? VS('ready', 3, false) : VS('ready', 2, false)) }))
   await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
   await ask(page, 'listen').click()
   await expect.poll(() => vlist(page, '__appends')).toEqual([2000])
   await page.evaluate(() => window.__fire('waiting'))
   await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(1)
+  expect(await vlist(page, '__pauses')).toContain('face-talk')
   const n = await talkCount(page)
   await page.waitForTimeout(1200)
   expect(await talkCount(page)).toBe(n); await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(1)
@@ -1723,4 +1726,87 @@ test('video: after waiting, playback resumes only at 1.0 s buffered or when done
   await expect.poll(() => vlist(page, '__appends')).toEqual([2000, 1000])
   await expect.poll(() => talkCount(page)).toBeGreaterThan(n)
   await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(0)
+})
+
+// ---- video: review fixes, round 2 ----
+
+const slowDeadline = () => {
+  const st = window.setTimeout
+  window.setTimeout = (fn, ms, ...rest) => st(fn, ms === 5500 ? 500000 : ms, ...rest)
+}
+
+test('video: kill during preparing continues in audio from sample 0', async ({ page }) => {
+  await page.clock.install()
+  await page.addInitScript(slowDeadline)
+  await videoInit(page, bufSpy)
+  const rec = await start(page, vOpts({ video: vpending(), me: meSeq([false]) }))
+  await openPanel(page)
+  await meTick(page, rec, 2)
+  await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click(); await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(1)
+  expect(await startsOf(page)).toBe(0)
+  await meTick(page, rec, 3)
+  await expect(ask(page, 'face')).toHaveCount(0)
+  await expect.poll(() => startsOf(page)).toBe(1)
+  expect(await page.evaluate(() => window.__bufs)).toEqual([72000])
+  await expect(ask(page, 'listen')).toHaveText('Stop')
+})
+
+test('video: kill while idle starts no audio', async ({ page }) => {
+  await page.clock.install()
+  await videoInit(page)
+  const rec = await start(page, vOpts({ me: meSeq([false]) }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await meTick(page, rec, 2); await meTick(page, rec, 3)
+  await expect(ask(page, 'face')).toHaveCount(0)
+  await page.waitForTimeout(700)
+  expect(await startsOf(page)).toBe(0)
+  await expect(ask(page, 'listen')).toHaveText('Listen')
+})
+
+test('video: auto on, Listen while pending then Stop: the deadline starts no audio', async ({ page }) => {
+  await page.addInitScript(fakeMse)
+  await autoOnInit(page)
+  const rec = await start(page, vOpts({ video: vpending() }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await ask(page, 'listen').click(); await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(1)
+  await ask(page, 'listen').click(); await expect(ask(page, 'listen')).toHaveText('Listen')
+  await expect.poll(() => rec.vflags.length, { timeout: 8000 }).toBe(1)
+  expect(rec.vflags[0].endsWith('&fb=wait')).toBe(true)
+  await page.waitForTimeout(500)
+  expect(await startsOf(page)).toBe(0); expect(pCount(rec)).toBe(0)
+})
+
+test('video: a slow /me never overlaps the next recheck', async ({ page }) => {
+  await page.clock.install()
+  await videoInit(page)
+  const rec = await start(page, vOpts({ me: meSeq([true]), meDelay: (n) => (n === 2 ? 4000 : 0) }))
+  await openPanel(page)
+  await expect.poll(() => rec.idle.length).toBe(1); await page.waitForTimeout(300)
+  await page.clock.runFor(31000)
+  await expect.poll(() => rec.me.length).toBe(2)
+  await page.clock.runFor(31000)
+  await page.waitForTimeout(300)
+  expect(rec.me.length).toBe(2)
+  await page.waitForTimeout(4200)
+  await page.clock.runFor(31000)
+  await expect.poll(() => rec.me.length).toBe(3)
+})
+
+test('video: the recheck is skipped while the tab is hidden and resumes when it is visible', async ({ page }) => {
+  await page.clock.install()
+  await videoInit(page, () => {
+    window.__hidden = false
+    Object.defineProperty(document, 'hidden', { get: () => window.__hidden })
+    Object.defineProperty(document, 'visibilityState', { get: () => (window.__hidden ? 'hidden' : 'visible') })
+  })
+  const rec = await start(page, vOpts({ me: meSeq([true]) }))
+  await openPanel(page)
+  await expect.poll(() => rec.idle.length).toBe(1); await page.waitForTimeout(300)
+  await page.evaluate(() => { window.__hidden = true; document.dispatchEvent(new Event('visibilitychange')) })
+  await page.clock.runFor(95000)
+  await page.waitForTimeout(300)
+  expect(rec.me.length).toBe(1)
+  await page.evaluate(() => { window.__hidden = false; document.dispatchEvent(new Event('visibilitychange')) })
+  await expect.poll(() => rec.me.length).toBe(2)
 })

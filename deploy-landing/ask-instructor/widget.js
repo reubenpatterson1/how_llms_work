@@ -1105,7 +1105,7 @@ export function mount(doc, win, boot) {
 
   function autoOk(cur) {
     const e = cur.entry
-    return cur.autoOn && auto.get() && isOpen && !closing && player.running && player.playingId === null && v === cur && e === latest && !e.playedSent && !cur.played && !micBusy() && e.status.state === 'ready'
+    return cur.autoOn && auto.get() && isOpen && !closing && !cur.userStopped && player.running && player.playingId === null && v === cur && e === latest && !e.playedSent && !cur.played && !micBusy() && e.status.state === 'ready'
   }
 
   function tryVideoAuto(cur) {
@@ -1135,14 +1135,14 @@ export function mount(doc, win, boot) {
     }, LIMITS.videoDeadlineMs)
   }
 
-  function applyVideoStatus(cur, st, closing) {
+  function applyVideoStatus(cur, st, noAuto) {
     if (v !== cur) return
     if (st.state === 'off') {
       dispatch('off')
     } else if (st.state === 'ready' && !cur.fs.ready) {
       win.clearTimeout(cur.deadline)
       dispatch('ready')
-      if (!closing) tryVideoAuto(cur)
+      if (!noAuto) tryVideoAuto(cur)
     }
     pump(cur)
     checkResume(cur)
@@ -1241,7 +1241,7 @@ export function mount(doc, win, boot) {
     const cur = {
       ai, entry, vent, autoOn,
       fs: faceReducer({ name: 'hidden', ready: false }, 'video'),
-      fetcher: null, deadline: null, how: 'click', wantPlay: false, stalled: false, played: false, autoTried: false,
+      fetcher: null, deadline: null, userStopped: false, how: 'click', wantPlay: false, stalled: false, played: false, autoTried: false,
       ms: null, sb: null, url: null, next: 0, appending: false, eos: false, broken: false,
     }
     v = cur
@@ -1276,6 +1276,7 @@ export function mount(doc, win, boot) {
   function stopAll() {
     player.stop()
     if (v) {
+      if (v.fs.name === 'preparing' || v.fs.name === 'playing') v.userStopped = true
       face.talk.pause()
       dispatch('stop')
     }
@@ -1621,7 +1622,10 @@ export function mount(doc, win, boot) {
   win.addEventListener('blur', () => hold.cancel())
   doc.addEventListener('visibilitychange', () => {
     if (doc.visibilityState === 'hidden') hold.cancel()
-    else if (isOpen && ready && recheckTimer !== null) recheckTick()
+    else if (isOpen && ready && recheckTimer !== null) {
+      startRecheck()
+      recheckTick()
+    }
   })
   mic.addEventListener('contextmenu', (e) => e.preventDefault())
   mic.addEventListener('keydown', (e) => {
@@ -1834,6 +1838,7 @@ export function mount(doc, win, boot) {
       else if (player.playingId === entry.id) player.stop()
       else {
         if (v && (v.fs.name === 'preparing' || v.fs.name === 'playing')) {
+          v.userStopped = true
           face.talk.pause()
           dispatch('stop')
         }
@@ -1929,6 +1934,7 @@ export function mount(doc, win, boot) {
 
   function startRecheck() {
     stopRecheck()
+    meMisses = 0
     if (!recheckWanted()) return
     recheckTimer = win.setInterval(recheckTick, LIMITS.recheckMs)
   }
@@ -1955,6 +1961,7 @@ export function mount(doc, win, boot) {
 
   function close(focusOpen) {
     stopAll()
+    meMisses = 0
     for (const f of fetchers) f.stop()
     fetchers.clear()
     for (const v of voiced) {
