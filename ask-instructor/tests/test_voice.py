@@ -585,3 +585,31 @@ def test_speech_client_health_unchanged(tmp_path):
     spawned.pop()(); assert c.healthy() is True
     h = _HealthCache("https://video.test:8460", tmp_path / "cert.pem", Sess(get=resp(200, b"ok")), Clock(), lambda f: f())
     assert h.healthy() is False and h.healthy() is True
+
+def test_listener_callbacks_run_under_voice_lock(runtime, tmp_path):
+    v, sp, db, _ = svc(runtime, tmp_path); held = []
+    class Rec:
+        def render_started(self, *a): held.append(("render_started", v._lock.locked()))
+        def voice_final(self, *a): held.append(("voice_final", v._lock.locked()))
+    v.listener = Rec(); v.submit(ANA, row(db), SL); v.render_next()
+    assert held == [("render_started", True), ("voice_final", True)]
+
+def test_busy_in_render_next_fires_no_render_started(runtime, tmp_path):
+    v, sp, db, clk = svc(runtime, tmp_path); v.listener = Listener()
+    sid = v.submit(ANA, row(db), SL); clk.t += 8.1; v.render_next()
+    assert v._store.get(sid).reason == "busy" and v.listener.calls == [("voice_final", sid, False)]
+
+def test_frames_abort_racing_generator_close_closes_response_once():
+    entered, release, readers = threading.Event(), threading.Event(), set()
+    class Racy(_Frames):
+        @property
+        def _closed(self):
+            readers.add(threading.get_ident()); seen = self._c
+            if len(readers) == 1: release.wait(0.3)       # hold the first reader until a second one has looked
+            else: release.set()
+            return seen
+        @_closed.setter
+        def _closed(self, value): self._c = value
+    r = _fresp(framed(b"\x00\x00")); f = Racy(r); readers.clear(); release.clear()
+    t = threading.Thread(target=f.abort); t.start(); f.abort(); t.join(5)
+    assert not t.is_alive() and r.closed == [1]

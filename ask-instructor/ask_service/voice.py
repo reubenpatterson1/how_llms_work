@@ -66,6 +66,7 @@ class _Frames:
         self._error = error or SpeechError
         self.complete = False
         self._gen = self._run()
+        self._close_lock = threading.Lock()
         self._closed = False
 
     def _run(self) -> Iterator[bytes]:
@@ -92,9 +93,11 @@ class _Frames:
         return next(self._gen)
 
     def _close_resp(self) -> None:
-        if not self._closed:
+        with self._close_lock:
+            if self._closed:
+                return
             self._closed = True
-            self._resp.close()
+        self._resp.close()
 
     def abort(self) -> None:
         # Closes only the response; safe to call from another thread while the generator runs.
