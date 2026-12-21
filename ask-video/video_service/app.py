@@ -285,7 +285,12 @@ def create_app(pool, identities, key, pcm_factory, clock=time.monotonic):
             return jsonify({"error": "unknown"}), 404
         if ident.idle is None:
             return jsonify({"error": "no_idle"}), 404
-        return Response(Path(ident.idle).read_bytes(), mimetype="video/mp4")
+        try:
+            data = Path(ident.idle).read_bytes()
+        except OSError:
+            log.warning("idle loop unreadable")
+            return jsonify({"error": "idle_unreadable"}), 500
+        return Response(data, mimetype="video/mp4")
 
     return app
 
@@ -303,7 +308,10 @@ def build(env, model_factory=None, gpu_count=None, start_process=None, pcm_facto
     key_file = env.get("VIDEO_KEY_FILE")
     if not key_file or not os.path.isfile(key_file):
         raise RuntimeError("VIDEO_KEY_FILE is not set or not a file")
-    key = Path(key_file).read_text().strip()
+    try:
+        key = Path(key_file).read_text().strip()
+    except (OSError, UnicodeDecodeError):
+        raise RuntimeError("VIDEO_KEY_FILE is unreadable") from None
     if len(key) < 32:
         raise RuntimeError("VIDEO_KEY_FILE contents are too short")
     identity_dir = env.get("IDENTITY_DIR")

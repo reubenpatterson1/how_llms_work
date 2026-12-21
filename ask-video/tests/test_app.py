@@ -425,6 +425,10 @@ def _short_key(env, tp):
     (tp / "key").write_text("short")
 
 
+def _binary_key(env, tp):
+    (tp / "key").write_bytes(b"\xff\xfe" * 40)
+
+
 def _no_identity(env, tp):
     env["IDENTITY_DIR"] = str(tp / "empty")
     (tp / "empty").mkdir()
@@ -435,6 +439,7 @@ REFUSALS = [
     (_set("VIDEO_KEY_FILE", "/nonexistent-key-file"), {},
      "VIDEO_KEY_FILE is not set or not a file"),
     (_short_key, {}, "VIDEO_KEY_FILE contents are too short"),
+    (_binary_key, {}, "VIDEO_KEY_FILE is unreadable"),
     (_no_identity, {}, "IDENTITY_DIR holds no valid identity"),
     (_set("VIDEO_SLOTS", "4"), {}, "VIDEO_SLOTS must be 1, 2 or 3"),
     (_set("VIDEO_MODEL", "flashhead-pro"), {}, "VIDEO_MODEL must be one of flashhead-lite"),
@@ -460,6 +465,29 @@ def test_build_refusals(tmp_path, mutate, kwargs, message):
     with pytest.raises(RuntimeError) as e:
         build(env, **kwargs)
     assert str(e.value) == message
+
+
+def test_build_refuses_unreadable_key_file(tmp_path, monkeypatch):
+    env = good_env(tmp_path)
+
+    def denied(self, *a, **k):
+        raise PermissionError(13, "denied " + KEY)
+
+    monkeypatch.setattr(app_mod.Path, "read_text", denied)
+    with pytest.raises(RuntimeError) as e:
+        build(env, gpu_count=lambda: 1, start_process=pytest.fail)
+    assert str(e.value) == "VIDEO_KEY_FILE is unreadable"
+    assert e.value.__cause__ is None and e.value.__suppress_context__ is True
+
+
+def test_idle_unreadable_is_json_500_and_logs_no_path(tmp_path, caplog):
+    caplog.set_level(logging.DEBUG)
+    ids = {"a": Identity("a", "src.png", tmp_path / "vanished-idle.mp4")}
+    c = create_app(StubPool(), ids, KEY, lambda: None).test_client()
+    r = c.get("/v1/idle?identity=a", headers=HDR)
+    assert (r.status_code, r.get_json()) == (500, {"error": "idle_unreadable"})
+    assert r.headers["Cache-Control"] == "no-store"
+    assert "idle loop unreadable" in caplog.text and "vanished-idle" not in caplog.text and KEY not in caplog.text
 
 
 def test_build_succeeds_with_good_env(tmp_path):
