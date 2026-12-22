@@ -5,6 +5,8 @@ import {
   LIMITS, TEXT, errorMessage, readStage, panelWidth, pickMime, createApi, createHold, createChat,
   subText, introText, answerExtras, mount,
   pcmToInt16, autoplaySetting, streamSpeech, createPlayer,
+  VIDEO_MIME, videoSupported, streamVideo, faceReducer, fallbackSample,
+  videoCheck, videoEnabled,
 } from './widget.js'
 
 afterEach(() => { vi.useRealTimers() })
@@ -480,4 +482,171 @@ describe('createPlayer fixes', () => {
     ctx.sources[0].onended(); expect(u.texts.at(-1)).toBe('Listen')
     p.stop(); expect(ctx.sources[0].stop).not.toHaveBeenCalled()
   })
+})
+
+describe('video texts and intro', () => {
+  it('texts, mime, limits and intro', () => {
+    expect(TEXT.videoLabel).toBe('AI-generated video of the instructor')
+    expect(TEXT.videoIntro).toBe("Answers can be played as an AI-generated video of the instructor's face and voice.")
+    expect(VIDEO_MIME).toBe('video/mp4; codecs="avc1.4D401F, mp4a.40.2"')
+    expect(LIMITS).toMatchObject({ videoPollMs: 500, videoTimeoutMs: 6000, videoMaxFails: 3, videoLimitMs: 60000, videoDeadlineMs: 5500, videoFadeMs: 150 })
+    expect(introText({ label: 'Module 4', video: true })).toBe(TEXT.intro('Module 4') + ' ' + TEXT.videoIntro)
+    expect(introText({ label: 'Module 4', video: false, voice: true })).toBe(TEXT.intro('Module 4') + ' ' + TEXT.voiceIntro)
+    expect(introText({ label: 'Module 4' })).toBe(TEXT.intro('Module 4'))
+  })
+})
+
+describe('videoSupported', () => {
+  const M = (v) => ({ isTypeSupported: vi.fn(() => v) })
+  it('prefers ManagedMediaSource and needs exactly true', () => {
+    const mms = M(true); const ms = M(false)
+    expect(videoSupported({ ManagedMediaSource: mms, MediaSource: ms })).toBe(true)
+    expect(mms.isTypeSupported).toHaveBeenCalledWith(VIDEO_MIME); expect(ms.isTypeSupported).not.toHaveBeenCalled()
+    expect(videoSupported({ MediaSource: M(true) })).toBe(true)
+    expect(videoSupported({ MediaSource: M(false) })).toBe(false)
+    expect(videoSupported({ MediaSource: M('probably') })).toBe(false)
+    expect(videoSupported({ MediaSource: { isTypeSupported() { throw new Error('x') } } })).toBe(false)
+    expect(videoSupported({})).toBe(false)
+    expect(videoSupported(undefined)).toBe(false)
+  })
+})
+
+describe('video api urls and headers', () => {
+  it('status with p or fb, chunks, idle', async () => {
+    const buf = new ArrayBuffer(4)
+    const fetch = vi.fn(async (url) => (url.includes('&from=') || url.includes('idle=1')) ? { ok: true, status: 200, arrayBuffer: async () => buf } : reply(200, { state: 'pending' }))
+    const api = mk(fetch)
+    expect(await api.video('ab c')).toEqual({ ok: true, data: { state: 'pending' } })
+    await api.video('x', { p: 2 }); await api.video('x', { fb: 'wait' })
+    expect(await api.videoChunks('x', 2, 5)).toEqual({ ok: true, data: buf })
+    expect(await api.videoIdle()).toEqual({ ok: true, data: buf })
+    expect(fetch.mock.calls.map((c) => c[0])).toEqual(['/api/ask/video?id=ab%20c', '/api/ask/video?id=x&p=2', '/api/ask/video?id=x&fb=wait', '/api/ask/video?id=x&from=2&to=5', '/api/ask/video?idle=1'])
+    for (const c of fetch.mock.calls) expect(c[1]).toMatchObject({ headers: { 'X-Ask-Invite': 'inv' }, cache: 'no-store' })
+  })
+})
+
+describe('streamVideo', () => {
+  const vs = (state, chunks, done = false) => ({ ok: true, data: { state, chunks, done } })
+  const buf = () => new ArrayBuffer(8)
+  const run = (statuses, chunksFn = async () => ({ ok: true, data: buf() })) => {
+    vi.useFakeTimers(); let i = 0; const seen = []
+    const entry = { id: 'x', parts: [], count: 0, status: { state: 'pending', chunks: 0, done: false } }
+    const api = { video: vi.fn(async () => statuses[Math.min(i++, statuses.length - 1)]), videoChunks: vi.fn(chunksFn) }
+    const h = streamVideo({ api, entry, intervalMs: 500, limitMs: 60000, onUpdate: (s) => seen.push(s), setTimer: setTimeout, clearTimer: clearTimeout, now: Date.now })
+    return { api, entry, seen, h }
+  }
+  it('applies status only after chunks are held', async () => {
+    let n = 0
+    const r = run([vs('ready', 2), vs('ready', 2, true)], async () => (n++ === 0 ? { ok: false, error: 'timeout' } : { ok: true, data: buf() }))
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(r.seen.length).toBe(1); expect(r.seen[0]).toMatchObject({ chunks: 2, done: true })
+    expect(r.entry.count).toBe(2); expect(r.entry.parts.length).toBe(1)
+    expect(r.api.videoChunks.mock.calls.map((c) => c.slice(1))).toEqual([[0, 2], [0, 2]])
+  })
+  it('fetches the next range and stops on done when complete', async () => {
+    const r = run([vs('pending', 0), vs('ready', 2), vs('ready', 5, true)])
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(r.api.videoChunks.mock.calls.map((c) => c.slice(1))).toEqual([[0, 2], [2, 5]])
+    expect(r.api.video).toHaveBeenCalledTimes(3); expect(r.entry.count).toBe(5)
+  })
+  it('stops on off, gone, 3 failures and the 60 s cap', async () => {
+    let r = run([vs('off', 0, true)]); await vi.advanceTimersByTimeAsync(2000)
+    expect(r.seen).toEqual([{ state: 'off', chunks: 0, done: true }]); expect(r.api.video).toHaveBeenCalledTimes(1)
+    r = run([vs('ready', 2), { ok: false, error: 'gone' }]); await vi.advanceTimersByTimeAsync(2000)
+    expect(r.seen.at(-1)).toEqual({ state: 'ready', chunks: 2, done: true })
+    r = run([{ ok: false, error: 'gone' }]); await vi.advanceTimersByTimeAsync(2000)
+    expect(r.seen.at(-1)).toEqual({ state: 'off', chunks: 0, done: true })
+    const bad = { ok: false, error: 'timeout' }
+    r = run([vs('ready', 1), bad, bad, bad, vs('ready', 3, true)]); await vi.advanceTimersByTimeAsync(4000)
+    expect(r.seen.at(-1)).toEqual({ state: 'off', chunks: 1, done: true }); expect(r.api.video).toHaveBeenCalledTimes(4)
+    r = run([vs('pending', 0)]); await vi.advanceTimersByTimeAsync(61000)
+    expect(r.seen.at(-1)).toEqual({ state: 'off', chunks: 0, done: true })
+    r = run([vs('ready', 3)]); await vi.advanceTimersByTimeAsync(61000)
+    expect(r.seen.at(-1)).toEqual({ state: 'ready', chunks: 3, done: true })
+  })
+  it('stop halts the loop', async () => {
+    const r = run([vs('pending', 0)]); await vi.advanceTimersByTimeAsync(600); r.h.stop()
+    const n = r.api.video.mock.calls.length; await vi.advanceTimersByTimeAsync(5000)
+    expect(r.api.video).toHaveBeenCalledTimes(n)
+  })
+})
+
+describe('faceReducer transition table', () => {
+  const S = (name, ready = false) => ({ name, ready })
+  it.each([
+    [S('hidden'), 'video', S('idle')],
+    [S('hidden'), 'listen', S('hidden')],
+    [S('hidden'), 'auto', S('hidden')],
+    [S('hidden'), 'ready', S('hidden')],
+    [S('hidden'), 'off', S('hidden')],
+    [S('hidden'), 'kill', S('hidden')],
+    [S('idle'), 'listen', S('preparing')],
+    [S('idle'), 'auto', S('preparing')],
+    [S('idle', true), 'listen', S('playing', true)],
+    [S('idle', true), 'auto', S('playing', true)],
+    [S('idle'), 'ready', S('idle', true)],
+    [S('preparing'), 'ready', S('playing', true)],
+    [S('idle'), 'deadline', S('fallback')],
+    [S('preparing'), 'deadline', S('fallback')],
+    [S('idle'), 'off', S('fallback')],
+    [S('preparing'), 'off', S('fallback')],
+    [S('playing'), 'off', S('fallback')],
+    [S('playing'), 'media-error', S('fallback')],
+    [S('playing'), 'ended', S('idle')],
+    [S('preparing'), 'stop', S('idle')],
+    [S('playing'), 'stop', S('idle')],
+    [S('idle'), 'stop', S('idle')],
+    [S('idle'), 'kill', S('hidden')],
+    [S('preparing'), 'kill', S('hidden')],
+    [S('playing'), 'kill', S('hidden')],
+    [S('fallback'), 'kill', S('hidden')],
+    [S('fallback'), 'ready', S('fallback')],
+    [S('fallback'), 'video', S('fallback')],
+    [S('fallback'), 'listen', S('fallback')],
+    [S('fallback'), 'stop', S('fallback')],
+  ])('%j + %s -> %j', (from, ev, to) => {
+    const out = faceReducer(from, ev)
+    expect(out.name).toBe(to.name); expect(!!out.ready).toBe(to.ready)
+  })
+})
+
+describe('player.play starts from fromSample', () => {
+  it('starts mid-buffer and waits when fromSample equals held', async () => {
+    let ctx = fakeCtx(); let api = { speech: vi.fn(async () => ({ ok: true, data: {} })) }
+    let p = createPlayer({ api, makeContext: () => ctx, setTimer: setTimeout, clearTimer: clearTimeout })
+    let e = entryWith(2, false); let u = ui()
+    await p.play(e, u, 'click', 24000)
+    expect(ctx.sources.length).toBe(1); expect(ctx.sources[0].buffer.length).toBe(24000)
+    ctx = fakeCtx(); p = createPlayer({ api, makeContext: () => ctx, setTimer: setTimeout, clearTimer: clearTimeout })
+    e = entryWith(2, false); u = ui()
+    await p.play(e, u, 'click', e.held)
+    expect(ctx.sources.length).toBe(0); expect(u.waiting.at(-1)).toBe(true)
+    ctx = fakeCtx(); p = createPlayer({ api, makeContext: () => ctx, setTimer: setTimeout, clearTimer: clearTimeout })
+    e = entryWith(1, false); u = ui()
+    await p.play(e, u, 'click', 999999)
+    expect(ctx.sources.length).toBe(0); expect(u.waiting.at(-1)).toBe(true)
+  })
+})
+
+describe('fallbackSample', () => {
+  it('rounds down to 100 ms', () => {
+    expect(fallbackSample(1.37, 24000)).toBe(31200)
+    expect(fallbackSample(0, 24000)).toBe(0)
+  })
+})
+
+describe('videoCheck and videoEnabled', () => {
+  it.each([
+    [undefined, 'ignore'], [{ ok: false, error: 'failed' }, 'ignore'], [{ ok: true, data: null }, 'ignore'],
+    [{ ok: true, data: { allowed: false } }, 'ignore'], [{ ok: true, data: { allowed: 'true', video: true } }, 'ignore'],
+    [{ ok: true, data: { allowed: true, video: true } }, 'healthy'], [{ ok: true, data: { allowed: true, video: false } }, 'unhealthy'],
+    [{ ok: true, data: { allowed: true } }, 'unhealthy'], [{ ok: true, data: { allowed: true, video: false, video_enabled: true } }, 'unhealthy'],
+    [{ ok: true, data: { allowed: true, video: true, video_enabled: true } }, 'healthy'],
+    [{ ok: true, data: { allowed: true, video: false, video_enabled: false } }, 'disabled'],
+    [{ ok: true, data: { allowed: true, video: true, video_enabled: false } }, 'disabled'],
+  ])('videoCheck(%j) is %s', (r, want) => { expect(videoCheck(r)).toBe(want) })
+  it.each([
+    [{ video_enabled: true, video: false }, true], [{ video_enabled: false, video: true }, false], [{ video: true }, true],
+    [{ video: false }, false], [{}, false], [{ video_enabled: 'yes', video: false }, false],
+  ])('videoEnabled(%j) is %s', (me, want) => { expect(videoEnabled(me)).toBe(want) })
 })

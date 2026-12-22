@@ -30,7 +30,7 @@
     <tr>
       <th>time</th><th>who</th><th>part</th><th>slide</th><th>how asked</th><th>question</th>
       <th>answer</th><th>in scope</th><th>basis</th><th>slides cited</th><th>parts used</th><th>route</th><th>route s</th><th>thumbs</th><th>error</th><th>seconds</th>
-      <th>learner</th><th>leaked</th><th>retried</th><th>spoken</th><th>voice</th><th>first audio s</th>
+      <th>learner</th><th>leaked</th><th>retried</th><th>spoken</th><th>voice</th><th>first audio s</th><th>video</th><th>first video s</th>
     </tr>
   </thead>
   <tbody id="rows"></tbody>
@@ -78,7 +78,9 @@
       r.retried ? 'yes' : '',
       r.spoken == null ? '' : r.spoken,
       r.voice_status == null ? '' : r.voice_status + (r.voice_played === 1 ? ' · played' : r.voice_played === 2 ? ' · auto' : ''),
-      r.ms_first_chunk == null ? '' : (r.ms_first_chunk / 1000).toFixed(1)
+      r.ms_first_chunk == null ? '' : (r.ms_first_chunk / 1000).toFixed(1),
+      r.video_status == null ? '' : r.video_status + (r.video_played === 1 ? ' · played' : r.video_played === 2 ? ' · auto' : '') + (r.video_fallback ? ' · fb:' + r.video_fallback : ''),
+      r.ms_first_frame == null ? '' : (r.ms_first_frame / 1000).toFixed(1)
     ];
   }
   function render(rows) {

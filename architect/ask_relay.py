@@ -17,6 +17,7 @@ ALLOWED = {
     "answer": "POST",
     "feedback": "POST",
     "speech": "GET",
+    "video": "GET",
 }
 MAX_BODY = 2_097_152
 

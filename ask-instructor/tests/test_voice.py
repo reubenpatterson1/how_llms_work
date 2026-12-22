@@ -472,3 +472,144 @@ def test_stop_hook_ends_render_thread(runtime, tmp_path):
     assert v._thread.is_alive()
     assert v.stop(timeout=5) is True and not v._thread.is_alive()
     v._pool.shutdown(wait=True)
+
+
+# ---- Task 16: listener hooks, PCM view, shared health cache and generalised frames ----
+import threading
+from ask_service.voice import PcmView, _Frames, _HealthCache
+
+class Listener:
+    def __init__(self): self.calls = []
+    def render_started(self, *a): self.calls.append(("render_started",) + a)
+    def voice_final(self, *a): self.calls.append(("voice_final",) + a)
+
+def test_listener_none_keeps_phase2_behaviour(runtime, tmp_path):
+    v, sp, db, _ = svc(runtime, tmp_path); assert v.listener is None
+    sid = v.submit(ANA, row(db), SL); v.render_next()
+    assert v._store.get(sid).reason == "ok" and db.recent()[0]["voice_status"] == "ok"
+    assert v._notify("render_started", sid, 1.0) is None
+
+def test_render_started_called_once_per_render(runtime, tmp_path):
+    v, sp, db, clk = svc(runtime, tmp_path); v.listener = Listener()
+    sid = v.submit(ANA, row(db), SL); created = v._store.get(sid).created; v.render_next()
+    assert [c for c in v.listener.calls if c[0] == "render_started"] == [("render_started", sid, created)]
+    assert v.listener.calls[0][0] == "render_started" and v.listener.calls[-1] == ("voice_final", sid, True)
+
+def test_voice_final_reports_audio_flag(runtime, tmp_path):
+    pending = []; v, sp, db, _ = svc(runtime, tmp_path, replies=[GOOD] * 4, pending=pending); v.listener = Listener()
+    a = v.submit(ANA, row(db), SL); pending.pop(0)(); v.render_next()
+    sp.fail_first = True; b = v.submit(BO, row(db), SL); pending.pop(0)(); v.render_next()
+    sp.fail_first = False
+    c1 = v.submit(ANA, row(db), SL); pending.pop(0)(); c2 = v.submit(ANA, row(db), SL)   # c1 queued, then superseded
+    finals = [c for c in v.listener.calls if c[0] == "voice_final"]
+    assert finals == [("voice_final", a, True), ("voice_final", b, False), ("voice_final", c1, False)]
+    assert v._store.get(c1).reason == "superseded"
+
+def test_listener_exception_never_breaks_voice(runtime, tmp_path, caplog):
+    class Bad:
+        def render_started(self, *a): raise RuntimeError("secret detail")
+        def voice_final(self, *a): raise RuntimeError("secret detail")
+    v, sp, db, _ = svc(runtime, tmp_path); v.listener = Bad()
+    sid = v.submit(ANA, row(db), SL)
+    with caplog.at_level(logging.WARNING, logger="ask_service"): v.render_next()
+    assert v._store.get(sid).reason == "ok" and db.recent()[0]["voice_status"] == "ok"
+    warns = [r.getMessage() for r in caplog.records if "video listener failed" in r.getMessage()]
+    assert warns == ["video listener failed: RuntimeError"] * 2 and "secret detail" not in caplog.text
+
+def test_view_bounds_and_fields(runtime, tmp_path):
+    v, sp, db, _ = svc(runtime, tmp_path); seen = []
+    sid = v.submit(ANA, row(db), SL); job_ = v._store.get(sid)
+    assert v.view("nope") is None
+    sp.on_pull = lambda i: seen.append(v.view(sid))
+    v.render_next()
+    assert [(p.samples, p.ready_at) for p in seen] == [(0, None), (24000, None), (48000, 1000.0)]
+    assert seen[0] == PcmView(b"", None, 0, False, 0, job_.body_words, None, job_.created)
+    p = v.view(sid)
+    assert (p.samples, p.rate, p.done, p.audio_ms, p.created) == (72000, 24000, True, 3000, job_.created)
+    assert p.pcm == bytes(job_.pcm) and p.body_words == job_.body_words and p.ready_at == job_.ready_at is not None
+    assert v.view(sid, 24000).pcm == bytes(job_.pcm[48000:]) and v.view(sid, 72000).pcm == b""
+    assert v.view(sid, 72001) is None and v.view(sid, -1) is None
+
+def test_ready_at_set_when_2000ms_held(runtime, tmp_path):
+    v, sp, db, clk = svc(runtime, tmp_path); sp.advance = 0.25; seen = []
+    sid = v.submit(ANA, row(db), SL)
+    sp.on_pull = lambda i: seen.append(v.view(sid).ready_at)
+    v.render_next()
+    assert seen == [None, None, 1000.0 + 0.5] and v.view(sid).ready_at == 1000.0 + 0.5
+
+def test_ready_at_set_at_end_for_short_clip(runtime, tmp_path):
+    v, sp, db, clk = svc(runtime, tmp_path); sp.frames = [SEC[:24000]]; sp.advance = 0.25
+    sid = v.submit(ANA, row(db), SL); v.render_next()
+    assert v.view(sid).ready_at == clk.t
+
+class _Raw:
+    def __init__(self, data, gate=None, entered=None): self.buf, self.gate, self.entered = io.BytesIO(data), gate, entered
+    def read(self, n):
+        if self.gate is not None:
+            self.entered.set(); self.gate.wait(5); self.gate = None
+        return self.buf.read(n)
+
+def _fresp(data, gate=None, entered=None):
+    closed = []
+    return SimpleNamespace(raw=_Raw(data, gate, entered), close=lambda: closed.append(1), closed=closed)
+
+def test_frames_options_and_abort():
+    r = _fresp(framed(b"\x01\x00\x02")); assert list(_Frames(r, even=False)) == [b"\x01\x00\x02"]
+    f = _Frames(_fresp(framed(b"\x01\x00\x02"))); 
+    with pytest.raises(SpeechError, match="bad_frame"): next(f)
+    f = _Frames(_fresp(framed(b"\x00" * 10)), max_frame=8)
+    with pytest.raises(SpeechError, match="bad_frame"): next(f)
+    class VErr(Exception): pass
+    f = _Frames(_fresp(framed(b"\x00" * 10)), max_frame=8, error=VErr)
+    with pytest.raises(VErr, match="bad_frame"): next(f)
+    f = _Frames(_fresp(framed(b"\x00\x00"))); assert f.complete is False
+    assert list(f) == [b"\x00\x00"] and f.complete is True
+    f = _Frames(_fresp(framed(b"\x00\x00", end=False))); assert next(f) == b"\x00\x00" and f.complete is False
+    with pytest.raises(SpeechError, match="truncated"): next(f)
+    assert f.complete is False
+    gate, entered, out = threading.Event(), threading.Event(), []
+    r = _fresp(framed(b"\x00\x00"), gate, entered); f = _Frames(r)
+    def run():
+        try: out.append(next(f))
+        except Exception as exc: out.append(exc)
+    t = threading.Thread(target=run); t.start(); assert entered.wait(5)
+    f.abort(); assert r.closed == [1]
+    gate.set(); t.join(5); assert not t.is_alive()
+    assert out == [b"\x00\x00"] and r.closed == [1]
+    f.abort(); f.close(); assert r.closed == [1]
+
+def test_speech_client_health_unchanged(tmp_path):
+    assert issubclass(SpeechClient, _HealthCache)
+    clk, spawned, s = Clock(), [], Sess(get=resp(200, b"ok")); c = client(tmp_path, s, clk, spawned)
+    assert c.healthy() is False and len(spawned) == 1
+    spawned.pop()(); assert c.healthy() is True
+    h = _HealthCache("https://video.test:8460", tmp_path / "cert.pem", Sess(get=resp(200, b"ok")), Clock(), lambda f: f())
+    assert h.healthy() is False and h.healthy() is True
+
+def test_listener_callbacks_run_under_voice_lock(runtime, tmp_path):
+    v, sp, db, _ = svc(runtime, tmp_path); held = []
+    class Rec:
+        def render_started(self, *a): held.append(("render_started", v._lock.locked()))
+        def voice_final(self, *a): held.append(("voice_final", v._lock.locked()))
+    v.listener = Rec(); v.submit(ANA, row(db), SL); v.render_next()
+    assert held == [("render_started", True), ("voice_final", True)]
+
+def test_busy_in_render_next_fires_no_render_started(runtime, tmp_path):
+    v, sp, db, clk = svc(runtime, tmp_path); v.listener = Listener()
+    sid = v.submit(ANA, row(db), SL); clk.t += 8.1; v.render_next()
+    assert v._store.get(sid).reason == "busy" and v.listener.calls == [("voice_final", sid, False)]
+
+def test_frames_abort_racing_generator_close_closes_response_once():
+    release, readers = threading.Event(), set()
+    class Racy(_Frames):
+        @property
+        def _closed(self):
+            readers.add(threading.get_ident()); seen = self._c
+            if len(readers) == 1: release.wait(0.3)       # hold the first reader until a second one has looked
+            else: release.set()
+            return seen
+        @_closed.setter
+        def _closed(self, value): self._c = value
+    r = _fresp(framed(b"\x00\x00")); f = Racy(r); readers.clear(); release.clear()
+    t = threading.Thread(target=f.abort); t.start(); f.abort(); t.join(5)
+    assert not t.is_alive() and r.closed == [1]

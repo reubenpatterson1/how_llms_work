@@ -46,12 +46,12 @@ def _spawn_thread(fn: Callable[[], None]) -> None:
     threading.Thread(target=fn, daemon=True).start()
 
 
-def _read_exact(resp, n: int) -> bytes:
+def _read_exact(resp, n: int, error=SpeechError) -> bytes:
     buf = bytearray()
     while len(buf) < n:
         chunk = resp.raw.read(n - len(buf))
         if not chunk:
-            raise SpeechError("truncated")
+            raise error("truncated")
         buf.extend(chunk)
     return bytes(buf)
 
@@ -59,24 +59,30 @@ def _read_exact(resp, n: int) -> bytes:
 class _Frames:
     """Iterator of PCM frames; close() closes the response even before the first read."""
 
-    def __init__(self, resp):
+    def __init__(self, resp, max_frame: int = MAX_FRAME_BYTES, even: bool = True, error=None):
         self._resp = resp
+        self._max_frame = max_frame
+        self._even = even
+        self._error = error or SpeechError
+        self.complete = False
         self._gen = self._run()
+        self._close_lock = threading.Lock()
         self._closed = False
 
     def _run(self) -> Iterator[bytes]:
         try:
             while True:
-                n = int.from_bytes(_read_exact(self._resp, 4), "little")
+                n = int.from_bytes(_read_exact(self._resp, 4, self._error), "little")
                 if n == 0:
+                    self.complete = True
                     return
-                if n % 2 or n > MAX_FRAME_BYTES:
-                    raise SpeechError("bad_frame")
-                yield _read_exact(self._resp, n)
-        except SpeechError:
+                if (self._even and n % 2) or n > self._max_frame:
+                    raise self._error("bad_frame")
+                yield _read_exact(self._resp, n, self._error)
+        except self._error:
             raise
         except Exception:
-            raise SpeechError("stream") from None
+            raise self._error("stream") from None
         finally:
             self._close_resp()
 
@@ -87,25 +93,35 @@ class _Frames:
         return next(self._gen)
 
     def _close_resp(self) -> None:
-        if not self._closed:
+        with self._close_lock:
+            if self._closed:
+                return
             self._closed = True
-            self._resp.close()
+        self._resp.close()
+
+    def abort(self) -> None:
+        # Closes only the response; safe to call from another thread while the generator runs.
+        # resp.close() waits on the buffer lock a blocked reader holds, so shut the socket's read side first.
+        try:
+            shutdown = getattr(getattr(self._resp, "raw", None), "shutdown", None)
+            if shutdown is not None:
+                shutdown()
+        except Exception:
+            pass
+        self._close_resp()
 
     def close(self) -> None:
         self._gen.close()
         self._close_resp()
 
 
-class SpeechClient:
-    def __init__(self, base_url: str, key: str, cert_path: Path, session=None, clock=time.monotonic,
-                 spawn=None, sleep=time.sleep):
+class _HealthCache:
+    def __init__(self, base_url: str, cert_path: Path, session=None, clock=time.monotonic, spawn=None):
         self.base = base_url.rstrip("/")
-        self.key = key
         self.cert_path = cert_path
         self.session = session or requests.Session()
         self.clock = clock
         self.spawn = spawn or _spawn_thread
-        self.sleep = sleep
         self._lock = threading.Lock()
         self._healthy = False
         self._checked: float | None = None
@@ -138,6 +154,14 @@ class SpeechClient:
             self._checked = self.clock()
             self._in_flight = False
         return ok
+
+
+class SpeechClient(_HealthCache):
+    def __init__(self, base_url: str, key: str, cert_path: Path, session=None, clock=time.monotonic,
+                 spawn=None, sleep=time.sleep):
+        super().__init__(base_url, cert_path, session, clock, spawn)
+        self.key = key
+        self.sleep = sleep
 
     def _post(self, text: str):
         try:
@@ -201,6 +225,7 @@ class Job:
     frame_ms: list[int] = field(default_factory=list)
     frame_samples: list[int] = field(default_factory=list)
     played: int | None = None
+    ready_at: float | None = None
 
     @property
     def samples(self) -> int:
@@ -213,6 +238,18 @@ class Job:
     @property
     def final(self) -> bool:
         return self.state == "off" or self.done
+
+
+@dataclass(frozen=True)
+class PcmView:
+    pcm: bytes
+    rate: int | None
+    samples: int
+    done: bool
+    audio_ms: int
+    body_words: int | None
+    ready_at: float | None
+    created: float
 
 
 class JobStore:
@@ -281,6 +318,15 @@ class VoiceService:
         self._pool: ThreadPoolExecutor | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self.listener = None
+
+    def _notify(self, name: str, *args) -> None:
+        if self.listener is None:
+            return
+        try:
+            getattr(self.listener, name)(*args)
+        except Exception as exc:
+            log.warning("video listener failed: %s", type(exc).__name__)
 
     def _schedule_pool(self, fn) -> None:
         self._pool.submit(fn)
@@ -321,8 +367,10 @@ class VoiceService:
             job.state = "ready"
             if job.ms_first_chunk is None:
                 job.ms_first_chunk = self._ms(job.created)
+                job.ready_at = self.clock()
         job.done = True
         job.rendering = False
+        self._notify("voice_final", job.speech_id, job.samples > 0)
         if reason == "superseded" and job.ms_rewrite is None:
             self._log_write(job.row_id, voice_status=reason)
             return
@@ -441,6 +489,7 @@ class VoiceService:
                 self._finalize_locked(job, "busy")
                 return True
             job.rendering = True
+            self._notify("render_started", job.speech_id, job.created)
         t0 = self.clock()
         frames = None
         try:
@@ -464,6 +513,7 @@ class VoiceService:
                         if job.state == "pending" and job.audio_ms >= START_BUFFER_MS:
                             job.state = "ready"
                             job.ms_first_chunk = self._ms(job.created)
+                            job.ready_at = self.clock()
                     if self.clock() - job.created > JOB_DEADLINE:
                         frames.close()
                         reason = "timeout"
@@ -506,6 +556,14 @@ class VoiceService:
             if job is None or job.invite_name != invite_name or not 0 <= start <= job.samples:
                 return None
             return bytes(job.pcm[2 * start:2 * job.samples])
+
+    def view(self, speech_id: str, start: int = 0) -> PcmView | None:
+        with self._lock:
+            job = self._store.get(speech_id)
+            if job is None or not 0 <= start <= job.samples:
+                return None
+            return PcmView(bytes(job.pcm[2 * start:2 * job.samples]), job.rate, job.samples, job.done,
+                           job.audio_ms, job.body_words, job.ready_at, job.created)
 
     def _render_loop(self) -> None:
         while not self._stop.is_set():
