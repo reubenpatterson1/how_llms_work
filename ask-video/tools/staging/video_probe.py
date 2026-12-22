@@ -81,6 +81,10 @@ class Probe:
         self.lock = threading.Lock()
         self.next_index = 0
         self._local = threading.local()
+        self.gate = threading.Condition()
+        self.loaders_in_answer = 0
+        self.d_in_answer = 0
+        self.gate_timeouts = 0
 
     # ---- plumbing ----
 
@@ -127,6 +131,31 @@ class Probe:
             except Exception:
                 pass
 
+    def _gated_post(self, label, *args):
+        """POST /answer for an F8 label: d never overlaps a loader's /answer (and vice versa)."""
+        is_d = label == "d"
+        deadline = time.monotonic() + 60.0
+        with self.gate:
+            while (self.loaders_in_answer if is_d else self.d_in_answer) > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    self.gate_timeouts += 1
+                    break
+                self.gate.wait(min(left, 1.0))
+            if is_d:
+                self.d_in_answer += 1
+            else:
+                self.loaders_in_answer += 1
+        try:
+            return self._request(*args)
+        finally:
+            with self.gate:
+                if is_d:
+                    self.d_in_answer -= 1
+                else:
+                    self.loaders_in_answer -= 1
+                self.gate.notify_all()
+
     def _request(self, url, invite, body=None, log=None, now=None):
         """Return (status, bytes); network failures count as status 599. log(entry) gets a timing dict."""
         headers = {"X-Ask-Invite": invite, "X-Requested-With": "ask-instructor"}
@@ -139,6 +168,7 @@ class Probe:
             headers["Authorization"] = "Basic " + base64.b64encode(gate.encode()).decode()
         t = now() if now else 0
         started = time.monotonic()
+        tw = time.time()
         try:
             status, raw = self._open("POST" if body is not None else "GET", url, headers, data)
             if status >= 300:
@@ -147,14 +177,16 @@ class Probe:
             status, raw = 599, b""
         if log is not None:
             log({"k": _kind(url), "s": status, "bytes": len(raw),
-                 "ms": int((time.monotonic() - started) * 1000), "t": t})
+                 "ms": int((time.monotonic() - started) * 1000), "t": t, "tw": tw})
         return status, raw
 
     # ---- one answer ----
 
-    def answer(self, label, mode, rnd, voice=True, video=True, phase=None, keep=None):
+    def answer(self, label, mode, rnd, voice=True, video=True, phase=None, keep=None, qindex=None):
         invite = self.invites[LABELS.index(label)]
-        question = self.questions[self.take_index() % len(self.questions)]
+        idx = self.take_index() if qindex is None else qindex
+        question = self.questions[idx % len(self.questions)]
+        t_start = time.time()
         t0 = time.monotonic()
 
         def now():
@@ -168,9 +200,13 @@ class Probe:
                 reqs.append(entry)
 
         max_status = 0
-        status, raw = self._request(self.base + "/answer", invite,
-                                    {"module": self.module, "question": question, "source": "typed",
-                                     "voice": voice, "video": video}, log, now)
+        post_args = (self.base + "/answer", invite,
+                     {"module": self.module, "question": question, "source": "typed",
+                      "voice": voice, "video": video}, log, now)
+        if phase is None:
+            status, raw = self._request(*post_args)
+        else:
+            status, raw = self._gated_post(label, *post_args)
         max_status = max(max_status, status)
         ms_answer = now()
         try:
@@ -180,7 +216,7 @@ class Probe:
         row_id = resp.get("id")
         speech_id = resp.get("speech_id")
         video_flag = bool(resp.get("video"))
-        rec = {"kind": "answer", "mode": mode, "round": rnd, "invite": label,
+        rec = {"kind": "answer", "mode": mode, "round": rnd, "invite": label, "t_start": t_start,
                "tag": hashlib.sha256(row_id.encode()).hexdigest()[:8] if isinstance(row_id, str) else None,
                "video_requested": bool(video), "video_flag": video_flag, "ms_answer": ms_answer,
                "ms_speech_ready": None, "ms_video_ready": None, "ms_play_start": None, "chunks": 0,
@@ -302,7 +338,7 @@ class Probe:
         for i in range(n):
             if i:
                 time.sleep(gap_s)
-            self.answer("d", "f8", i, voice=False, video=False, phase="A")
+            self.answer("d", "f8", i, voice=False, video=False, phase="A", qindex=i)
         self._f8_loaded(n, gap_s, "B", True)
         self._f8_loaded(n, gap_s, "C", False)
 
@@ -322,7 +358,7 @@ class Probe:
             for i in range(n):
                 if i:
                     time.sleep(gap_s)
-                self.answer("d", "f8", i, voice=False, video=False, phase=phase)
+                self.answer("d", "f8", i, voice=False, video=False, phase=phase, qindex=i)
         finally:
             stop.set()
             for t in loaders:

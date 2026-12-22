@@ -17,7 +17,7 @@ SPEECH_ID = "0123456789abcdef0123456789abcdef"
 
 
 class Fake:
-    def __init__(self, ticks=1, delay=0.0, ready_tick=1, range_delay=0.0):
+    def __init__(self, ticks=1, delay=0.0, ready_tick=1, range_delay=0.0, answer_delay=0.0):
         self.questions = []
         self.ports = []
         self.inflight = 0
@@ -26,6 +26,9 @@ class Fake:
         self.polls = collections.Counter()
         self.bodies = []
         self.counter = 0
+        self.by_invite = collections.defaultdict(list)
+        self.in_answer = collections.Counter()
+        self.overlaps = 0
         app = Flask(__name__)
 
         @app.post("/api/ask/answer")
@@ -34,6 +37,16 @@ class Fake:
             self.bodies.append(data)
             self.questions.append(data["question"])
             self.counter += 1
+            who = request.headers.get("X-Ask-Invite")
+            self.by_invite[who].append(data["question"])
+            with self.lock:
+                self.in_answer[who] += 1
+                others = sum(v for k, v in self.in_answer.items() if k != who)
+                if others and (who == INVITES[3] or self.in_answer[INVITES[3]]):
+                    self.overlaps += 1
+            time.sleep(answer_delay)
+            with self.lock:
+                self.in_answer[who] -= 1
             return jsonify({"id": "row-%d" % self.counter, "answer": "secret answer text",
                             "speech_id": SPEECH_ID, "video": bool(data["video"])})
 
@@ -141,7 +154,7 @@ def test_latency_records_and_no_secrets(tmp_path, monkeypatch, fake):
     assert rc == 0 and len(recs) == 2
     keys = {"kind", "mode", "round", "invite", "tag", "video_requested", "video_flag", "ms_answer",
             "ms_speech_ready", "ms_video_ready", "ms_play_start", "chunks", "arrivals_ms", "video_final",
-            "max_status", "underrun_free", "reqs"}
+            "max_status", "underrun_free", "reqs", "t_start"}
     for r in recs:
         assert set(r) == keys
         assert r["kind"] == "answer" and r["mode"] == "latency" and r["invite"] == "a"
@@ -281,7 +294,7 @@ def test_reqs_shape_and_privacy(tmp_path, monkeypatch, fake):
     kinds = {q["k"] for q in reqs}
     assert {"answer", "speech", "video", "video-range"} <= kinds
     for q in reqs:
-        assert set(q) == {"k", "s", "bytes", "ms", "t"}
+        assert set(q) == {"k", "s", "bytes", "ms", "t", "tw"}
         for v in q.values():
             if isinstance(v, str):
                 assert "http" not in v and "id=" not in v
@@ -358,6 +371,55 @@ def test_f8_phases(tmp_path, monkeypatch, fake):
     assert all(r["video_requested"] for r in recs if r["phase"] == "B" and r["invite"] in "abc")
     assert {(b["voice"], b["video"]) for b in fake.bodies} >= {(True, True), (True, False), (False, False)}
     assert [r["phase"] for r in recs if r["invite"] == "d"] == ["A", "A", "B", "B", "C", "C"]
+
+
+def test_f8_d_questions_identical_across_phases(tmp_path, monkeypatch):
+    monkeypatch.setattr(video_probe, "POLL_S", 0.01)
+    f = Fake(answer_delay=0.005)
+    try:
+        rc, recs, _ = run(f, tmp_path, monkeypatch, "--mode", "f8", "--n", "3")
+    finally:
+        f.close()
+    assert rc == 0
+    d = f.by_invite[INVITES[3]]
+    assert len(d) == 9
+    assert d[0:3] == d[3:6] == d[6:9] == ["Q0", "Q1", "Q2"]
+
+
+def test_f8_gate_d_never_overlaps_loaders(tmp_path, monkeypatch):
+    monkeypatch.setattr(video_probe, "POLL_S", 0.01)
+    f = Fake(answer_delay=0.02)
+    try:
+        rc, recs, _ = run(f, tmp_path, monkeypatch, "--mode", "f8", "--n", "3")
+    finally:
+        f.close()
+    assert rc == 0
+    assert len(f.by_invite[INVITES[0]]) > 0
+    assert f.overlaps == 0
+
+
+def test_burst_does_not_use_gate(tmp_path, monkeypatch):
+    monkeypatch.setattr(video_probe, "POLL_S", 0.01)
+    monkeypatch.setattr(video_probe, "ROUND_GAP_S", 0)
+    f = Fake(answer_delay=0.02)
+    try:
+        run(f, tmp_path, monkeypatch, "--mode", "burst", "--n", "1")
+    finally:
+        f.close()
+    assert f.overlaps > 0
+
+
+def test_records_carry_absolute_times(tmp_path, monkeypatch, fake):
+    before = time.time()
+    rc, recs, _ = run(fake, tmp_path, monkeypatch, "--mode", "latency", "--n", "1", "--video", "on")
+    assert isinstance(recs[0]["t_start"], float) and before - 1 <= recs[0]["t_start"] <= time.time() + 1
+    assert recs[0]["reqs"] and all(isinstance(q["tw"], float) for q in recs[0]["reqs"])
+
+
+def test_latency_uses_take_index(tmp_path, monkeypatch, fake):
+    monkeypatch.setattr(video_probe.Probe, "take_index", lambda self: 5)
+    rc, recs, _ = run(fake, tmp_path, monkeypatch, "--mode", "latency", "--n", "2", "--video", "off")
+    assert fake.questions == ["Q5", "Q5"]
 
 
 def test_save_writes_clips(tmp_path, monkeypatch, fake):
