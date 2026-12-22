@@ -154,7 +154,7 @@ def test_latency_records_and_no_secrets(tmp_path, monkeypatch, fake):
     assert rc == 0 and len(recs) == 2
     keys = {"kind", "mode", "round", "invite", "tag", "video_requested", "video_flag", "ms_answer",
             "ms_speech_ready", "ms_video_ready", "ms_play_start", "chunks", "arrivals_ms", "video_final",
-            "max_status", "underrun_free", "reqs", "t_start"}
+            "max_status", "underrun_free", "reqs", "t_start", "gate_wait_ms"}
     for r in recs:
         assert set(r) == keys
         assert r["kind"] == "answer" and r["mode"] == "latency" and r["invite"] == "a"
@@ -396,6 +396,31 @@ def test_f8_gate_d_never_overlaps_loaders(tmp_path, monkeypatch):
     assert rc == 0
     assert len(f.by_invite[INVITES[0]]) > 0
     assert f.overlaps == 0
+
+
+def test_gated_answer_measured_from_post_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(video_probe, "POLL_S", 0.01)
+    f = Fake(answer_delay=0.02)
+    try:
+        probe = video_probe.Probe(f.base, "part4", ["Q"], INVITES, "f8", tmp_path / "r.jsonl")
+        with probe.gate:
+            probe.loaders_in_answer += 1
+
+        def release():
+            time.sleep(0.1)
+            with probe.gate:
+                probe.loaders_in_answer -= 1
+                probe.gate.notify_all()
+        threading.Thread(target=release).start()
+        probe.answer("d", "f8", 0, voice=False, video=False, phase="B")
+        probe.answer("d", "f8", 0, voice=False, video=False)
+    finally:
+        f.close()
+    recs = [json.loads(l) for l in (tmp_path / "r.jsonl").read_text().splitlines()]
+    gated = [r for r in recs if r.get("phase") == "B"][0]
+    ungated = [r for r in recs if "phase" not in r][0]
+    assert gated["ms_answer"] < 80 and gated["gate_wait_ms"] >= 60
+    assert ungated["gate_wait_ms"] == 0
 
 
 def test_burst_does_not_use_gate(tmp_path, monkeypatch):

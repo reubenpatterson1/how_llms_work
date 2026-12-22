@@ -131,7 +131,7 @@ class Probe:
             except Exception:
                 pass
 
-    def _gated_post(self, label, *args):
+    def _gated_post(self, label, *args, on_enter=None):
         """POST /answer for an F8 label: d never overlaps a loader's /answer (and vice versa)."""
         is_d = label == "d"
         deadline = time.monotonic() + 60.0
@@ -147,6 +147,8 @@ class Probe:
             else:
                 self.loaders_in_answer += 1
         try:
+            if on_enter is not None:
+                on_enter()
             return self._request(*args)
         finally:
             with self.gate:
@@ -188,9 +190,16 @@ class Probe:
         question = self.questions[idx % len(self.questions)]
         t_start = time.time()
         t0 = time.monotonic()
+        gate_wait_ms = 0
 
         def now():
             return int((time.monotonic() - t0) * 1000)
+
+        def on_enter():
+            nonlocal t0, gate_wait_ms
+            t1 = time.monotonic()
+            gate_wait_ms = int((t1 - t0) * 1000)
+            t0 = t1
 
         reqs = []
         rlock = threading.Lock()
@@ -206,7 +215,7 @@ class Probe:
         if phase is None:
             status, raw = self._request(*post_args)
         else:
-            status, raw = self._gated_post(label, *post_args)
+            status, raw = self._gated_post(label, *post_args, on_enter=on_enter)
         max_status = max(max_status, status)
         ms_answer = now()
         try:
@@ -217,6 +226,7 @@ class Probe:
         speech_id = resp.get("speech_id")
         video_flag = bool(resp.get("video"))
         rec = {"kind": "answer", "mode": mode, "round": rnd, "invite": label, "t_start": t_start,
+               "gate_wait_ms": gate_wait_ms,
                "tag": hashlib.sha256(row_id.encode()).hexdigest()[:8] if isinstance(row_id, str) else None,
                "video_requested": bool(video), "video_flag": video_flag, "ms_answer": ms_answer,
                "ms_speech_ready": None, "ms_video_ready": None, "ms_play_start": None, "chunks": 0,
