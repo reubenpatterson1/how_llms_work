@@ -10,6 +10,7 @@ from .limits import Limiter
 from .logdb import LogDB
 from .runtime import load_runtime
 from .stt import OffTranscriber, WhisperTranscriber
+from .video import build_video
 from .voice import build_voice
 
 
@@ -29,9 +30,10 @@ def build_deps(settings: Settings) -> Deps:
     gemma = GemmaClient(settings.gemma_url, settings.gemma_model)
     logdb = LogDB(data / "log.sqlite3")
     voice = build_voice(settings, runtime, gemma, logdb)
+    video = build_video(settings, voice, logdb)
     return Deps(settings=settings, runtime=runtime, invites=InviteStore(data / "invites.tsv"),
                 limiter=Limiter(), gemma=gemma, transcriber=transcriber, logdb=logdb, key=key,
-                voice=voice)
+                voice=voice, video=video)
 
 
 logging.basicConfig(level=logging.INFO)
@@ -40,4 +42,6 @@ app = create_app(_deps)
 # Never run gunicorn with --preload: the voice pool and render threads would not survive the fork.
 if _deps.voice is not None:
     _deps.voice.start()
+if _deps.video is not None:
+    _deps.video.start()
 threading.Thread(target=_deps.transcriber.warm, daemon=True).start()

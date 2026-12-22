@@ -55,3 +55,21 @@ def test_bad_ask_voice_is_off_and_value_not_logged(bad, caplog):
     with caplog.at_level("WARNING"):
         assert from_env({"ASK_VOICE": bad}).voice == "0"
     assert "ASK_VOICE" in caplog.text and "invalid value" in caplog.text and bad not in caplog.text
+
+
+def test_video_settings():
+    s = from_env({}); assert (s.video, s.video_url) == ("0", "")
+    s = from_env({"ASK_VIDEO": "owner", "ASK_VIDEO_URL": " https://video.test:8460 \n"})
+    assert (s.video, s.video_url) == ("owner", "https://video.test:8460")
+    assert from_env({"ASK_VIDEO": "1"}).video == "1"
+    assert from_env({"ASK_VIDEO_URL": "http://video.test:8460"}).video_url == "http://video.test:8460"  # R41
+    d = Settings(data_dir=Path("/d"), gemma_url="u", gemma_model="m", widget_version="1", second_image=True, stt="off")
+    assert (d.video, d.video_url) == ("0", "")
+
+
+@pytest.mark.parametrize("bad", ["2", "yes", "OWNER", "", " 1", "secretvalue"])
+def test_bad_ask_video_is_off_and_value_not_logged(bad, caplog):
+    with caplog.at_level("WARNING"):
+        s = from_env({"ASK_VIDEO": bad, "ASK_VOICE": "owner"})
+    assert (s.video, s.voice) == ("0", "owner")
+    assert caplog.messages == ["ASK_VIDEO invalid value; video is off"]

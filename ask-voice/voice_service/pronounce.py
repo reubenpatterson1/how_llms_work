@@ -8,12 +8,12 @@ PRONUNCIATIONS: dict[str, str] = {
     "softmax": "soft max",
     "vLLM": "V L L M",
     "JSON": "jay-son",
-    "YAML": "yam-ul",
+    "YAML": "yammel",
     "kubectl": "kube control",
     "k8s": "kubernetes",
     "CI/CD": "C I C D",
     "PoC": "P O C",
-    "Qwen": "chwen",
+    "Qwen": "kuen",
 }
 
 _KEYS = sorted(PRONUNCIATIONS, key=len, reverse=True)

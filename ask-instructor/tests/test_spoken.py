@@ -2,7 +2,7 @@ import subprocess, sys, time
 from pathlib import Path
 import pytest
 from ask_service import checks, textnorm
-from ask_service.spoken import STARTERS, Checks, check_canary, num_value, run_checks, sentences, words
+from ask_service.spoken import REWRITE_SYSTEM, STARTERS, Checks, check_canary, num_value, run_checks, sentences, words
 
 W = "The router picks 2 parts and the KV cache keeps 8,000 tokens warm for vLLM."
 REF = W + "\nKV cache reuse speeds up prefill."
@@ -18,7 +18,7 @@ def test_spoken_is_stdlib_only():
 def test_words_and_sentences():
     assert words("Hi -- there 2 , x") == ["Hi", "there", "2", "x"]
     assert sentences("A b.  C d?\nE!") == ["A b.", "C d?", "E!"]
-    assert len(STARTERS) == 58 and "It's" in STARTERS and "Finally" in STARTERS
+    assert len(STARTERS) == 61 and "It's" in STARTERS and "Finally" in STARTERS
 
 @pytest.mark.parametrize("body", ["See [this] now please, friend, it is fine here.", "Use `code` here in the shell today, it is fine.",
     "Read the http page now and then later on today.", "Go to www.example.org for the full details today.",
@@ -54,7 +54,7 @@ def test_c4_normalisation():
 def test_c5_names():
     assert run_checks("The KV cache keeps tokens warm so vLLM answers quickly.", W, REF).status is None
     for body in ["The KV cache keeps tokens warm so Triton answers quickly.", "The KV cache keeps tokens warm so llamaCpp answers fast.",
-                 "The KV cache keeps tokens warm so gpt2 answers quickly.", "Triton keeps the KV cache warm so prefill is quick."]:
+                 "The KV cache keeps tokens warm so gpt2 answers quickly."]:
         assert run_checks(body, W, REF).status == "check_names", body
     assert run_checks("The KV cache keeps tokens warm so gpt4 answers quickly.", W, REF).status == "check_numbers"   # C4 runs before C5
     assert run_checks("Basically the KV cache keeps tokens warm for you, OK.", W, REF).status is None
@@ -177,3 +177,109 @@ def test_prepare_paths():
 def test_model_opener_is_rejected_not_doubled():
     p = prepare("That's not something the slides cover, but in general, caches help a lot here.", W2, W2, "general", N, [])
     assert p.status == "check_source_talk"
+
+
+R37_CASES = [
+    # A: number words two..ninety in the written text justify digits
+    ("The pipeline has 4 stages and each stage makes 4 artifacts in turn.", "The pipeline has four stages that make four artifacts.", None),
+    ("The pipeline has 5 stages and each stage makes 5 artifacts in turn.", "The pipeline has four stages that make four artifacts.", "check_numbers"),
+    ("The server handles 200 requests every second in total today.", "The server handles two hundred requests every second.", "check_numbers"),
+    ("The server handles 2 requests every second in total today.", "The server handles two hundred requests every second.", "check_numbers"),
+    ("The server handles 100 requests every second in total today.", "The server handles two hundred requests every second.", "check_numbers"),
+    ("It keeps 25 rows in the table for the whole time.", "It keeps twenty-five rows in the table.", "check_numbers"),
+    ("It keeps 5 rows in the table for the whole time.", "It keeps twenty-five rows in the table.", "check_numbers"),
+    ("It keeps 1000 rows in the table for the whole time.", "It keeps four thousand rows in the table.", "check_numbers"),
+    ("It keeps 1 row in the table for the whole time here.", "It keeps one row in the table.", "check_numbers"),
+    # B: all-caps HTTP/HTTPS without : or / is not a link
+    ("It polls the ingress until it gets an HTTP 200 response back.", "It polls the ingress until it gets an HTTP 200 response.", None),
+    ("It uses HTTPS everywhere and the router picks 2 parts too.", "It uses HTTPS everywhere and the router picks two parts.", None),
+    ("Visit http://example.org for more on this topic today.", "Visit the site.", "check_format"),
+    ("Visit HTTP://example.org for more on this topic today.", "Visit the site.", "check_format"),
+    ("Visit HTTPS://example.org for more on this topic today.", "Visit the site.", "check_format"),
+    # C: the degree sign is speakable
+    ("For Chicago it showed 39.6\u00b0F with scattered clouds that day.", "Chicago was 39.6\u00b0F with scattered clouds.", None),
+    ("For Chicago it showed 41.0\u00b0F with scattered clouds that day.", "Chicago was 39.6\u00b0F with scattered clouds.", "check_numbers"),
+    # D: Just, Over, One are sentence starters
+    ("Just remember the KV cache keeps tokens warm for vLLM here.", "Remember the KV cache keeps tokens warm for vLLM here.", None),
+    ("Over time the KV cache keeps tokens warm for vLLM here too.", "Remember the KV cache keeps tokens warm for vLLM here.", None),
+    ("One example is that the router picks 2 parts for each question.", "The router picks two parts for each question, for example.", None),
+    # E: a plural is known when its singular is in the reference
+    ("Many teams run several vLLMs so the KV cache stays warm here.", "Remember the KV cache keeps tokens warm for vLLM here.", None),
+    ("Many teams run several Tritons so the KV cache stays warm here.", "Remember the KV cache keeps tokens warm for vLLM here.", "check_names"),
+    # F: wait is source talk only when the written answer lacks it
+    ("Wave 1 has 2 components that have to wait for Wave 0 first.", "Wave 1 has two components that wait for Wave 0.", None),
+    ("Wave 1 has 2 components that have to wait for Wave 0 first.", "Wave 1 has two components that depend on Wave 0.", "check_source_talk"),
+    ("Wait, actually Wave 1 has 2 components that depend on Wave 0.", "Wave 1 has two components that depend on Wave 0.", "check_source_talk"),
+    ("Wave 1 waits on Wave 0, and the slides show 2 components there.", "Wave 1 has two components that wait for Wave 0.", "check_source_talk"),
+]
+
+@pytest.mark.parametrize("body,written,status", R37_CASES)
+def test_r37_relaxed_checks(body, written, status):
+    assert run_checks(body, written, written).status == status
+
+def test_r37_rewrite_prompt_number_sentence():
+    assert "Write every number exactly as the written answer writes it, digits as digits and words as words, and never count items yourself or state a number the written answer does not. " in REWRITE_SYSTEM
+    assert "Write numbers as digits exactly as they appear" not in REWRITE_SYSTEM
+
+
+R37_REVIEW_CASES = [
+    ("We run 2 replicas in the cluster for sure.", "We run two dozen replicas in the cluster.", "check_numbers"),
+    ("It takes 2 seconds to finish the whole job.", "It takes two and a half seconds to finish.", "check_numbers"),
+    ("It takes 2 seconds to finish the whole job.", "It takes two point five seconds to finish.", "check_numbers"),
+    ("It takes 5 seconds to finish the whole job.", "It takes two point five seconds to finish.", "check_numbers"),
+    ("It uses 2 of the memory here today for it.", "It uses two-thirds of the memory here today.", "check_numbers"),
+    ("We have 3 of the memory free now for sure.", "three-quarters of the memory is free now.", "check_numbers"),
+    ("It is 20 in the list overall now for sure.", "It is twenty-first in the list overall now.", "check_numbers"),
+    ("It handles 2 requests per second here in total.", "two\u00a0hundred requests per second here", "check_numbers"),
+    ("It keeps 5 rows in the table for the whole time.", "twenty\u2013five rows in the table", "check_numbers"),
+    ("The pipeline has 4 stages and each stage makes 4 artifacts in turn.", "The pipeline has four stages that make four artifacts.", None),
+    # B: link lookahead and "://"
+    ("It answers with HTTP ://evil.org and nothing else here today.", "It answers with HTTP.", "check_format"),
+    ("It answers with HTTP;//evil.org and nothing else here today.", "It answers with HTTP.", "check_format"),
+    ("It answers with HTTPS.example.com and nothing else here today.", "It answers with HTTPS.", "check_format"),
+    ("See evil://x.org for more on this topic today please.", "See the site.", "check_format"),
+    ("It polls the ingress until it gets an HTTP 200 response back.", "It polls the ingress until it gets an HTTP 200 response.", None),
+    # accented and plus-minus text stays rejected
+    ("Ella est\u00e1 aqu\u00ed y habla de la cola de mensajes ahora mismo.", "She talks about the queue.", "check_format"),
+    ("It keeps about 5 \u00b1 1 rows in the table for the whole time.", "It keeps about five rows in the table.", "check_format"),
+    # E: length > 2 is required for the plural rule
+    ("Many teams run several Xs so the cache stays warm here today.", "X keeps the cache warm for many teams.", "check_names"),
+    # F: waiting is not wait
+    ("Wave 1 has 2 components that have to wait for Wave 0 first.", "Wave 1 has two components that are waiting for Wave 0.", "check_source_talk"),
+]
+
+@pytest.mark.parametrize("body,written,status", R37_REVIEW_CASES)
+def test_r37_review_cases(body, written, status):
+    assert run_checks(body, written, written).status == status
+
+LIVE_W = ('The main occupants of the window are system prompts, chat history, tool outputs, attachments, and retrieved documents. As a session grows, these pile up and dilute attention. Every token you include is a vote against every other token.')
+LIVE_B = ("The biggest thing that causes attention deficits is all the context that piles up beyond your actual prompt. Things like system prompts, chat history, tool outputs, attachments, and retrieved documents all compete for attention. As a session grows, your single constraint's share of attention can collapse dramatically, because every token is a vote against every other token.")
+
+# The last three None cases record the accepted residual (R39): single-word sentence-initial invented names pass.
+R39_CASES = [
+    (LIVE_B, LIVE_W, None),
+    ('So the decompose process produced 9 components across 2 waves. That approach ended up saving 78% of the time. Pretty efficient way to break things down.', 'Decompose produced 9 components across 2 waves, resulting in a 78% time saving.', None),
+    ("Think about it this way. If you try to feed a dense spec all at once, you blow past the model's effective context length. Splitting into scoped sessions keeps each agent working in a tight 8-32k token window.", "A dense spec should be split into a wave plan because a single session will exceed the model's effective context length. Each agent works in a small context window (8-32k tokens).", None),
+    ('So the workflow first builds the Docker image and then pushes it to the registry. After that, it automatically applies the Helm chart. Everything happens in sequence without any manual steps.', 'The GitHub Actions workflow builds the Docker image, pushes it to the registry, and then applies the Helm chart automatically.', None),
+    ('Self-attention means the KV cache keeps tokens warm for vLLM here.', W, None),
+    ('Alice said the KV cache keeps tokens warm for vLLM here today.', W, None),
+    ('Nvidia ships chips so the KV cache keeps tokens warm for vLLM.', W, None),
+    ('Triton keeps the KV cache warm so prefill is quick.', W, None),
+    ("Mohammed's team keeps the KV cache warm for vLLM here today.", W, 'check_names'),
+    ('Mohammed’s team keeps the KV cache warm for vLLM here today.', W, 'check_names'),
+    ('Evil Corp keeps the KV cache warm for vLLM here today, friend.', W, 'check_names'),
+    ('Pretty Little Liars keeps the KV cache warm for vLLM here today.', W, 'check_names'),
+    ('NVIDIA keeps the KV cache warm for vLLM here today, friend.', W, 'check_names'),
+    ('OpenAI keeps the KV cache warm for vLLM here today, friend.', W, 'check_names'),
+    ('Node.js keeps the KV cache warm for vLLM here today, friend.', W, 'check_names'),
+    ('R keeps the KV cache warm for vLLM here today, my friend.', W, 'check_names'),
+    ('Coca-Cola keeps the KV cache warm for vLLM here today, friend.', W, 'check_names'),
+    ('Alice and Bob keep the KV cache warm for vLLM here today.', W, 'check_names'),
+    ('The KV cache keeps tokens warm for vLLM here, like Redis does too.', W, 'check_names'),
+    ('The KV cache keeps tokens warm here. Redis2 does this for vLLM.', W, 'check_names'),
+]
+
+
+@pytest.mark.parametrize("body,written,status", R39_CASES)
+def test_r39_plain_openers(body, written, status):
+    assert run_checks(body, written, written).status == status

@@ -27,6 +27,8 @@ class Settings:
     voice: str = "0"
     voice_url: str = ""
     voice_judge: bool = False
+    video: str = "0"
+    video_url: str = ""
 
 
 def _flag(env: Mapping[str, str], name: str) -> bool:
@@ -44,6 +46,10 @@ def from_env(env: Mapping[str, str] = os.environ) -> Settings:
     if voice not in ("0", "owner", "1"):
         log.warning("ASK_VOICE invalid value; voice is off")
         voice = "0"
+    video = env.get("ASK_VIDEO", "0")
+    if video not in ("0", "owner", "1"):
+        log.warning("ASK_VIDEO invalid value; video is off")
+        video = "0"
     voice_judge = env.get("ASK_VOICE_JUDGE", "0")
     if voice_judge not in ("0", "1"):
         raise ValueError(f"ASK_VOICE_JUDGE must be 0 or 1, got {voice_judge!r}")
@@ -63,4 +69,6 @@ def from_env(env: Mapping[str, str] = os.environ) -> Settings:
         voice=voice,
         voice_url=env.get("ASK_VOICE_URL", "").strip(),
         voice_judge=voice_judge == "1",
+        video=video,
+        video_url=env.get("ASK_VIDEO_URL", "").strip(),
     )

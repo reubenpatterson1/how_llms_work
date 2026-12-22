@@ -1,0 +1,10 @@
+*.png
+*.jpg
+*.jpeg
+*.mp4
+*.wav
+*.key
+*.pem
+*.engine
+identities/
+bench-out/
