@@ -167,6 +167,17 @@ test('arrow keys in the widget input do not move the deck; arrow keys on the dec
   await expect.poll(() => slideInfo(page).then((s) => s.index)).toBe(1)
 })
 
+test('arrow keys move the deck straight after the X button closes the panel', async ({ page }) => {
+  await startPanel(page)
+  const start = (await slideInfo(page)).index
+  await openPanel(page)
+  await ask(page, 'close').click()
+  await page.keyboard.press('ArrowRight')
+  await expect.poll(() => slideInfo(page).then((s) => s.index)).toBe(start + 1)
+  await page.waitForTimeout(200)
+  expect((await slideInfo(page)).index).toBe(start + 1)
+})
+
 test('a chip citing another part is a label (SPAN) with the part name', async ({ page }) => {
   await startPanel(page)
   await openPanel(page)

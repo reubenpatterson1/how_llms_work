@@ -436,7 +436,7 @@ export default function App() {
   useEffect(() => {
     const handleKey = (e) => {
       const t = e.composedPath ? e.composedPath()[0] : e.target;
-      if (e.target && e.target.closest && e.target.closest("#llm-ask-host")) return;
+      if (e.target && e.target.closest && e.target.closest("#llm-ask-host") && !(t && t.dataset && t.dataset.ask === "open")) return;
       if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
       if (e.key === "ArrowRight" || e.key === "ArrowDown") {
         e.preventDefault();

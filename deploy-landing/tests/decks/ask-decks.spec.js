@@ -63,13 +63,22 @@ for (const p of PARTS) {
     await page.waitForTimeout(200)
     expect((await slide(page)).index).toBe(0)
     await ask(page, 'close').click()
-    await page.evaluate(() => document.activeElement.blur())
     await page.keyboard.press('ArrowRight')
     await expect.poll(() => slide(page).then((s) => s.index)).toBe(1)
     await page.evaluate(() => document.body.appendChild(document.createElement('input')).focus())
     await page.keyboard.press('ArrowRight')
     await page.waitForTimeout(200)
     expect((await slide(page)).index).toBe(1)
+    expect(seen.errors).toEqual([])
+  })
+
+  test(`${part}: arrow keys work straight after Escape closes the panel`, async ({ page }) => {
+    const seen = await openPart(page, p)
+    await ask(page, 'open').click()
+    await page.keyboard.press('Escape')
+    await expect(ask(page, 'panel')).toBeHidden()
+    await page.keyboard.press('ArrowRight')
+    await expect.poll(() => slide(page).then((s) => s.index)).toBe(1)
     expect(seen.errors).toEqual([])
   })
 
