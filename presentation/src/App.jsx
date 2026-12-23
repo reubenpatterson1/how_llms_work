@@ -435,6 +435,9 @@ export default function App() {
 
   useEffect(() => {
     const handleKey = (e) => {
+      const t = e.composedPath ? e.composedPath()[0] : e.target;
+      if (e.target && e.target.closest && e.target.closest("#llm-ask-host")) return;
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) return;
       if (e.key === "ArrowRight" || e.key === "ArrowDown") {
         e.preventDefault();
         goNext();
@@ -489,7 +492,7 @@ export default function App() {
         position: "fixed",
         bottom: 0,
         left: 0,
-        right: 0,
+        right: "var(--llm-ask-right, 0px)",
         zIndex: 1000,
         background: "rgba(11, 17, 32, 0.95)",
         backdropFilter: "blur(12px)",

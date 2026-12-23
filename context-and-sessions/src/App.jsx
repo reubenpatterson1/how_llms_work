@@ -111,6 +111,9 @@ export default function App() {
 
   useEffect(() => {
     const handler = (e) => {
+      const t = e.composedPath ? e.composedPath()[0] : e.target
+      if (e.target && e.target.closest && e.target.closest('#llm-ask-host')) return
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') go(1)
       if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') go(-1)
     }
@@ -151,7 +154,7 @@ export default function App() {
          : slide.type === 'assessment' ? <AssessmentSlide />
          : <ComponentSlide slide={slide} />}
       </div>
-      <nav style={{ position: 'fixed', bottom: 0, left: 0, right: 0, zIndex: 1000,
+      <nav style={{ position: 'fixed', bottom: 0, left: 0, right: 'var(--llm-ask-right, 0px)', zIndex: 1000,
         display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 16,
         padding: '12px 20px', borderTop: `1px solid ${C.border}`,
         background: 'rgba(19,27,46,0.95)', backdropFilter: 'blur(12px)' }}>
