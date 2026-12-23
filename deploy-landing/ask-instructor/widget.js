@@ -822,6 +822,7 @@ button.aq-chip{font-family:inherit;cursor:pointer}
 .aq-listen .aq-dots{margin-left:calc(.3 * var(--u))}
 .aq-auto{margin:0 auto;display:flex;align-items:center;gap:calc(.3 * var(--u));font-size:calc(.7 * var(--u));color:#8fa0bd}
 .aq-face{width:min(320px,100%);margin-bottom:calc(.55 * var(--u))}
+.aq-ai:has(> .aq-face:not([hidden])){width:100%}
 .aq-fbox{position:relative;width:100%;aspect-ratio:1}
 .aq-fbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:calc(.8 * var(--u));transition:opacity 150ms}
 .aq-fcap{font-size:calc(.75 * var(--u));color:#9cc0ff;text-align:center;margin-top:calc(.2 * var(--u))}

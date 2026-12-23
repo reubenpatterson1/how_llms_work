@@ -2066,8 +2066,11 @@ test('face at send: above the dots while waiting; stays for a video answer', asy
   await expect(ask(page, 'face')).toBeVisible()
   expect(rec.vstatus).toEqual([])
   expect(await assistant(page).evaluate((el) => [...el.children].map((c) => c.className))).toEqual(['aq-face', 'aq-dots'])
+  const width = () => ask(page, 'face').evaluate((el) => el.getBoundingClientRect().width)
+  const before = await width()
   await waitAnswered(page)
   await expect(ask(page, 'face')).toBeVisible()
+  expect(await width()).toBe(before) // the face must not grow when the text arrives
   await expect(assistant(page).locator('.aq-dots')).toHaveCount(0)
 })
 
