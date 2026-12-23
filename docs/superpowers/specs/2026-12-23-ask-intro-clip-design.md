@@ -19,15 +19,15 @@ The owner watched samples of 2 and chose long intros (about 4 s) built on "Let m
 1. That's a skilled question. Let me walk through that with you at a high level, one piece at a time.
 2. Good one. Let me walk through that with you at a high level, in plain terms.
 3. I'm glad you asked that. Let me take you through it at a high level, the way I would in class.
-4. Okay, let's look at that together. I'll walk you through it at a high level.
+4. Okay, let's look at that together. I'll walk you through it at a high level and keep it simple.
 5. Let me think about that for a second. Okay, let me walk through it with you at a high level.
-6. Let's dig into that one. Here's the high-level version, the way I'd explain it in class.
+6. Let's dig into that one. Here's the high-level version, without getting lost in the details.
 
-Lines 1-3 praise the question; 4-6 don't. They play in random order, and none repeats until all six have played (per page load).
+Lines 1-3 praise the question; 4-6 don't. They play in random order, and none repeats until all six have played. The browser remembers its place, so moving to another part doesn't restart the rotation. Sample clips of all six exist, 4.0-4.8 s each.
 
 ## What learners get
 
-- **On sending:** the silent face appears at once instead of dots, if video is available. If the reply has no video (off-topic, an error, video busy), the face goes away and the text shows as today.
+- **On sending:** the silent face appears at once, above the usual dots, if video is available. If the reply has no video (off-topic, an error, video busy), the face goes away and the text shows as today.
 - **When the reply arrives with a video on its way, and auto-play is on:** an intro plays while the text appears. An off-topic question never gets one.
 - **Then the answer:** it starts when the intro ends. If it isn't ready, the silent face shows until it is. If it is ready early, it waits, so the intro is never cut off mid-word.
 - **Stop, a new question, the mic or closing the panel** ends the intro at once. Stop also cancels auto-play for that answer.
@@ -36,8 +36,8 @@ Lines 1-3 praise the question; 4-6 don't. They play in random order, and none re
 
 ## How it works
 
-- **Clips:** made in advance with the live voice, face model and encoder settings, 3.8-4.4 s each. Several takes per line; the speech recognizer checks the words. **The owner approves all six before they go live.**
-- **Ask service:** keeps the clips in its private data folder, never in git or the public site folder. It serves them through the existing `/video` route, to the same invites as the silent loop, and `/me` says how many there are. No clips means today's behaviour, which is also the off switch.
+- **Clips:** made in advance with the live voice, face model and encoder settings, 4.0-4.8 s each. Several takes per line; the speech recognizer checks the words. **The owner approves all six before they go live.**
+- **Ask service:** keeps the clips in its private data folder, never in git or the public site folder. It serves them through the existing `/video` route, to the same invites as the silent loop, and `/me` says how many there are. With no clips there, the intro is skipped; that is also the off switch.
 - **Widget:** loads the silent loop, then one intro ahead of time (about 400 KB). A clip that hasn't loaded or won't play is skipped.
 - **Unchanged:** the video worker, the relay and the voice service.
 
@@ -57,7 +57,7 @@ Turning auto-play on by default; intros for voice-only answers or Listen clicks;
 
 ## Done when
 
-- On the live site, five questions asked one at a time in Chrome with auto-play on: speech starts within 2.5 s of sending each, and the gap between intro and answer is under 1 s in at least four.
+- On the live site, five questions asked one at a time in Chrome with auto-play on: in at least four, speech starts within 2.5 s of sending and the gap between intro and answer is under 1 s.
 - Owner check in Chrome and Safari.
 - The existing test suites pass, with new tests for each behaviour above.
 
