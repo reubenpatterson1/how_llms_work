@@ -5,11 +5,24 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
-const snippetHtml = readFileSync(resolve(here, 'loader.snippet.html'), 'utf8')
-const body = snippetHtml.slice(
-  snippetHtml.indexOf('<script>') + '<script>'.length,
-  snippetHtml.lastIndexOf('</script>'),
-)
+const body = readFileSync(resolve(here, 'loader.js'), 'utf8')
+
+// The block every part's index.html carries, byte for byte.
+const BLOCK = `    <script>
+      (function () {
+        var s = document.createElement('script');
+        s.src = '/ask-instructor/loader.js?t=' + Date.now();
+        document.body.appendChild(s);
+      })();
+    </script>
+`
+const PAGES = [
+  ['presentation', 'part1'],
+  ['working-with-llms', 'part2'],
+  ['context-and-sessions', 'part3'],
+  ['module4', 'part4'],
+  ['testing-with-llms', 'part5'],
+]
 
 const KEY = 'llm_ask_invite'
 let spies
@@ -56,21 +69,15 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('ask-instructor loader snippet', () => {
-  it.each([['module4/index.html'], ['testing-with-llms/index.html']])('%s carries the snippet after the flow-through loader', (file) => {
-    const indexHtml = readFileSync(resolve(here, '../../' + file), 'utf8')
-    const lines = indexHtml.split('\n')
-    let pos = lines.findIndex((l) => l.includes('flow-through.js'))
-    expect(pos).toBeGreaterThanOrEqual(0)
-    const wanted = snippetHtml.split('\n').map((l) => l.trim()).filter((l) => l !== '')
-    for (const w of wanted) {
-      let found = -1
-      for (let i = pos + 1; i < lines.length; i++) {
-        if (lines[i].trim() === w) { found = i; break }
-      }
-      expect(found, `missing or out of order: ${w}`).toBeGreaterThan(-1)
-      pos = found
-    }
+describe('ask-instructor loader', () => {
+  it.each(PAGES)('%s/index.html carries the shared block once, after the module id, and no embedded copy', (dir, part) => {
+    const html = readFileSync(resolve(here, '../..', dir, 'index.html'), 'utf8')
+    expect(html.split(BLOCK).length - 1).toBe(1)
+    expect(html.split('/ask-instructor/').length - 1).toBe(1)
+    const idAt = html.indexOf(`window.__LLM_MODULE_ID__ = '${part}'`)
+    expect(idAt).toBeGreaterThan(-1)
+    expect(html.indexOf(BLOCK)).toBeGreaterThan(idAt)
+    expect(html).not.toContain('llm_ask_invite')
   })
 
   it('no invite: no fetch at all', async () => {
