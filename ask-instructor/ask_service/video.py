@@ -138,6 +138,7 @@ class VideoService:
         self._idle_lock = threading.Lock()
         self._idle: bytes | None = None
         self._idle_next: float | None = None
+        self.intros: list[bytes] = []
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -435,6 +436,12 @@ class VideoService:
             return None
         return self._fetch_idle()
 
+    def intro_count(self, invite) -> int:
+        return len(self.intros) if self.enabled_for(invite) else 0
+
+    def intro_for(self, invite, n: int) -> bytes | None:
+        return self.intros[n - 1] if 1 <= n <= self.intro_count(invite) else None
+
     # ---- lifecycle ----
 
     def _watchdog(self) -> None:
@@ -460,6 +467,26 @@ class VideoService:
             self._thread.join(timeout)
             return not self._thread.is_alive()
         return True
+
+
+def load_intros(folder: Path) -> list[bytes]:
+    clips: list[bytes] = []
+    while True:
+        path = folder / f"{len(clips) + 1}.mp4"
+        try:
+            with path.open("rb") as f:
+                data = f.read(IDLE_MAX + 1)
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            log.warning("intro clip %s unreadable: %s", path.name, type(exc).__name__)
+            break
+        if not data or len(data) > IDLE_MAX:
+            log.warning("intro clip %s is empty or over %d bytes", path.name, IDLE_MAX)
+            break
+        clips.append(data)
+    log.info("intro clips loaded: %d", len(clips))
+    return clips
 
 
 def build_video(settings, voice, logdb, key_path: Path | None = None,
@@ -490,5 +517,6 @@ def build_video(settings, voice, logdb, key_path: Path | None = None,
         log.error("video disabled: %s", reason)
         return None
     service = VideoService(settings.video, VideoClient(settings.video_url, key, cert_path), voice, logdb, key)
+    service.intros = load_intros(settings.data_dir / "video" / "intro")
     voice.listener = service
     return service
