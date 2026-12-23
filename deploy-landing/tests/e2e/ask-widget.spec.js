@@ -80,6 +80,7 @@ async function mockApi(page, o = {}) {
     rec.video.push(url)
     if (url.includes('idle=1')) {
       rec.idle.push(url)
+      if (o.idleDelay) await wait(o.idleDelay)
       const idle = typeof o.idle === 'function' ? o.idle(rec.idle.length) : o.idle
       if (idle === 404) return route.fulfill(json({ error: 'gone' }, 404))
       return route.fulfill({ status: 200, contentType: 'video/mp4', body: idle || Buffer.alloc(2048) })
@@ -1582,15 +1583,18 @@ test('video: kill switch on recheck removes the face; v4 behaviour', async ({ pa
   expect(await vlist(page, '__appends')).toEqual([])
 })
 
-test('video: idle fetch failure means no face and no video field', async ({ page }) => {
+test('video: idle fetch failure still asks for video; the face shows only while the answer plays', async ({ page }) => {
   await videoInit(page)
   const rec = await start(page, vOpts({ idle: 404 }))
   await openPanel(page)
   await expect.poll(() => rec.idle.length).toBe(1)
   await typeQuestion(page, 'Why?'); await waitAnswered(page)
-  expect(JSON.parse(rec.answer[0].postData()).video).toBeUndefined()
-  await typeQuestion(page, 'And?'); await waitAnswered(page, 2)
-  await expect(ask(page, 'face')).toHaveCount(0); expect(rec.idle.length).toBe(1); expect(rec.vstatus).toEqual([])
+  expect(JSON.parse(rec.answer[0].postData()).video).toBe(true)
+  await expect(ask(page, 'face')).toBeHidden()
+  await ask(page, 'listen').click()
+  await expect(ask(page, 'face')).toBeVisible()
+  await ask(page, 'listen').click()
+  await expect(ask(page, 'face')).toBeHidden()
 })
 
 test('video: the caption is present whenever the face is visible', async ({ page }) => {
@@ -2038,3 +2042,53 @@ for (const [how, video] of [['auto', VREADY], ['click', VREADY]]) {
     expect(await startsOf(page)).toBe(0)
   })
 }
+
+// ---- video: silent face at send, fast first question ----
+
+const assistant = (page) => host(page).locator('[data-role="assistant"]').last()
+
+test('face at send: above the dots while waiting; stays for a video answer', async ({ page }) => {
+  await videoInit(page)
+  const rec = await start(page, vOpts({ answerDelay: 1200 }))
+  await openPanel(page); await expect.poll(() => vlist(page, '__blobUrls').then((l) => l.length)).toBe(1)
+  await typeQuestion(page, 'Why?')
+  await expect(ask(page, 'face')).toBeVisible()
+  expect(rec.vstatus).toEqual([])
+  expect(await assistant(page).evaluate((el) => [...el.children].map((c) => c.className))).toEqual(['aq-face', 'aq-dots'])
+  await waitAnswered(page)
+  await expect(ask(page, 'face')).toBeVisible()
+  await expect(assistant(page).locator('.aq-dots')).toHaveCount(0)
+})
+
+for (const [name, answer] of [['no video', () => json(VANS)], ['an error', () => json({ error: 'failed' }, 502)]]) {
+  test(`face at send: removed when the reply has ${name}`, async ({ page }) => {
+    await videoInit(page)
+    await start(page, vOpts({ answer, answerDelay: 700 }))
+    await openPanel(page); await expect.poll(() => vlist(page, '__blobUrls').then((l) => l.length)).toBe(1)
+    await typeQuestion(page, 'Why?')
+    await expect(ask(page, 'face')).toBeVisible()
+    await expect(ask(page, 'text')).toBeEnabled()
+    await expect(ask(page, 'face')).toHaveCount(0)
+  })
+}
+
+test('face at send: a second question moves the one face to the new bubble at once', async ({ page }) => {
+  await videoInit(page)
+  await start(page, vOpts({ answerDelay: (n) => (n === 2 ? 1000 : 0) }))
+  await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+  await typeQuestion(page, 'And?')
+  await expect(assistant(page).locator('.aq-dots')).toHaveCount(1)
+  expect(await assistant(page).evaluate((el) => [...el.children].map((c) => c.className))).toEqual(['aq-face', 'aq-dots'])
+  await expect(ask(page, 'face')).toHaveCount(1)
+})
+
+test('fast first question: asked before the idle loop loads, it still gets video; the face appears with the loop', async ({ page }) => {
+  await videoInit(page)
+  const rec = await start(page, vOpts({ idleDelay: 1500, video: vpending() }))
+  await openPanel(page); await typeQuestion(page, 'Why?')
+  await expect(ask(page, 'face')).toBeHidden()
+  await expect.poll(() => rec.answer.length).toBe(1)
+  expect(JSON.parse(rec.answer[0].postData()).video).toBe(true)
+  await expect(ask(page, 'face')).toBeVisible()
+  await expect.poll(() => vlist(page, '__plays')).toContain('face-idle')
+})

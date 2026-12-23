@@ -927,7 +927,7 @@ export function mount(doc, win, boot) {
   let idleBusy = false
 
   function wantVideo() {
-    return me.video === true && idleUrl !== null && videoSupported(win)
+    return me.video === true && videoSupported(win)
   }
 
   function reducedMotion() {
@@ -954,7 +954,12 @@ export function mount(doc, win, boot) {
       const r = await api.videoIdle()
       if (!(r.ok && r.data && r.data.byteLength > 0) || !videoOn || idleUrl !== null) return
       idleUrl = win.URL.createObjectURL(new win.Blob([r.data], { type: 'video/mp4' }))
-      if (face) face.idleSet = false
+      if (face) {
+        face.idleSet = false
+        if (face.el.isConnected) startIdle()
+        showFace(face.shown)
+        scrollDown()
+      }
     } catch {
       // no idle loop yet; the next healthy recheck tries again
     } finally {
@@ -1013,24 +1018,36 @@ export function mount(doc, win, boot) {
     label.setAttribute('data-ask', 'face-label')
     label.textContent = TEXT.videoLabel
     el.append(box, label)
-    face = { el, idle, talk, idleSet: false }
+    face = { el, idle, talk, idleSet: false, shown: 'idle' }
     return face
   }
 
-  function fade(on) {
-    face.talk.style.opacity = on ? '1' : '0'
-    face.idle.style.opacity = on ? '0' : '1'
+  function showFace(name) {
+    face.shown = name
+    for (const n of ['idle', 'talk']) face[n].style.opacity = n === name ? '1' : '0'
+    face.el.hidden = name === 'idle' && idleUrl === null
   }
 
   function attachFace(ai) {
     const f = getFace()
-    ai.prepend(f.el)
-    fade(false)
+    if (ai.firstChild !== f.el) ai.prepend(f.el)
+    showFace('idle')
+    if (idleUrl !== null) startIdle()
+  }
+
+  function detachFace() {
+    if (!face) return
+    face.idle.pause()
+    face.el.remove()
+  }
+
+  function startIdle() {
+    const f = face
     if (!f.idleSet) {
       f.idle.src = idleUrl
       f.idleSet = true
     }
-    if (reducedMotion()) {
+    if (reducedMotion() || (v && v.fs.name === 'fallback')) {
       f.idle.pause()
       f.idle.currentTime = 0
     } else {
@@ -1197,7 +1214,7 @@ export function mount(doc, win, boot) {
         ui.setWaiting(true)
       }
     } else if (to === 'playing') {
-      fade(true)
+      showFace('talk')
       if (ui) {
         ui.setText(TEXT.stop)
         ui.setWaiting(false)
@@ -1212,7 +1229,7 @@ export function mount(doc, win, boot) {
       else pump(cur)
     } else if (to === 'idle') {
       face.talk.pause()
-      fade(false)
+      showFace('idle')
       cur.stalled = false
       cur.wantPlay = false
       if (ui) {
@@ -1225,7 +1242,7 @@ export function mount(doc, win, boot) {
       releaseMs(cur)
       face.idle.pause()
       face.idle.currentTime = 0
-      fade(false)
+      showFace('idle')
       win.clearTimeout(cur.deadline)
       cur.fetcher.stop()
       fetchers.delete(cur.fetcher)
@@ -1262,7 +1279,7 @@ export function mount(doc, win, boot) {
     if (face) {
       face.talk.pause()
       releaseMs(cur)
-      fade(false)
+      showFace('idle')
       face.el.remove()
     }
   }
@@ -1723,8 +1740,12 @@ export function mount(doc, win, boot) {
     primeIfAuto()
     foldGreeting()
     setBusy(true)
+    teardownVideo()
     const ai = addMsg('assistant')
-    ai.appendChild(dotsEl())
+    const dots = dotsEl()
+    ai.appendChild(dots)
+    if (wantVideo()) attachFace(ai)
+    scrollDown()
     let r = await api.answer({
       question,
       source,
@@ -1738,16 +1759,16 @@ export function mount(doc, win, boot) {
     })
     if (r.ok && typeof r.data?.answer !== 'string') r = { ok: false, error: 'failed' }
     if (!r.ok) {
+      detachFace()
       ai.textContent = errorMessage(r.error)
       scrollDown()
       setBusy(false)
       return
     }
     const answer = r.data.answer
-    teardownVideo()
     const words = answer.split(' ')
     let n = 0
-    ai.textContent = ''
+    dots.remove()
     const textNode = doc.createTextNode('')
     ai.appendChild(textNode)
 
@@ -1776,6 +1797,7 @@ export function mount(doc, win, boot) {
       }
     }
 
+    if (!(sid && isOpen && r.data.video === true && wantVideo())) detachFace()
     if (sid && isOpen) {
       entry = { id: sid, status: { state: 'pending', samples: 0, rate: null, audio_ms: 0, done: false }, rate: null, slices: [], held: 0, playedSent: false }
       latest = entry
