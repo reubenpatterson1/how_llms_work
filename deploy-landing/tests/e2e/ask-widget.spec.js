@@ -234,6 +234,39 @@ test('invite: button appears; opening narrows the deck and closing restores it',
   expect(await page.evaluate(() => document.body.style.marginRight)).toBe('')
 })
 
+test('open and resize set --llm-ask-right to the panel width; close removes it', async ({ page }) => {
+  const askRight = () => page.evaluate(() => document.documentElement.style.getPropertyValue('--llm-ask-right'))
+  await start(page)
+  expect(await askRight()).toBe('')
+  await openPanel(page)
+  expect(await askRight()).toBe(panelWidth(1280) + 'px')
+  await page.setViewportSize({ width: 1600, height: 720 })
+  await expect.poll(askRight).toBe(panelWidth(1600) + 'px')
+  await ask(page, 'close').click()
+  expect(await askRight()).toBe('')
+  await page.setViewportSize({ width: 1280, height: 720 })
+  await page.waitForTimeout(200)
+  expect(await askRight()).toBe('')
+})
+
+test('a no_ask slide closes the open panel and removes --llm-ask-right', async ({ page }) => {
+  await start(page)
+  await openPanel(page)
+  await page.click('#next')
+  await page.click('#next')
+  await expect(page.locator('#t')).toHaveText('Assessment')
+  await expect(ask(page, 'panel')).toBeHidden()
+  expect(await page.evaluate(() => document.documentElement.style.getPropertyValue('--llm-ask-right'))).toBe('')
+})
+
+test('the button sits 12px from the bottom unless the page sets --llm-ask-bottom', async ({ page }) => {
+  await start(page)
+  const bottom = () => ask(page, 'open').evaluate((el) => getComputedStyle(el).bottom)
+  expect(await bottom()).toBe('12px')
+  await page.evaluate(() => document.documentElement.style.setProperty('--llm-ask-bottom', '68px'))
+  expect(await bottom()).toBe('68px')
+})
+
 test('header, intro and placeholder texts are exact', async ({ page }) => {
   await start(page)
   await openPanel(page)
