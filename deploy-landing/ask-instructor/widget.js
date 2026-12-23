@@ -743,7 +743,7 @@ button.aq-mic:focus-visible{outline:calc(.2 * var(--u)) solid #9cc0ff;outline-of
 .aq-av.gone{display:none}
 button.aq-av{padding:0}
 .aq-pop{position:fixed;right:0;bottom:0;z-index:99998;border-width:0 0 0 1px}
-.aq-open{position:fixed;right:16px;bottom:12px;z-index:99998;background:#3b82f6;color:#fff;font:600 14px -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;padding:10px 16px;border:0;border-radius:999px;cursor:pointer}
+.aq-open{position:fixed;right:16px;bottom:var(--llm-ask-bottom,12px);z-index:99998;background:#3b82f6;color:#fff;font:600 14px -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;padding:10px 16px;border:0;border-radius:999px;cursor:pointer}
 button.aq-x{background:none;border:0;padding:0;cursor:pointer;font-family:inherit;line-height:1}
 .aq-greet{transition:max-height .6s ease,padding .6s ease,opacity .5s ease,visibility 0s}
 .aq-greet.tucked{visibility:hidden;transition:max-height .6s ease,padding .6s ease,opacity .5s ease,visibility 0s .6s}
@@ -1343,6 +1343,7 @@ export function mount(doc, win, boot) {
     panel.style.width = w + 'px'
     panel.style.setProperty('--u', w / 28 + 'px')
     doc.body.style.marginRight = w + 'px'
+    doc.documentElement.style.setProperty('--llm-ask-right', w + 'px')
   }
 
   function stopTracks(stream) {
@@ -2030,6 +2031,7 @@ export function mount(doc, win, boot) {
     isOpen = false
     stopRecheck()
     doc.body.style.marginRight = prevMargin
+    doc.documentElement.style.removeProperty('--llm-ask-right')
     panel.hidden = true
     openBtn.hidden = false
     if (focusOpen) openBtn.focus()
