@@ -24,6 +24,9 @@ export const LIMITS = {
   videoLimitMs: 60000,
   videoDeadlineMs: 5500,
   videoFadeMs: 150,
+  introEndMs: 4000,
+  introLoadMs: 1000,
+  introGraceMs: 1000,
 }
 
 export const VIDEO_MIME = 'video/mp4; codecs="avc1.4D401F, mp4a.40.2"'
@@ -194,6 +197,9 @@ export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeo
     videoIdle() {
       return call('/api/ask/video?idle=1', { headers: getHeaders, cache: 'no-store' }, LIMITS.videoTimeoutMs, 'binary')
     },
+    videoIntro(n) {
+      return call('/api/ask/video?intro=' + n, { headers: getHeaders, cache: 'no-store' }, LIMITS.videoTimeoutMs, 'binary')
+    },
     feedback(id, rating) {
       return call('/api/ask/feedback', {
         method: 'POST',
@@ -311,6 +317,57 @@ export function autoplaySetting(storage) {
       } catch {
         // storage unavailable; the in-session value still applies
       }
+    },
+  }
+}
+
+export function introDelay(clipMs, elapsedMs) {
+  return Math.max(0, LIMITS.introEndMs - clipMs - elapsedMs)
+}
+
+export function introRotation(storage, random = Math.random) {
+  const key = 'askIntroQueue'
+  let mem = null
+
+  function valid(q, count) {
+    return !!q && q.count === count && Array.isArray(q.left) && new Set(q.left).size === q.left.length &&
+      q.left.every((n) => Number.isInteger(n) && n >= 1 && n <= count)
+  }
+
+  function read() {
+    try {
+      return JSON.parse(storage.getItem(key)) || mem
+    } catch {
+      return mem
+    }
+  }
+
+  function save(q) {
+    mem = q
+    try {
+      storage.setItem(key, JSON.stringify(q))
+    } catch {
+      // storage unavailable; the in-session queue still applies
+    }
+  }
+
+  return {
+    peek(count) {
+      const q = read()
+      if (valid(q, count) && q.left.length > 0) return q.left[0]
+      const left = Array.from({ length: count }, (_, i) => i + 1)
+      for (let i = count - 1; i > 0; i--) {
+        const j = Math.floor(random() * (i + 1))
+        ;[left[i], left[j]] = [left[j], left[i]]
+      }
+      const last = q ? q.last : null
+      if (count > 1 && left[0] === last) [left[0], left[count - 1]] = [left[count - 1], left[0]]
+      save({ count, left, last })
+      return left[0]
+    },
+    played(n, count) {
+      const q = read()
+      save({ count, left: valid(q, count) ? q.left.filter((k) => k !== n) : [], last: n })
     },
   }
 }
