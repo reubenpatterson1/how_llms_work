@@ -1,6 +1,6 @@
 # Spoken intro before the video answer
 
-Date: 2026-12-23. Status: **draft, waiting for the owner's approval**. Size: small change. Base: `origin/main` at `b7a23d9`.
+Date: 2026-12-23. Status: **approved by the owner, including all six clips**. Size: small change. Base: `origin/main` at `b7a23d9`.
 
 ## Intent
 
@@ -23,20 +23,20 @@ The owner watched samples of 2 and chose long intros (about 4 s) built on "Let m
 5. Okay we can discuss this, let me walk through it with you at a high level.
 6. Let's dig into that one. Here's the high-level version, we can get into the details after if you want.
 
-The owner wrote lines 2-6 and approved line 1. They play in random order, and none repeats until all six have played. The browser remembers its place, so moving to another part doesn't restart the rotation. Clips of all six exist, 3.1-5.0 s each.
+The owner wrote lines 2-6 and approved line 1. They play in random order, and none repeats until all six have played. The browser remembers its place, so moving to another part doesn't restart the rotation. Clips of all six exist, 3.1-4.6 s each.
 
 ## What learners get
 
 - **On sending:** the silent face appears at once, above the usual dots, if video is available. If the reply has no video (off-topic, an error, video busy), the face goes away and the text shows as today.
 - **When the reply arrives with a video on its way, and auto-play is on:** an intro plays while the text appears. A clip shorter than 4 s starts late enough to end 4 s after the reply, when the answer is usually ready, so any leftover silence comes before the intro and not after it. For line 2 that is about 1 s. An off-topic question never gets an intro.
-- **Then the answer:** it starts when the intro ends. If it isn't ready, the silent face shows until it is. If it is ready early, it waits, so the intro is never cut off mid-word. For line 6, the longest, that wait is usually about 1 s.
+- **Then the answer:** it starts when the intro ends. If it isn't ready, the silent face shows until it is. If it is ready early, it waits, so the intro is never cut off mid-word. For line 6, the longest, that wait is usually about half a second.
 - **Stop, a new question, the mic or closing the panel** ends the intro at once. Stop also cancels auto-play for that answer.
 - **Auto-play off (the default, unchanged):** no intro and no sound until Listen is pressed.
 - The caption "AI-generated video of the instructor" stays on screen during the intro.
 
 ## How it works
 
-- **Clips:** made in advance with the live voice, face model and encoder settings, 3.1-5.0 s each. Several takes per line; the speech recognizer checks the words. **The owner approves all six before they go live.**
+- **Clips:** made in advance with the live voice, face model and encoder settings, 3.1-4.6 s each. Several takes per line; the speech recognizer checks the words. **The owner has approved all six.**
 - **Ask service:** keeps the clips in its private data folder, never in git or the public site folder. It serves them through the existing `/video` route, to the same invites as the silent loop, and `/me` says how many there are. With no clips there, the intro is skipped; that is also the off switch.
 - **Widget:** loads the silent loop, then one intro ahead of time (about 400 KB). A clip that hasn't loaded or won't play is skipped.
 - **Unchanged:** the video worker, the relay and the voice service.
