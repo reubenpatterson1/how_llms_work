@@ -1331,6 +1331,37 @@ function fakeMse() {
   }
 }
 
+// Orders play(), 'waiting', pause() and 'playing' on the talking video as Chrome does; add after fakeMse.
+const strictTalk = () => {
+  const P = HTMLMediaElement.prototype
+  const { play, pause } = P
+  let pending = []
+  let paused = true
+  let began = false
+  const talk = () => document.getElementById('llm-ask-host').shadowRoot.querySelector('[data-ask="face-talk"]')
+  const settle = () => {
+    if (paused || began || !window.__appends.length) return
+    began = true
+    pending.splice(0).forEach((p) => p.ok())
+    talk().dispatchEvent(new Event('playing'))
+  }
+  P.play = function () {
+    if (this.dataset.ask !== 'face-talk') return play.call(this)
+    window.__plays.push('face-talk')
+    paused = false
+    began = false
+    if (this.src) setTimeout(() => this.dispatchEvent(new Event('waiting')), 0)
+    setTimeout(settle, 20)
+    return new Promise((ok, no) => pending.push({ ok, no }))
+  }
+  P.pause = function () {
+    pause.call(this)
+    if (this.dataset.ask !== 'face-talk') return
+    paused = true
+    pending.splice(0).forEach((p) => p.no(new DOMException('interrupted', 'AbortError')))
+  }
+}
+
 function fakeNoMse() {
   delete window.MediaSource
   delete window.ManagedMediaSource
@@ -1485,7 +1516,7 @@ test('video: Stop returns to idle and sends nothing', async ({ page }) => {
 })
 
 test('video: auto-start on plays at ready and sends p=2', async ({ page }) => {
-  await page.addInitScript(fakeMse)
+  await page.addInitScript(fakeMse); await page.addInitScript(strictTalk)
   await autoOnInit(page)
   const rec = await start(page, vOpts({ video: vpending() }))
   await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
@@ -1496,7 +1527,8 @@ test('video: auto-start on plays at ready and sends p=2', async ({ page }) => {
   await expect(ask(page, 'listen')).toHaveText('Stop')
   await expect.poll(() => rec.vflags.length).toBe(1)
   expect(rec.vflags[0].endsWith('&p=2')).toBe(true)
-  expect(await talkCount(page)).toBeGreaterThanOrEqual(2)
+  expect(await talkCount(page)).toBe(2)
+  expect(rec.vflags.length).toBe(1)
   expect(await startsOf(page)).toBe(0); expect(pCount(rec)).toBe(0)
 })
 
@@ -1761,7 +1793,7 @@ test('video: waiting after everything is appended and done is a media error', as
   await ask(page, 'listen').click()
   await expect.poll(() => page.evaluate(() => window.__eos)).toBe(true)
   await page.evaluate(setTalkTime, 1.37)
-  await page.evaluate(() => window.__fire('waiting'))
+  await page.evaluate(() => { window.__fire('playing'); window.__fire('waiting') })
   await expect.poll(() => startsOf(page)).toBe(1)
   await expect.poll(() => rec.vflags.length).toBe(2)
   expect(rec.vflags[1].endsWith('&fb=media_error')).toBe(true)
@@ -1773,7 +1805,7 @@ test('video: after waiting, playback resumes only at 1.0 s buffered or when done
   await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
   await ask(page, 'listen').click()
   await expect.poll(() => vlist(page, '__appends')).toEqual([2000])
-  await page.evaluate(() => window.__fire('waiting'))
+  await page.evaluate(() => { window.__fire('playing'); window.__fire('waiting') })
   await expect(ask(page, 'listen').locator('.aq-dots')).toHaveCount(1)
   expect(await vlist(page, '__pauses')).toContain('face-talk')
   const n = await talkCount(page)
@@ -1988,3 +2020,21 @@ test('video: voice off at page load never re-arms video', async ({ page }) => {
   await typeQuestion(page, 'Why?'); await waitAnswered(page)
   expect(JSON.parse(rec.answer[0].postData()).video).not.toBe(true)
 })
+
+// ---- video: play log and start ----
+
+for (const [how, video] of [['auto', VREADY], ['click', VREADY]]) {
+  test(`video: a complete video starts once and is not a media error (${how})`, async ({ page }) => {
+    await page.addInitScript(fakeMse); await page.addInitScript(strictTalk)
+    if (how === 'auto') await autoOnInit(page)
+    else await page.addInitScript(audioSpy)
+    const rec = await start(page, vOpts({ video: [video] }))
+    await openPanel(page); await typeQuestion(page, 'Why?'); await waitAnswered(page)
+    if (how === 'click') await ask(page, 'listen').click()
+    await expect.poll(() => rec.vflags.length).toBe(1)
+    await page.waitForTimeout(500)
+    expect(rec.vflags.length).toBe(1)
+    expect(rec.vflags[0].endsWith(how === 'auto' ? '&p=2' : '&p=1')).toBe(true)
+    expect(await startsOf(page)).toBe(0)
+  })
+}

@@ -987,7 +987,7 @@ export function mount(doc, win, boot) {
     talk.style.opacity = '0'
     talk.addEventListener('waiting', () => {
       const cur = v
-      if (!cur || cur.fs.name !== 'playing') return
+      if (!cur || cur.fs.name !== 'playing' || !cur.started) return
       if (cur.vent.status.done && cur.next >= cur.vent.parts.length && !cur.appending) {
         dispatch('media-error')
         return
@@ -997,6 +997,9 @@ export function mount(doc, win, boot) {
       if (ui) ui.setWaiting(true)
       talk.pause()
       checkResume(cur)
+    })
+    talk.addEventListener('playing', () => {
+      if (v && v.fs.name === 'playing') v.started = true
     })
     talk.addEventListener('error', () => dispatch('media-error'))
     talk.addEventListener('ended', () => {
@@ -1061,6 +1064,7 @@ export function mount(doc, win, boot) {
     cur.next = 0
     cur.eos = false
     cur.stalled = false
+    cur.started = false
     cur.broken = false
     ms.addEventListener('sourceopen', () => {
       if (v !== cur || cur.ms !== ms || cur.sb) return
@@ -1270,7 +1274,7 @@ export function mount(doc, win, boot) {
     const cur = {
       ai, entry, vent, autoOn,
       fs: faceReducer({ name: 'hidden', ready: false }, 'video'),
-      fetcher: null, deadline: null, userStopped: false, how: 'click', wantPlay: false, stalled: false, played: false, flagged: false, autoTried: false,
+      fetcher: null, deadline: null, userStopped: false, how: 'click', wantPlay: false, stalled: false, played: false, flagged: false, autoTried: false, started: false,
       ms: null, sb: null, url: null, next: 0, appending: false, eos: false, broken: false,
     }
     v = cur
