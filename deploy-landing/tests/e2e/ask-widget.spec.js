@@ -2224,13 +2224,18 @@ for (const off of [false, true]) {
 for (const how of ['mic', 'question', 'close', 'quiz', 'older answer']) {
   test(`intro: ${how} stops it at once and the answer does not start`, async ({ page }) => {
     await introInit(page, () => { window.__introDur = 60 })
-    const rec = await start(page, iOpts({ answer: (n) => json({ ...(n === 1 ? VANS : VIDANS), speech_id: String(n).repeat(32) }) }))
+    const rec = await start(page, iOpts({ answer: (n) => json({ ...(n === 1 ? VANS : VIDANS), speech_id: String(n).repeat(32) }), speech: how === 'question' ? (k, r) => (r.status.at(-1).includes('1'.repeat(32)) || r.release ? READY3 : S('pending', 0, false)) : [READY3] }))
     await openPanel(page); await expect.poll(() => vlist(page, '__blobUrls').then((l) => l.length)).toBe(2)
     await typeQuestion(page, 'First?'); await waitAnswered(page)
     await ask(page, 'listen').click(); await expect(ask(page, 'listen')).toHaveText('Listen')
     await typeQuestion(page, 'Why?'); await expect.poll(() => opacity(page, 'face-intro')).toBe('1')
     await waitAnswered(page, 2)
     const n = await startsOf(page)
+    if (how === 'question') {
+      // the interrupted answer is '2', the new one '3': only the interrupted one is ever released
+      await page.route(/\/api\/ask\/speech\?id=/, (route) => (route.request().url().includes('3'.repeat(32)) ? route.fulfill(json(S('pending', 0, false))) : route.fallback()))
+      await page.route(/\/api\/ask\/video\?id=/, (route) => (route.request().url().includes('3'.repeat(32)) ? route.fulfill(json(VS('pending', 0, false))) : route.fallback()))
+    }
     if (how === 'mic') { await pressMic(page); await page.mouse.up() }
     if (how === 'question') await typeQuestion(page, 'Next?')
     if (how === 'close') await ask(page, 'close').click()
@@ -2238,7 +2243,8 @@ for (const how of ['mic', 'question', 'close', 'quiz', 'older answer']) {
     if (how === 'older answer') await ask(page, 'listen').first().click()
     expect((await vlist(page, '__pauses')).includes('face-intro')).toBe(true)
     if (how !== 'question') expect(await opacity(page, 'face-intro')).toBe('0')
-    if (how !== 'question') rec.release = true
+    if (how === 'question') await expect.poll(() => rec.answer.length).toBe(3)
+    rec.release = true
     await page.waitForTimeout(900)
     expect(await vlist(page, '__appends')).toEqual([])
     expect(await startsOf(page)).toBe(how === 'older answer' ? n + 1 : n)
@@ -2253,8 +2259,50 @@ test('intro: the kill switch stops it at once', async ({ page }) => {
   await typeQuestion(page, 'Why?'); await expect.poll(() => opacity(page, 'face-intro')).toBe('1')
   await waitAnswered(page)
   await meTick(page, rec, 2)
-  await expect(ask(page, 'face')).toHaveCount(0); await expect(ask(page, 'listen')).toHaveText('Listen')
-  expect(await startsOf(page)).toBe(0); expect(rec.intros.length).toBe(1)
+  await expect(ask(page, 'face')).toHaveCount(0); await expect(ask(page, 'listen')).toHaveText('Stop')
+  expect(await startsOf(page)).toBe(1); expect(rec.intros.length).toBe(1)
+})
+
+test('intro: Stop, then video is switched off before the speech is ready: nothing plays', async ({ page }) => {
+  await page.clock.install()
+  await introInit(page, () => { window.__introDur = 60 })
+  const rec = await start(page, iOpts({ me: (n) => json(n === 1 ? IVID : { ...IVID, video: false, video_enabled: false, intros: 0 }), speech: pendingUntilRelease() }))
+  await openPanel(page); await expect.poll(() => vlist(page, '__blobUrls').then((l) => l.length)).toBe(2)
+  await page.clock.runFor(25000)   // the recheck is then due before the pending speech times out
+  await typeQuestion(page, 'Why?'); await expect.poll(() => opacity(page, 'face-intro')).toBe('1')
+  await waitAnswered(page)
+  await ask(page, 'listen').click()
+  await page.clock.runFor(6000)
+  await expect.poll(() => rec.me.length).toBe(2)
+  await expect(ask(page, 'face')).toHaveCount(0)
+  rec.release = true
+  await expect(ask(page, 'listen')).toHaveText('Listen'); await page.waitForTimeout(800)
+  expect(await startsOf(page)).toBe(0); expect(await vlist(page, '__appends')).toEqual([])
+})
+
+test('intro: speech that fails before the clip starts means no intro', async ({ page }) => {
+  await introInit(page, () => { window.__introDur = 3 })
+  const rec = await start(page, iOpts({ speech: [S('off', 0, true)] }))
+  await openPanel(page); await expect.poll(() => vlist(page, '__blobUrls').then((l) => l.length)).toBe(2)
+  await typeQuestion(page, 'Why?')
+  const introPlays = async () => (await vlist(page, '__plays')).filter((p) => p === 'face-intro').length
+  const primed = await introPlays()
+  await page.waitForTimeout(2000)
+  expect(rec.status.length).toBeGreaterThan(0)
+  expect(await introPlays()).toBe(primed); expect(await opacity(page, 'face-intro')).toBe('0')
+  await expect(ask(page, 'listen')).toHaveCount(0)
+})
+
+test('intro: plays then the answer, with real play/waiting ordering', async ({ page }) => {
+  await introInit(page, strictTalk)
+  const rec = await intoIntro(page)
+  rec.release = true
+  await expect.poll(() => rec.vchunks.length).toBe(1)
+  await fire(page, 'ended')
+  await expect.poll(() => rec.vflags.length).toBe(1)
+  await page.waitForTimeout(500)
+  expect(rec.vflags.length).toBe(1); expect(rec.vflags[0].endsWith('&p=2')).toBe(true); expect(rec.vflags[0]).not.toContain('fb=')
+  expect(await startsOf(page)).toBe(0)
 })
 
 test('intro: a clip that never ends lets the answer start 1 s after its length', async ({ page }) => {

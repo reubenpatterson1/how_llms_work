@@ -1175,7 +1175,7 @@ export function mount(doc, win, boot) {
 
   function playIntro(cur, ms) {
     const it = cur.intro
-    if (!mayAuto(cur)) {
+    if (!mayAuto(cur) || cur.entry.status.state === 'off') {
       dropIntro(cur)
       return
     }
@@ -1511,7 +1511,7 @@ export function mount(doc, win, boot) {
   function stopAll() {
     player.stop()
     if (v) {
-      if (introPlaying(v) || v.fs.name === 'preparing' || v.fs.name === 'playing') v.userStopped = true
+      if (introPlaying(v) || v.fs.name === 'preparing' || v.fs.name === 'playing') v.userStopped = v.entry.stopped = true
       dropIntro(v)
       face.talk.pause()
       dispatch('stop')
@@ -1525,7 +1525,7 @@ export function mount(doc, win, boot) {
     if (cur && ui && (cur.fs.name === 'playing' || cur.fs.name === 'preparing')) {
       const from = cur.fs.name === 'playing' && cur.entry.rate ? fallbackSample(face.talk.currentTime, cur.entry.rate) : 0
       resume = { entry: cur.entry, how: cur.how, from }
-    }
+    } else if (introPlaying(cur) && cur.entry.status.state === 'ready' && mayAuto(cur)) resume = { entry: cur.entry, how: 'auto', from: 0 }
     if (idleUrl) {
       win.URL.revokeObjectURL(idleUrl)
       idleUrl = null
@@ -1983,7 +1983,7 @@ export function mount(doc, win, boot) {
         tryVideoAuto(v)
         return
       }
-      if (autoOn && auto.get() && isOpen && player.running && player.playingId === null && entry === latest && !entry.playedSent && !micBusy()) {
+      if (autoOn && !entry.stopped && auto.get() && isOpen && player.running && player.playingId === null && entry === latest && !entry.playedSent && !micBusy()) {
         const ui = ensureVoiceRow(ai, entry)
         player.play(entry, ui, 'auto')
       } else {
