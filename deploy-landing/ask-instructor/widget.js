@@ -24,6 +24,9 @@ export const LIMITS = {
   videoLimitMs: 60000,
   videoDeadlineMs: 5500,
   videoFadeMs: 150,
+  introEndMs: 4000,
+  introLoadMs: 1000,
+  introGraceMs: 1000,
 }
 
 export const VIDEO_MIME = 'video/mp4; codecs="avc1.4D401F, mp4a.40.2"'
@@ -194,6 +197,9 @@ export function createApi({ fetch, invite, module, timeoutMs = LIMITS.replyTimeo
     videoIdle() {
       return call('/api/ask/video?idle=1', { headers: getHeaders, cache: 'no-store' }, LIMITS.videoTimeoutMs, 'binary')
     },
+    videoIntro(n) {
+      return call('/api/ask/video?intro=' + n, { headers: getHeaders, cache: 'no-store' }, LIMITS.videoTimeoutMs, 'binary')
+    },
     feedback(id, rating) {
       return call('/api/ask/feedback', {
         method: 'POST',
@@ -311,6 +317,57 @@ export function autoplaySetting(storage) {
       } catch {
         // storage unavailable; the in-session value still applies
       }
+    },
+  }
+}
+
+export function introDelay(clipMs, elapsedMs) {
+  return Math.max(0, LIMITS.introEndMs - clipMs - elapsedMs)
+}
+
+export function introRotation(storage, random = Math.random) {
+  const key = 'askIntroQueue'
+  let mem = null
+
+  function valid(q, count) {
+    return !!q && q.count === count && Array.isArray(q.left) && new Set(q.left).size === q.left.length &&
+      q.left.every((n) => Number.isInteger(n) && n >= 1 && n <= count)
+  }
+
+  function read() {
+    try {
+      return JSON.parse(storage.getItem(key)) || mem
+    } catch {
+      return mem
+    }
+  }
+
+  function save(q) {
+    mem = q
+    try {
+      storage.setItem(key, JSON.stringify(q))
+    } catch {
+      // storage unavailable; the in-session queue still applies
+    }
+  }
+
+  return {
+    peek(count) {
+      const q = read()
+      if (valid(q, count) && q.left.length > 0) return q.left[0]
+      const left = Array.from({ length: count }, (_, i) => i + 1)
+      for (let i = count - 1; i > 0; i--) {
+        const j = Math.floor(random() * (i + 1))
+        ;[left[i], left[j]] = [left[j], left[i]]
+      }
+      const last = q ? q.last : null
+      if (count > 1 && left[0] === last) [left[0], left[count - 1]] = [left[count - 1], left[0]]
+      save({ count, left, last })
+      return left[0]
+    },
+    played(n, count) {
+      const q = read()
+      save({ count, left: valid(q, count) ? q.left.filter((k) => k !== n) : [], last: n })
     },
   }
 }
@@ -765,6 +822,7 @@ button.aq-chip{font-family:inherit;cursor:pointer}
 .aq-listen .aq-dots{margin-left:calc(.3 * var(--u))}
 .aq-auto{margin:0 auto;display:flex;align-items:center;gap:calc(.3 * var(--u));font-size:calc(.7 * var(--u));color:#8fa0bd}
 .aq-face{width:min(320px,100%);margin-bottom:calc(.55 * var(--u))}
+.aq-ai:has(> .aq-face:not([hidden])){width:100%}
 .aq-fbox{position:relative;width:100%;aspect-ratio:1}
 .aq-fbox video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;border-radius:calc(.8 * var(--u));transition:opacity 150ms}
 .aq-fcap{font-size:calc(.75 * var(--u));color:#9cc0ff;text-align:center;margin-top:calc(.2 * var(--u))}
@@ -907,9 +965,15 @@ export function mount(doc, win, boot) {
     if (!auto.get()) return
     if (me.voice === true) player.prime()
     if (wantVideo()) {
-      const talk = getFace().talk
-      playQuiet(talk)
-      talk.pause()
+      const { intro, talk } = getFace()
+      if (intro.hasAttribute('src')) {
+        intro.removeAttribute('src')
+        intro.load()
+      }
+      for (const el of [intro, talk]) {
+        playQuiet(el)
+        el.pause()
+      }
     }
   }
 
@@ -925,9 +989,12 @@ export function mount(doc, win, boot) {
   let closing = false
   let videoOn = videoEnabled(me) && me.voice === true
   let idleBusy = false
+  const rotation = introRotation(storage)
+  let introClip = null
+  let introBusy = false
 
   function wantVideo() {
-    return me.video === true && idleUrl !== null && videoSupported(win)
+    return me.video === true && videoSupported(win)
   }
 
   function reducedMotion() {
@@ -954,11 +1021,32 @@ export function mount(doc, win, boot) {
       const r = await api.videoIdle()
       if (!(r.ok && r.data && r.data.byteLength > 0) || !videoOn || idleUrl !== null) return
       idleUrl = win.URL.createObjectURL(new win.Blob([r.data], { type: 'video/mp4' }))
-      if (face) face.idleSet = false
+      if (face) {
+        face.idleSet = false
+        if (face.el.isConnected) startIdle()
+        showFace(face.shown)
+        scrollDown()
+      }
     } catch {
       // no idle loop yet; the next healthy recheck tries again
     } finally {
       idleBusy = false
+    }
+    loadIntro()
+  }
+
+  async function loadIntro() {
+    if (introBusy || introClip || !videoOn || !videoSupported(win) || !auto.get() || !(me.intros > 0)) return
+    introBusy = true
+    const n = rotation.peek(me.intros)
+    try {
+      const r = await api.videoIntro(n)
+      if (r.ok && r.data && r.data.byteLength > 0) introClip = { n, url: win.URL.createObjectURL(new win.Blob([r.data], { type: 'video/mp4' })) }
+      else if (r.error === 'gone') rotation.played(n, me.intros)
+    } catch {
+      // no clip yet; the next question tries again
+    } finally {
+      introBusy = false
     }
   }
 
@@ -978,6 +1066,16 @@ export function mount(doc, win, boot) {
     idle.playsInline = true
     idle.style.opacity = '1'
     idle.addEventListener('error', () => {})
+    const intro = doc.createElement('video')
+    intro.setAttribute('data-ask', 'face-intro')
+    intro.setAttribute('aria-label', TEXT.videoLabel)
+    intro.setAttribute('playsinline', '')
+    intro.playsInline = true
+    intro.preload = 'auto'
+    intro.disableRemotePlayback = true
+    intro.style.opacity = '0'
+    intro.addEventListener('loadedmetadata', () => armIntro())
+    for (const name of ['ended', 'error']) intro.addEventListener(name, () => finishIntro(v))
     const talk = doc.createElement('video')
     talk.setAttribute('data-ask', 'face-talk')
     talk.setAttribute('aria-label', TEXT.videoLabel)
@@ -987,7 +1085,7 @@ export function mount(doc, win, boot) {
     talk.style.opacity = '0'
     talk.addEventListener('waiting', () => {
       const cur = v
-      if (!cur || cur.fs.name !== 'playing') return
+      if (!cur || cur.fs.name !== 'playing' || !cur.started) return
       if (cur.vent.status.done && cur.next >= cur.vent.parts.length && !cur.appending) {
         dispatch('media-error')
         return
@@ -998,41 +1096,133 @@ export function mount(doc, win, boot) {
       talk.pause()
       checkResume(cur)
     })
+    talk.addEventListener('playing', () => {
+      if (v && v.fs.name === 'playing') v.started = true
+    })
     talk.addEventListener('error', () => dispatch('media-error'))
     talk.addEventListener('ended', () => {
       const cur = v
       if (!cur || cur.fs.name !== 'playing') return
       dispatch(talk.currentTime * 1000 < cur.entry.status.audio_ms - 500 ? 'media-error' : 'ended')
     })
-    box.append(idle, talk)
+    box.append(idle, intro, talk)
     const label = doc.createElement('div')
     label.className = 'aq-fcap'
     label.setAttribute('data-ask', 'face-label')
     label.textContent = TEXT.videoLabel
     el.append(box, label)
-    face = { el, idle, talk, idleSet: false }
+    face = { el, idle, intro, talk, idleSet: false, shown: 'idle' }
     return face
   }
 
-  function fade(on) {
-    face.talk.style.opacity = on ? '1' : '0'
-    face.idle.style.opacity = on ? '0' : '1'
+  function showFace(name) {
+    face.shown = name
+    for (const n of ['idle', 'intro', 'talk']) face[n].style.opacity = n === name ? '1' : '0'
+    face.el.hidden = name === 'idle' && idleUrl === null
   }
 
   function attachFace(ai) {
     const f = getFace()
-    ai.prepend(f.el)
-    fade(false)
+    if (ai.firstChild !== f.el) ai.prepend(f.el)
+    showFace('idle')
+    if (idleUrl !== null) startIdle()
+  }
+
+  function detachFace() {
+    if (!face) return
+    face.idle.pause()
+    face.el.remove()
+  }
+
+  function startIdle() {
+    const f = face
     if (!f.idleSet) {
       f.idle.src = idleUrl
       f.idleSet = true
     }
-    if (reducedMotion()) {
+    if (reducedMotion() || (v && v.fs.name === 'fallback')) {
       f.idle.pause()
       f.idle.currentTime = 0
     } else {
       playQuiet(f.idle)
     }
+  }
+
+  // ---- spoken intro (cur.intro: null, or { clip, phase: 'loading' | 'waiting' | 'playing', at, timer }) ----
+
+  function introPlaying(cur) {
+    return !!cur && cur.intro !== null && cur.intro.phase === 'playing'
+  }
+
+  function startIntro(cur) {
+    if (!introClip || !mayAuto(cur)) return
+    cur.intro = { clip: introClip, phase: 'loading', at: Date.now(), timer: win.setTimeout(() => finishIntro(cur), LIMITS.introLoadMs) }
+    face.intro.src = introClip.url
+  }
+
+  function armIntro() {
+    const cur = v
+    const it = cur && cur.intro
+    if (!it || it.phase !== 'loading') return
+    const ms = face.intro.duration * 1000
+    if (!(ms > 0 && ms < Infinity)) {
+      finishIntro(cur)
+      return
+    }
+    it.phase = 'waiting'
+    win.clearTimeout(it.timer)
+    it.timer = win.setTimeout(() => playIntro(cur, ms), introDelay(ms, Date.now() - it.at))
+  }
+
+  function playIntro(cur, ms) {
+    const it = cur.intro
+    if (!mayAuto(cur) || cur.entry.status.state === 'off') {
+      dropIntro(cur)
+      return
+    }
+    it.phase = 'playing'
+    it.timer = win.setTimeout(() => finishIntro(cur), ms + LIMITS.introGraceMs)
+    spendIntro(it)
+    ensureVoiceRow(cur.ai, cur.entry).setText(TEXT.stop)
+    showFace('intro')
+    let p = null
+    try {
+      p = face.intro.play()
+    } catch {
+      finishIntro(cur)
+    }
+    if (p && typeof p.catch === 'function') p.catch(() => { if (cur.intro === it) finishIntro(cur) })
+  }
+
+  function dropIntro(cur, bad) {
+    const it = cur.intro
+    if (!it) return
+    const played = it.phase === 'playing'
+    cur.intro = null
+    win.clearTimeout(it.timer)
+    face.intro.pause()
+    if (bad && !played) spendIntro(it)
+    if (played) {
+      showFace('idle')
+      if (cur.entry.status.state === 'ready') voiceUi.get(cur.ai).setText(TEXT.listen)
+      else dropVoiceRow(cur.ai)
+    }
+    if (introClip !== it.clip) {
+      win.URL.revokeObjectURL(it.clip.url)
+      loadIntro()
+    }
+  }
+
+  function spendIntro(it) {
+    rotation.played(it.clip.n, me.intros)
+    introClip = null
+  }
+
+  function finishIntro(cur) {
+    if (!cur || v !== cur || !cur.intro) return
+    dropIntro(cur, true)
+    if (cur.fs.name === 'fallback') fallbackAuto(cur)
+    else tryVideoAuto(cur)
   }
 
   function flag(cur, extra) {
@@ -1061,6 +1251,7 @@ export function mount(doc, win, boot) {
     cur.next = 0
     cur.eos = false
     cur.stalled = false
+    cur.started = false
     cur.broken = false
     ms.addEventListener('sourceopen', () => {
       if (v !== cur || cur.ms !== ms || cur.sb) return
@@ -1121,9 +1312,19 @@ export function mount(doc, win, boot) {
     playQuiet(face.talk)
   }
 
-  function autoOk(cur) {
+  function mayAuto(cur) {
     const e = cur.entry
-    return cur.autoOn && auto.get() && isOpen && !closing && !cur.userStopped && player.running && player.playingId === null && v === cur && e === latest && !e.playedSent && !cur.played && !micBusy() && e.status.state === 'ready'
+    return cur.autoOn && auto.get() && isOpen && !closing && !cur.userStopped && player.running && player.playingId === null && v === cur && e === latest && !e.playedSent && !cur.played && !micBusy()
+  }
+
+  function autoOk(cur) {
+    return !introPlaying(cur) && cur.entry.status.state === 'ready' && mayAuto(cur)
+  }
+
+  function fallbackAuto(cur) {
+    if (!autoOk(cur)) return
+    cur.how = 'auto'
+    player.play(cur.entry, ensureVoiceRow(cur.ai, cur.entry), 'auto')
   }
 
   function autoPlayed(cur) {
@@ -1134,6 +1335,7 @@ export function mount(doc, win, boot) {
 
   function tryVideoAuto(cur) {
     if (v !== cur || cur.autoTried || cur.fs.name !== 'idle' || !cur.fs.ready || !autoOk(cur)) return
+    dropIntro(cur)
     cur.autoTried = true
     cur.how = 'auto'
     cur.wantPlay = true
@@ -1193,7 +1395,7 @@ export function mount(doc, win, boot) {
         ui.setWaiting(true)
       }
     } else if (to === 'playing') {
-      fade(true)
+      showFace('talk')
       if (ui) {
         ui.setText(TEXT.stop)
         ui.setWaiting(false)
@@ -1208,7 +1410,7 @@ export function mount(doc, win, boot) {
       else pump(cur)
     } else if (to === 'idle') {
       face.talk.pause()
-      fade(false)
+      showFace('idle')
       cur.stalled = false
       cur.wantPlay = false
       if (ui) {
@@ -1221,12 +1423,15 @@ export function mount(doc, win, boot) {
       releaseMs(cur)
       face.idle.pause()
       face.idle.currentTime = 0
-      fade(false)
+      if (!introPlaying(cur)) {
+        dropIntro(cur)
+        showFace('idle')
+      }
       win.clearTimeout(cur.deadline)
       cur.fetcher.stop()
       fetchers.delete(cur.fetcher)
       cur.stalled = false
-      if (ui) {
+      if (ui && !introPlaying(cur)) {
         ui.setText(TEXT.listen)
         ui.setWaiting(false)
       }
@@ -1234,9 +1439,8 @@ export function mount(doc, win, boot) {
       else if (ev === 'media-error' && !(cur.vent.truncated && cur.next >= cur.vent.parts.length)) flag(cur, { fb: 'media_error' })
       if (cur.wantPlay && ui) {
         player.play(cur.entry, ui, cur.how, fromSample)
-      } else if (ev !== 'media-error' && autoOk(cur)) {
-        cur.how = 'auto'
-        player.play(cur.entry, ensureVoiceRow(cur.ai, cur.entry), 'auto')
+      } else if (ev !== 'media-error') {
+        fallbackAuto(cur)
       }
     } else if (to === 'hidden') {
       teardownVideo()
@@ -1246,6 +1450,7 @@ export function mount(doc, win, boot) {
   function teardownVideo() {
     const cur = v
     if (!cur) return
+    dropIntro(cur)
     v = null
     win.clearTimeout(cur.deadline)
     cur.fetcher.stop()
@@ -1258,7 +1463,7 @@ export function mount(doc, win, boot) {
     if (face) {
       face.talk.pause()
       releaseMs(cur)
-      fade(false)
+      showFace('idle')
       face.el.remove()
     }
   }
@@ -1270,7 +1475,7 @@ export function mount(doc, win, boot) {
     const cur = {
       ai, entry, vent, autoOn,
       fs: faceReducer({ name: 'hidden', ready: false }, 'video'),
-      fetcher: null, deadline: null, userStopped: false, how: 'click', wantPlay: false, stalled: false, played: false, flagged: false, autoTried: false,
+      fetcher: null, deadline: null, userStopped: false, how: 'click', wantPlay: false, stalled: false, played: false, flagged: false, autoTried: false, started: false, intro: null,
       ms: null, sb: null, url: null, next: 0, appending: false, eos: false, broken: false,
     }
     v = cur
@@ -1285,6 +1490,7 @@ export function mount(doc, win, boot) {
       now: Date.now,
     })
     fetchers.add(cur.fetcher)
+    startIntro(cur)
   }
 
   function videoListen(cur) {
@@ -1293,6 +1499,7 @@ export function mount(doc, win, boot) {
       stopAll()
       return
     }
+    dropIntro(cur)
     player.stop()
     player.prime()
     cur.how = 'click'
@@ -1305,7 +1512,8 @@ export function mount(doc, win, boot) {
   function stopAll() {
     player.stop()
     if (v) {
-      if (v.fs.name === 'preparing' || v.fs.name === 'playing') v.userStopped = true
+      if (introPlaying(v) || v.fs.name === 'preparing' || v.fs.name === 'playing') v.userStopped = v.entry.stopped = true
+      dropIntro(v)
       face.talk.pause()
       dispatch('stop')
     }
@@ -1318,7 +1526,7 @@ export function mount(doc, win, boot) {
     if (cur && ui && (cur.fs.name === 'playing' || cur.fs.name === 'preparing')) {
       const from = cur.fs.name === 'playing' && cur.entry.rate ? fallbackSample(face.talk.currentTime, cur.entry.rate) : 0
       resume = { entry: cur.entry, how: cur.how, from }
-    }
+    } else if (introPlaying(cur) && cur.entry.status.state === 'ready' && mayAuto(cur)) resume = { entry: cur.entry, how: 'auto', from: 0 }
     if (idleUrl) {
       win.URL.revokeObjectURL(idleUrl)
       idleUrl = null
@@ -1362,7 +1570,10 @@ export function mount(doc, win, boot) {
       box.type = 'checkbox'
       box.setAttribute('data-ask', 'autoplay')
       box.checked = auto.get()
-      box.addEventListener('change', () => auto.set(box.checked))
+      box.addEventListener('change', () => {
+        auto.set(box.checked)
+        loadIntro()
+      })
       label.append(box, ' ' + TEXT.autoplay)
       el.after(label)
     }
@@ -1719,8 +1930,13 @@ export function mount(doc, win, boot) {
     primeIfAuto()
     foldGreeting()
     setBusy(true)
+    teardownVideo()
+    loadIntro()
     const ai = addMsg('assistant')
-    ai.appendChild(dotsEl())
+    const dots = dotsEl()
+    ai.appendChild(dots)
+    if (wantVideo()) attachFace(ai)
+    scrollDown()
     let r = await api.answer({
       question,
       source,
@@ -1734,16 +1950,16 @@ export function mount(doc, win, boot) {
     })
     if (r.ok && typeof r.data?.answer !== 'string') r = { ok: false, error: 'failed' }
     if (!r.ok) {
+      detachFace()
       ai.textContent = errorMessage(r.error)
       scrollDown()
       setBusy(false)
       return
     }
     const answer = r.data.answer
-    teardownVideo()
     const words = answer.split(' ')
     let n = 0
-    ai.textContent = ''
+    dots.remove()
     const textNode = doc.createTextNode('')
     ai.appendChild(textNode)
 
@@ -1758,13 +1974,17 @@ export function mount(doc, win, boot) {
 
     function onReady() {
       if (entry.dropped) return
-      if (v && v.entry === entry && v.fs.name !== 'fallback') {
-        startDeadline(v)
+      if (v && v.entry === entry) {
         maybeListen()
+        if (v.fs.name === 'fallback') {
+          fallbackAuto(v)
+          return
+        }
+        startDeadline(v)
         tryVideoAuto(v)
         return
       }
-      if (autoOn && auto.get() && isOpen && player.running && player.playingId === null && entry === latest && !entry.playedSent && !micBusy()) {
+      if (autoOn && !entry.stopped && auto.get() && isOpen && player.running && player.playingId === null && entry === latest && !entry.playedSent && !micBusy()) {
         const ui = ensureVoiceRow(ai, entry)
         player.play(entry, ui, 'auto')
       } else {
@@ -1772,6 +1992,7 @@ export function mount(doc, win, boot) {
       }
     }
 
+    if (!(sid && isOpen && r.data.video === true && wantVideo())) detachFace()
     if (sid && isOpen) {
       entry = { id: sid, status: { state: 'pending', samples: 0, rate: null, audio_ms: 0, done: false }, rate: null, slices: [], held: 0, playedSent: false }
       latest = entry
@@ -1842,6 +2063,13 @@ export function mount(doc, win, boot) {
 
   const voiceUi = new WeakMap()
 
+  function dropVoiceRow(ai) {
+    voiceUi.delete(ai)
+    for (const el of ai.querySelectorAll('[data-ask="listen"],[data-ask="voice-label"]')) el.remove()
+    const box = ai.querySelector('.aq-thumbs')
+    if (box && !box.firstChild) box.remove()
+  }
+
   function ensureVoiceRow(ai, entry) {
     if (voiceUi.has(ai)) return voiceUi.get(ai)
     const box = thumbsRow(ai)
@@ -1868,14 +2096,11 @@ export function mount(doc, win, boot) {
       },
     }
     btn.addEventListener('click', () => {
-      if (v && v.entry === entry && v.fs.name !== 'fallback') videoListen(v)
+      if (v && v.entry === entry && introPlaying(v)) stopAll()
+      else if (v && v.entry === entry && v.fs.name !== 'fallback') videoListen(v)
       else if (player.playingId === entry.id) player.stop()
       else {
-        if (v && (v.fs.name === 'preparing' || v.fs.name === 'playing')) {
-          v.userStopped = true
-          face.talk.pause()
-          dispatch('stop')
-        }
+        stopAll()
         player.play(entry, ui, 'click')
       }
     })

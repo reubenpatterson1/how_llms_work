@@ -138,10 +138,12 @@ def create_app(deps: Deps) -> Flask:
             except Exception as exc:
                 log.warning("voice available_for failed: %s", type(exc).__name__)
         video_ok = video_enabled = False
+        intros = 0
         if deps.video is not None:
             try:
                 video_enabled = bool(deps.video.enabled_for(inv))
                 video_ok = bool(deps.video.available_for(inv))
+                intros = deps.video.intro_count(inv)
             except Exception as exc:
                 log.warning("video available_for failed: %s", type(exc).__name__)
         return jsonify({"allowed": True, "ready": deps.gemma.ready(),
@@ -149,7 +151,7 @@ def create_app(deps: Deps) -> Flask:
                         "label": label, "no_ask": no_ask,
                         "cross_part": bool(deps.settings.router and len(rt.packs) > 1),
                         "has_pack": pack is not None,
-                        "voice": voice_ok, "video": video_ok, "video_enabled": video_enabled})
+                        "voice": voice_ok, "video": video_ok, "video_enabled": video_enabled, "intros": intros})
 
     @app.post("/transcribe")
     def transcribe():
@@ -391,6 +393,12 @@ def create_app(deps: Deps) -> Flask:
             return _error("gone", 404)
         if request.args.get("idle") == "1":
             data = deps.video.idle_for(inv)
+            if data is None:
+                return _error("gone", 404)
+            return Response(data, mimetype="video/mp4")
+        intro = request.args.get("intro")
+        if intro is not None:
+            data = deps.video.intro_for(inv, int(intro)) if re.fullmatch(r"[1-9][0-9]?", intro) else None
             if data is None:
                 return _error("gone", 404)
             return Response(data, mimetype="video/mp4")

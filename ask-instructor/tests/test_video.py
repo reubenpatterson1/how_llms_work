@@ -385,6 +385,28 @@ def test_idle_cache_and_retry_interval():
     clk.t += 1000; assert s.idle_for(OWN) == b"MP4DATA" and cl.idle_calls == 2 and s.idle_for(ANA) is None
 
 
+# ---- spoken intros ----
+
+def test_load_intros_consecutive_from_one(tmp_path, caplog):
+    assert V.load_intros(tmp_path / "none") == []
+    for name, data in [("1.mp4", b"one"), ("2.mp4", b"two"), ("4.mp4", b"four"), ("notes.txt", b"x")]: (tmp_path / name).write_bytes(data)
+    assert V.load_intros(tmp_path) == [b"one", b"two"]                        # 3 is missing: 4 is not reached
+    (tmp_path / "3.mp4").write_bytes(b"x" * V.IDLE_MAX); assert len(V.load_intros(tmp_path)) == 4
+    with caplog.at_level(logging.WARNING, logger="ask_service"):
+        (tmp_path / "3.mp4").write_bytes(b"x" * (V.IDLE_MAX + 1)); assert V.load_intros(tmp_path) == [b"one", b"two"]
+        (tmp_path / "2.mp4").write_bytes(b""); assert V.load_intros(tmp_path) == [b"one"]
+        (tmp_path / "1.mp4").unlink(); (tmp_path / "1.mp4").mkdir(); assert V.load_intros(tmp_path) == []
+    assert [r.getMessage() for r in caplog.records] == ["intro clip 3.mp4 is empty or over 1048576 bytes",
+        "intro clip 2.mp4 is empty or over 1048576 bytes", "intro clip 1.mp4 unreadable: IsADirectoryError"]
+
+def test_intros_follow_enabled_for():
+    s, _, vo, cl, _, _ = mk("owner"); assert s.intro_count(OWN) == 0 and s.intro_for(OWN, 1) is None
+    s.intros = [b"one", b"two"]; cl.ok = vo.avail = False                     # health does not matter
+    assert (s.intro_count(OWN), s.intro_count(ANA)) == (2, 0)
+    assert [s.intro_for(OWN, n) for n in (0, 1, 2, 3, -1)] == [None, b"one", b"two", None, None]
+    assert s.intro_for(ANA, 1) is None
+
+
 # ---- worker client ----
 
 def vresp(body=b"", status=200, ctype="application/octet-stream", fmt="fmp4_framed", mime=MIME):
@@ -533,7 +555,9 @@ def test_build_video_refusals(tmp_path, caplog):
     svc = build_video(good, vo, db)
     assert isinstance(svc, VideoService) and vo.listener is svc and svc.mode == "1" and svc.key == KEY
     assert isinstance(svc.client, VideoClient) and svc.client.base == "https://video.test:8460"
-    assert svc.client.cert_path == d / "video" / "cert.pem"
+    assert svc.client.cert_path == d / "video" / "cert.pem" and svc.intros == []
+    (d / "video" / "intro").mkdir(); (d / "video" / "intro" / "1.mp4").write_bytes(b"one")
+    assert build_video(good, vo, db).intros == [b"one"]
 
 
 def test_build_video_unreadable_key_is_a_clear_refusal(tmp_path, caplog, monkeypatch):

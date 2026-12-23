@@ -37,7 +37,7 @@ def test_key_required(client):
 def test_me(client):
     j = client.get("/me?module=part4", headers=H).get_json()
     assert j == {"allowed": True, "ready": True, "widget": "/ask-instructor/widget.js?v=1",
-                 "label": "Module 4", "no_ask": ["s18"], "cross_part": False, "has_pack": True, "voice": False, "video": False, "video_enabled": False}
+                 "label": "Module 4", "no_ask": ["s18"], "cross_part": False, "has_pack": True, "voice": False, "video": False, "video_enabled": False, "intros": 0}
     assert client.get("/me?module=part4", headers={**H, "X-Ask-Invite": "nope"}).get_json() == {"allowed": False}
     assert client.get("/me?module=part9", headers=H).get_json() == {"allowed": False}
 
@@ -331,7 +331,7 @@ def test_answer_response_keeps_v1_fields(client, deps):
 
 def test_me_packless(client2):
     assert client2.get("/me?module=part5", headers=H).get_json() == {"allowed": True, "ready": True,
-        "widget": "/ask-instructor/widget.js?v=1", "label": "Part 5", "no_ask": ["quiz"], "cross_part": True, "has_pack": False, "voice": False, "video": False, "video_enabled": False}
+        "widget": "/ask-instructor/widget.js?v=1", "label": "Part 5", "no_ask": ["quiz"], "cross_part": True, "has_pack": False, "voice": False, "video": False, "video_enabled": False, "intros": 0}
     assert client2.get("/me?module=part4", headers=H).get_json()["cross_part"] is True
 
 
@@ -551,9 +551,9 @@ class FakeView:
 class FakeVideo:
     key = VKEY
 
-    def __init__(self, decide=None, plan=True, avail=True, view=None, raising=(), enabled=True):
+    def __init__(self, decide=None, plan=True, avail=True, view=None, raising=(), enabled=True, intros=0):
         self.d, self.planned, self.avail, self.view, self.raising, self.calls = decide, plan, avail, view, raising, []
-        self.enabled = enabled
+        self.enabled, self.intros = enabled, intros
 
     def _maybe(self, name):
         if name in self.raising:
@@ -563,6 +563,8 @@ class FakeVideo:
     def enabled_for(self, inv): self._maybe("enabled_for"); return self.enabled
     def decide(self, inv, requested, voice_status): self.calls.append(("decide", inv.name, requested, voice_status)); self._maybe("decide"); return self.d
     def plan(self, inv, row_id, speech_id): self.calls.append(("plan", row_id, speech_id)); self._maybe("plan"); return self.planned
+    def intro_count(self, inv): self._maybe("intro_count"); return self.intros
+    def intro_for(self, inv, n): self.calls.append(("intro", inv.name, n)); return b"INTRO" if inv.name == "Ana" and n <= self.intros else None
     def idle_for(self, inv): self.calls.append(("idle", inv.name)); return b"IDLE" if inv.name == "Ana" else None
     def status(self, sid, name, played=None, fb=None):
         self.calls.append(("status", sid, name, played, fb)); return {"state": "pending"} if (sid, name) == (VID, "Ana") else None
@@ -582,6 +584,32 @@ def test_me_video_enabled_is_split_from_health(deps):
         j = with_video(deps, fv).get("/me?module=part4", headers=H).get_json(); assert (j["video"], j["video_enabled"]) == want
     deps.video = None
     j = create_app(deps).test_client().get("/me?module=part4", headers=H).get_json(); assert (j["video"], j["video_enabled"]) == (False, False)
+
+
+def test_me_intros(deps, caplog):
+    for fv, want in [(FakeVideo(intros=6), 6), (FakeVideo(intros=6, avail=False), 6), (FakeVideo(), 0)]:
+        assert with_video(deps, fv).get("/me?module=part4", headers=H).get_json()["intros"] == want
+    c = with_video(deps, FakeVideo(intros=6, raising=("intro_count",)))
+    with caplog.at_level(logging.WARNING):
+        j = c.get("/me?module=part4", headers=H).get_json()
+    assert (j["video"], j["intros"]) == (True, 0) and "secret" not in caplog.text
+
+
+def test_video_intro_route(deps):
+    fv = FakeVideo(intros=6); c = with_video(deps, fv); gone = {"error": "gone"}
+    r = c.get("/video?intro=6", headers=H)
+    assert (r.status_code, r.mimetype, r.data, r.headers["Cache-Control"]) == (200, "video/mp4", b"INTRO", "no-store")
+    assert fv.calls == [("intro", "Ana", 6)]
+    assert c.get("/video?intro=1", headers={"X-Ask-Invite": "TESTER"}).status_code == 401
+    r = c.get("/video?intro=7", headers=H); assert (r.status_code, r.get_json()) == (404, gone)
+    r = c.get("/video?intro=1", headers={**H, "X-Ask-Invite": "OWNER"}); assert (r.status_code, r.get_json()) == (404, gone)
+    r = c.get("/video?intro=1", headers={"X-Ask-Key": K, "X-Ask-Invite": "nope"}); assert (r.status_code, r.get_json()) == (404, gone)
+    fv.calls.clear()
+    for bad in ("0", "01", "-1", "+1", "1.0", "100", "x", "", "1%0A", "%D9%A1", "../1"):
+        r = c.get(f"/video?intro={bad}", headers=H); assert (r.status_code, r.get_json()) == (404, gone), bad
+    r = c.get(f"/video?intro=x&id={VID}", headers=H); assert r.status_code == 404
+    assert fv.calls == []
+    deps.video = None; r = create_app(deps).test_client().get("/video?intro=1", headers=H); assert (r.status_code, r.get_json()) == (404, gone)
 
 
 def test_me_survives_enabled_for_exception(deps, caplog):
@@ -753,7 +781,7 @@ def test_phase2_unchanged_when_video_off(deps):
     r = c.get(f"/video-pcm?id={VID}&from=0", headers={"X-Video-Key": VKEY}); assert r.status_code == 404
     assert c.get("/me?module=part4", headers=H).get_json() == {
         "allowed": True, "ready": True, "widget": "/ask-instructor/widget.js?v=1", "label": "Module 4",
-        "no_ask": ["s18"], "cross_part": False, "has_pack": True, "voice": True, "video": False, "video_enabled": False}
+        "no_ask": ["s18"], "cross_part": False, "has_pack": True, "voice": True, "video": False, "video_enabled": False, "intros": 0}
 
 
 def _video_data_dir(tmp_path, built_pack, monkeypatch):

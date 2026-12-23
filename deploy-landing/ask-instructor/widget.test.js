@@ -6,7 +6,7 @@ import {
   subText, introText, answerExtras, mount,
   pcmToInt16, autoplaySetting, streamSpeech, createPlayer,
   VIDEO_MIME, videoSupported, streamVideo, faceReducer, fallbackSample,
-  videoCheck, videoEnabled,
+  videoCheck, videoEnabled, introDelay, introRotation,
 } from './widget.js'
 
 afterEach(() => { vi.useRealTimers() })
@@ -489,7 +489,7 @@ describe('video texts and intro', () => {
     expect(TEXT.videoLabel).toBe('AI-generated video of the instructor')
     expect(TEXT.videoIntro).toBe("Answers can be played as an AI-generated video of the instructor's face and voice.")
     expect(VIDEO_MIME).toBe('video/mp4; codecs="avc1.4D401F, mp4a.40.2"')
-    expect(LIMITS).toMatchObject({ videoPollMs: 500, videoTimeoutMs: 6000, videoMaxFails: 3, videoLimitMs: 60000, videoDeadlineMs: 5500, videoFadeMs: 150 })
+    expect(LIMITS).toMatchObject({ videoPollMs: 500, videoTimeoutMs: 6000, videoMaxFails: 3, videoLimitMs: 60000, videoDeadlineMs: 5500, videoFadeMs: 150, introEndMs: 4000, introLoadMs: 1000, introGraceMs: 1000 })
     expect(introText({ label: 'Module 4', video: true })).toBe(TEXT.intro('Module 4') + ' ' + TEXT.videoIntro)
     expect(introText({ label: 'Module 4', video: false, voice: true })).toBe(TEXT.intro('Module 4') + ' ' + TEXT.voiceIntro)
     expect(introText({ label: 'Module 4' })).toBe(TEXT.intro('Module 4'))
@@ -514,13 +514,14 @@ describe('videoSupported', () => {
 describe('video api urls and headers', () => {
   it('status with p or fb, chunks, idle', async () => {
     const buf = new ArrayBuffer(4)
-    const fetch = vi.fn(async (url) => (url.includes('&from=') || url.includes('idle=1')) ? { ok: true, status: 200, arrayBuffer: async () => buf } : reply(200, { state: 'pending' }))
+    const fetch = vi.fn(async (url) => (url.includes('&from=') || url.includes('idle=1') || url.includes('intro=')) ? { ok: true, status: 200, arrayBuffer: async () => buf } : reply(200, { state: 'pending' }))
     const api = mk(fetch)
     expect(await api.video('ab c')).toEqual({ ok: true, data: { state: 'pending' } })
     await api.video('x', { p: 2 }); await api.video('x', { fb: 'wait' })
     expect(await api.videoChunks('x', 2, 5)).toEqual({ ok: true, data: buf })
     expect(await api.videoIdle()).toEqual({ ok: true, data: buf })
-    expect(fetch.mock.calls.map((c) => c[0])).toEqual(['/api/ask/video?id=ab%20c', '/api/ask/video?id=x&p=2', '/api/ask/video?id=x&fb=wait', '/api/ask/video?id=x&from=2&to=5', '/api/ask/video?idle=1'])
+    expect(await api.videoIntro(3)).toEqual({ ok: true, data: buf })
+    expect(fetch.mock.calls.map((c) => c[0])).toEqual(['/api/ask/video?id=ab%20c', '/api/ask/video?id=x&p=2', '/api/ask/video?id=x&fb=wait', '/api/ask/video?id=x&from=2&to=5', '/api/ask/video?idle=1', '/api/ask/video?intro=3'])
     for (const c of fetch.mock.calls) expect(c[1]).toMatchObject({ headers: { 'X-Ask-Invite': 'inv' }, cache: 'no-store' })
   })
 })
@@ -649,4 +650,39 @@ describe('videoCheck and videoEnabled', () => {
     [{ video_enabled: true, video: false }, true], [{ video_enabled: false, video: true }, false], [{ video: true }, true],
     [{ video: false }, false], [{}, false], [{ video_enabled: 'yes', video: false }, false],
   ])('videoEnabled(%j) is %s', (me, want) => { expect(videoEnabled(me)).toBe(want) })
+})
+
+describe('introDelay', () => {
+  it.each([[3080, 0, 920], [3080, 100, 820], [4000, 0, 0], [4560, 0, 0], [3990, 500, 0]])('clip %i ms, %i ms gone -> %i', (clip, gone, want) => { expect(introDelay(clip, gone)).toBe(want) })
+})
+
+describe('introRotation', () => {
+  const store = (init = {}) => ({ data: { ...init }, getItem(k) { return k in this.data ? this.data[k] : null }, setItem(k, v) { this.data[k] = String(v) } })
+  const take = (rot, count, times) => Array.from({ length: times }, () => { const n = rot.peek(count); rot.played(n, count); return n })
+
+  it('plays all six before any repeats, in every round, and never the same clip twice in a row', () => {
+    for (let seed = 0; seed < 200; seed++) {
+      const seq = take(introRotation(store()), 6, 18)
+      for (const at of [0, 6, 12]) expect([...seq.slice(at, at + 6)].sort()).toEqual([1, 2, 3, 4, 5, 6])
+      for (let i = 1; i < seq.length; i++) expect(seq[i]).not.toBe(seq[i - 1])
+    }
+  })
+  it('peek does not use a clip up; a new page continues the round', () => {
+    const s = store(); const a = introRotation(s)
+    expect(a.peek(6)).toBe(a.peek(6))
+    const first = take(a, 6, 3); const rest = take(introRotation(s), 6, 3)
+    expect([...first, ...rest].sort()).toEqual([1, 2, 3, 4, 5, 6])
+    expect(Object.keys(s.data)).toEqual(['askIntroQueue'])
+  })
+  it('starts a new round when the count changes; one clip repeats', () => {
+    const s = store(); take(introRotation(s), 6, 2)
+    expect(take(introRotation(s), 3, 3).sort()).toEqual([1, 2, 3])
+    expect(take(introRotation(store()), 1, 3)).toEqual([1, 1, 1])
+  })
+  it.each(['', '{', 'null', '7', '[]', '{"count":6,"left":[9]}', '{"count":6,"left":[1,1]}', '{"count":6,"left":"x"}'])('broken stored value %s starts a new round', (bad) => {
+    expect(take(introRotation(store({ askIntroQueue: bad })), 6, 6).sort()).toEqual([1, 2, 3, 4, 5, 6])
+  })
+  it.each([['throws', { getItem() { throw new Error('x') }, setItem() { throw new Error('x') } }], ['is null', null], ['cannot be written', { getItem: () => null, setItem() { throw new Error('full') } }]])('storage that %s: the round still works in this page', (_n, s) => {
+    expect(take(introRotation(s), 6, 6).sort()).toEqual([1, 2, 3, 4, 5, 6])
+  })
 })
