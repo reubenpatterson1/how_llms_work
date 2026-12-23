@@ -1,6 +1,6 @@
 # Ask the instructor on Parts 1-3 (shared loader)
 
-Date: 2026-12-23. Status: **draft, waiting for the owner's approval**. Size: small change. Base: `origin/main` at `e2b7f10`.
+Date: 2026-12-23. Status: approved by the owner 2026-12-23. Google sign-in is paused until January 2027; invite codes stay until then. Size: small change. Base: `origin/main` at `e2b7f10`.
 
 Follows Appendix B of `2026-12-16-ask-all-parts-design.md`, which deferred this work.
 
